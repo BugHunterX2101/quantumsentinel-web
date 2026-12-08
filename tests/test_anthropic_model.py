@@ -319,8 +319,10 @@ def test_a_job_process_inherits_no_claude_setting():
 
 def test_the_worker_extracts_a_paper_through_claude_and_settles_what_it_reports(ext, claude):
     ext.plant(paper(1))
-    ended, job = ext.run(AI_MODEL_PROVIDER="anthropic", AI_MODEL=MODEL, AI_ANTHROPIC_URL=claude.base,
-                         AI_ANTHROPIC_API_KEY=TEST_KEY)
+    environ = {"AI_MODEL_PROVIDER": "anthropic", "AI_MODEL": MODEL, "AI_ANTHROPIC_URL": claude.base,
+               "AI_ANTHROPIC_API_KEY": TEST_KEY}
+    ext.qualify(**environ)
+    ended, job = ext.run(**environ)
     assert ended == "succeeded", job
     row = ext.extractions()["2611.00001"]
     assert (row["status"], row["hypothesis_count"]) == ("ok", 1)

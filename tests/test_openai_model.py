@@ -337,8 +337,10 @@ def test_a_job_process_inherits_no_openai_setting():
 
 def test_the_worker_extracts_a_paper_through_the_provider_and_settles_what_it_reports(ext, api):
     ext.plant(paper(1))
-    ended, job = ext.run(AI_MODEL_PROVIDER="openai", AI_MODEL=MODEL, AI_OPENAI_BASE_URL=api.base,
-                         AI_OPENAI_API_KEY=TEST_KEY, AI_OPENAI_TOKEN_FIELD="max_completion_tokens")
+    environ = {"AI_MODEL_PROVIDER": "openai", "AI_MODEL": MODEL, "AI_OPENAI_BASE_URL": api.base,
+               "AI_OPENAI_API_KEY": TEST_KEY, "AI_OPENAI_TOKEN_FIELD": "max_completion_tokens"}
+    ext.qualify(**environ)
+    ended, job = ext.run(**environ)
     assert ended == "succeeded", job
     row = ext.extractions()["2611.00001"]
     assert (row["status"], row["hypothesis_count"]) == ("ok", 1)
@@ -357,8 +359,10 @@ def test_the_worker_extracts_a_paper_through_the_provider_and_settles_what_it_re
 def test_a_response_model_that_is_no_model_id_is_recorded_as_none(ext, api):
     api.script.append((200, {}, completion("not a model id!"), 0))
     ext.plant(paper(1))
-    ended, job = ext.run(AI_MODEL_PROVIDER="openai", AI_MODEL=MODEL, AI_OPENAI_BASE_URL=api.base,
-                         AI_OPENAI_API_KEY=TEST_KEY)
+    environ = {"AI_MODEL_PROVIDER": "openai", "AI_MODEL": MODEL, "AI_OPENAI_BASE_URL": api.base,
+               "AI_OPENAI_API_KEY": TEST_KEY}
+    ext.qualify(**environ)
+    ended, job = ext.run(**environ)
     assert ended == "succeeded", job
     row = ext.extractions()["2611.00001"]
     assert (row["status"], row["requested_model"], row["response_model"]) == ("ok", MODEL, None)

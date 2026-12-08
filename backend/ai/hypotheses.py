@@ -43,7 +43,7 @@ typographic quotes and dashes (and U+2212 MINUS SIGN, which NFKC keeps)
 become ASCII; whitespace runs become one space.
 
 ``prompt_version`` is the hash of everything that shapes the answer: the
-system prompt, the message template, OUTPUT_SCHEMA and MAX_OUTPUT_TOKENS.
+system prompt, the message template, OUTPUT_SCHEMA, MAX_OUTPUT_TOKENS and EFFORT.
 An extraction is recorded once per (document, its content hash, prompt
 version, requested model), so changing any of them allows a new one.
 """
@@ -77,6 +77,10 @@ MAX_OUTPUT_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 32
 # Five hypotheses at their caps come to about 2,500 tokens.
 MAX_OUTPUT_TOKENS = 4096
+# How much the model thinks before it answers (Claude's output_config.effort).
+# Thinking counts towards MAX_OUTPUT_TOKENS, and copying spans out of an
+# abstract needs little of it.
+EFFORT = "low"
 MAX_MODEL = 128
 MAX_RESPONSE_ID = 128
 MAX_STOP_REASON = 32
@@ -158,7 +162,7 @@ USER_TEMPLATE = "The paper, as JSON:\n{paper}"
 
 def _prompt_version() -> str:
     material = {"scheme": PROMPT_SCHEME, "system": SYSTEM_PROMPT, "user_template": USER_TEMPLATE,
-                "output_schema": OUTPUT_SCHEMA, "max_output_tokens": MAX_OUTPUT_TOKENS}
+                "output_schema": OUTPUT_SCHEMA, "max_output_tokens": MAX_OUTPUT_TOKENS, "effort": EFFORT}
     return f"{PROMPT_SCHEME}:{hashlib.sha256(canonical(material)).hexdigest()}"
 
 

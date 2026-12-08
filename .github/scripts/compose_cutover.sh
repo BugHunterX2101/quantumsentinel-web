@@ -404,7 +404,9 @@ def through_proxy(url):
 
 
 for url in ("https://oaipmh.arxiv.org/oai?verb=Identify", "https://api.openalex.org/works?per-page=1",
-            "https://api.crossref.org/works?rows=0"):
+            "https://api.crossref.org/works?rows=0",
+            # No key: the Claude API answers 401, and no token is spent.
+            "https://api.anthropic.com/v1/models"):
     status = through_proxy(url)
     print(f"ai-worker -> {url} through smokescreen: {status}")
     assert status != 407, url
@@ -431,12 +433,12 @@ for line in open(sys.argv[1]):
         decisions.setdefault(entry["requested_host"].rsplit(":", 1)[0], set()).add(entry["allow"])
 for host, allowed in sorted(decisions.items()):
     print(f"smokescreen decision: {host} allow={sorted(allowed)}")
-for host in ("oaipmh.arxiv.org", "api.openalex.org", "api.crossref.org"):
+for host in ("oaipmh.arxiv.org", "api.openalex.org", "api.crossref.org", "api.anthropic.com"):
     assert decisions.get(host) == {True}, host
 for host in ("example.com", "169.254.169.254", "export.arxiv.org", "postgres", "quantumsentinel"):
     assert decisions.get(host) == {False}, host
 EOF
-echo "smokescreen forwarded the three research hosts and refused the rest"
+echo "smokescreen forwarded the four AI-tier hosts and refused the rest"
 # Its heartbeat comes from the ai-worker container.
 ai_host=$("${NEW[@]}" exec -T ai-worker python -c "import socket; print(socket.gethostname())" | tr -d '\r')
 ai_hosts=$(psql_su "SELECT string_agg(DISTINCT hostname, ',') FROM ai.workers")

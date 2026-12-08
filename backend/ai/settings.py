@@ -23,11 +23,15 @@ ARXIV_OAI_URL = "https://oaipmh.arxiv.org/oai"
 # The metadata services (backend/ai/enrich.py); likewise fixed in production.
 OPENALEX_URL = "https://api.openalex.org"
 CROSSREF_URL = "https://api.crossref.org"
+# The Claude API (the research model's anthropic provider); likewise fixed in
+# production.
+ANTHROPIC_URL = "https://api.anthropic.com"
 _API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
 # The research model (backend/ai/models.py, backend/ai/extract.py). The
 # provider is unset by default, so no extraction runs until one is chosen;
-# ``fake`` is refused in production.
-MODEL_PROVIDERS = ("fake",)
+# ``fake`` is refused in production, and ``anthropic`` needs
+# AI_ANTHROPIC_API_KEY.
+MODEL_PROVIDERS = ("fake", "anthropic")
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_DAILY_TOKENS = 10 ** 9
 _MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
@@ -92,9 +96,13 @@ class Settings:
     arxiv_oai_url: str = ARXIV_OAI_URL
     openalex_url: str = OPENALEX_URL
     crossref_url: str = CROSSREF_URL
+    anthropic_url: str = ANTHROPIC_URL
     # OpenAlex's free API key raises its daily allowance; optional. Kept out
     # of repr() so that no log line can carry it.
     openalex_api_key: str | None = field(default=None, repr=False)
+    # The Claude API key, required with the anthropic provider; out of
+    # repr() like the OpenAlex key.
+    anthropic_api_key: str | None = field(default=None, repr=False)
     model_provider: str | None = None
     model: str = DEFAULT_MODEL
     # The most input and output tokens all AI workers together may use in a
@@ -127,7 +135,8 @@ def load(environ=None) -> Settings:
     if not re.fullmatch(r"https?://[!-~]+", arxiv_oai_url or "") or "?" in arxiv_oai_url:
         raise SettingsError("AI_ARXIV_OAI_URL must be an http(s) URL without a query")
     service_urls = {}
-    for name, default in (("AI_OPENALEX_URL", OPENALEX_URL), ("AI_CROSSREF_URL", CROSSREF_URL)):
+    for name, default in (("AI_OPENALEX_URL", OPENALEX_URL), ("AI_CROSSREF_URL", CROSSREF_URL),
+                          ("AI_ANTHROPIC_URL", ANTHROPIC_URL)):
         value = setting(name, default, environ)
         if environment == "production" and value != default:
             raise SettingsError(f"{name} may not be changed in production (it is {default})")
@@ -142,6 +151,11 @@ def load(environ=None) -> Settings:
         raise SettingsError(f"AI_MODEL_PROVIDER must be one of {', '.join(MODEL_PROVIDERS)}")
     if model_provider == "fake" and environment == "production":
         raise SettingsError("AI_MODEL_PROVIDER=fake is for tests and development, never production")
+    anthropic_api_key = setting("AI_ANTHROPIC_API_KEY", None, environ)
+    if anthropic_api_key is not None and not _API_KEY.fullmatch(anthropic_api_key):
+        raise SettingsError("AI_ANTHROPIC_API_KEY must be 8 to 128 letters, digits, - or _")
+    if model_provider == "anthropic" and anthropic_api_key is None:
+        raise SettingsError("AI_MODEL_PROVIDER=anthropic needs AI_ANTHROPIC_API_KEY (or AI_ANTHROPIC_API_KEY_FILE)")
     model = setting("AI_MODEL", DEFAULT_MODEL, environ)
     if not _MODEL.fullmatch(model or ""):
         raise SettingsError("AI_MODEL must be a model id (lower-case letters, digits and . : @ _ -)")
@@ -168,6 +182,8 @@ def load(environ=None) -> Settings:
         arxiv_oai_url=arxiv_oai_url,
         openalex_url=service_urls["AI_OPENALEX_URL"],
         crossref_url=service_urls["AI_CROSSREF_URL"],
+        anthropic_url=service_urls["AI_ANTHROPIC_URL"],
+        anthropic_api_key=anthropic_api_key,
         openalex_api_key=openalex_api_key,
         model_provider=model_provider,
         model=model,

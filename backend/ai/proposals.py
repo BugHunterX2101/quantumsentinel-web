@@ -77,6 +77,9 @@ MAX_RATIONALE = 500
 MAX_OUTPUT_BYTES = 16 * 1024
 # A proposal at its caps comes to about 300 tokens.
 MAX_OUTPUT_TOKENS = 1024
+# How much the model thinks before it answers (Claude's output_config.effort);
+# thinking counts towards MAX_OUTPUT_TOKENS.
+EFFORT = "low"
 # What the hypothesis is sent with: the fields of an ai.hypotheses row.
 HYPOTHESIS_FIELDS = ("statement", "evidence_quote", "asset_class", "signal_family", "direction", "horizon")
 
@@ -144,7 +147,7 @@ USER_TEMPLATE = "The hypothesis, as JSON:\n{hypothesis}"
 
 def _prompt_version() -> str:
     material = {"scheme": PROMPT_SCHEME, "task": TASK, "system": SYSTEM_PROMPT, "user_template": USER_TEMPLATE,
-                "output_schema": OUTPUT_SCHEMA, "max_output_tokens": MAX_OUTPUT_TOKENS}
+                "output_schema": OUTPUT_SCHEMA, "max_output_tokens": MAX_OUTPUT_TOKENS, "effort": EFFORT}
     return f"{PROMPT_SCHEME}:{hashlib.sha256(canonical(material)).hexdigest()}"
 
 

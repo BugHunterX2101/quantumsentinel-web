@@ -1,30 +1,28 @@
 """The OpenAI-compatible provider (backend/ai/models.py, OpenAIModel) against a fake API.
 
 Each request goes the way it goes in production: through a job process
-(backend/ai/child.py), here to an HTTP server on 127.0.0.1 that records
-what it is sent and answers from a script in the chat completions format.
+(backend/ai/child.py), here to tests/model_fake.py's FakeOpenAI on
+127.0.0.1, which records what it is sent and answers from a script in the
+chat completions format, or else honestly from the model it was asked for.
 No test reaches a real provider or spends a token.
 """
 import json
 import socket
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from backend.ai import child, hypotheses, models, proposals
 from backend.ai import settings as ai_settings
 from test_ai_tier import ai  # noqa: F401 - the ai fixture
-from test_arxiv_sync import PROXY_VARIABLES
 from test_extract import SENTENCE, TITLE, ext, paper  # noqa: F401 - the ext fixture
+from model_fake import PROXY_VARIABLES, TEST_KEY, FakeOpenAI, hypothesis, model_api  # noqa: F401 - ext's fixture
 from test_proposals import HYPOTHESIS
 
-TEST_KEY = "test-Key_0123456789.abc"  # gitleaks:allow - a fake key
 CLAUDE_KEY = "test-Key_0123456789"  # gitleaks:allow - a fake key the Claude provider takes
 MODEL = "meta/Llama-3.3-70B-Instruct"
 TARGET = "backend.ai.models:answer"
-HONEST = json.dumps({"hypotheses": [models._hypothesis(SENTENCE, "sharpe_ratio", "0.85")]})
+HONEST = json.dumps({"hypotheses": [hypothesis(SENTENCE, "sharpe_ratio", "0.85")]})
 USAGE = {"prompt_tokens": 1200, "completion_tokens": 180, "total_tokens": 1380}
 # What OpenAI's own clients read from their environment, and the worker's
 # own settings: none of it may reach a request.
@@ -44,76 +42,13 @@ def error(kind: str) -> dict:
     return {"error": {"message": "scripted", "type": kind, "code": None}}
 
 
-class FakeOpenAI:
-    """POST <anything>/chat/completions on 127.0.0.1. Each request gets the
-    next item of the script, (status, headers, body, delay), if any, or else
-    an honest completion from the model it asked for. A body of bytes is
-    sent as it is. As an egress proxy it answers a plain-HTTP request in
-    absolute form the same way, and refuses every CONNECT, as smokescreen
-    refuses a host it does not allow."""
-
-    def __init__(self):
-        self.script: list = []
-        self.requests: list[dict] = []
-        self.lock = threading.Lock()
-        fake = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):  # noqa: N802 - http.server's name
-                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                try:
-                    body = json.loads(raw)
-                except ValueError:
-                    body = None
-                request = {"method": "POST", "path": self.path,
-                           "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body, "raw": raw}
-                with fake.lock:
-                    fake.requests.append(request)
-                    item = fake.script.pop(0) if fake.script else None
-                status, headers, reply, delay = item or (200, {}, None, 0)
-                if reply is None:
-                    reply = completion(body["model"])
-                data = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
-                time.sleep(delay)
-                try:
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    for key, value in headers.items():
-                        self.send_header(key, value)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-                except OSError:
-                    pass
-
-            def do_CONNECT(self):  # noqa: N802 - http.server's name
-                with fake.lock:
-                    fake.requests.append({"method": "CONNECT", "path": self.path, "headers": {}, "body": None,
-                                          "raw": b""})
-                self.send_response(403)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-
 @pytest.fixture
 def api(monkeypatch):
     for name in PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     for name, value in CANARIES.items():
         monkeypatch.setenv(name, value)
-    server = FakeOpenAI()
+    server = FakeOpenAI(default=lambda body: (200, {}, completion(body["model"]), 0))
     yield server
     server.close()
 
@@ -336,7 +271,6 @@ def test_the_request_takes_the_key_url_and_token_field_and_hides_the_key():
     ({"token_field": "max_output_tokens"}, "token_field must be one of"), ({"token_field": 5}, "token_field"),
     ({"provider": "anthropic", "base_url": None, "api_key": CLAUDE_KEY, "token_field": "max_tokens"},
      "takes no token_field"),
-    ({"provider": "fake", "base_url": None, "token_field": "max_tokens"}, "takes no token_field"),
 ])
 def test_the_request_is_checked(overrides, message):
     with pytest.raises(ValueError, match=message) as raised:

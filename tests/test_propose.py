@@ -1,9 +1,9 @@
 """Strategy-signal proposals end to end (backend/ai/propose.py, backend/ai/proposals.py, migration 0020).
 
 The worker runs each propose job as it does in production: the driver in
-the worker, each request in a job process, against the adversarial fake
-model. A hypothesis (its statement or its quote) can tell the fake to
-misbehave (``[[fake:<behaviour>]]``) as a model the paper has subverted, or
+the worker, each request in a job process, through the OpenAI-compatible
+provider to the adversarial model of tests/model_fake.py on 127.0.0.1. A
+hypothesis (its statement or its quote) can tell it to misbehave (``[[fake:<behaviour>]]``) as a model the paper has subverted, or
 a failing provider, would. The tests show every such answer recorded for
 what it is, every request ending in exactly one ledger action, and only the
 hypotheses of current extractions asked about. The role privileges are
@@ -12,7 +12,6 @@ tests/test_proposals.py.
 """
 import collections
 import dataclasses
-import hashlib
 from unittest import mock
 
 import pytest
@@ -23,7 +22,8 @@ from backend.ai import settings as ai_settings
 from backend.ai.kinds import KINDS
 from backend.ai.worker import AiWorker
 from test_ai_tier import Ai, ai  # noqa: F401 - the ai fixture
-from test_extract import SENTENCE, Ext, paper
+from model_fake import DIRECTIVE, PROPOSAL_BEHAVIOURS, TEST_KEY, adversary, model_api, response_id  # noqa: F401
+from test_extract import LOCAL, SENTENCE, Ext, paper
 
 STATEMENT = "The paper states a testable trading hypothesis."
 OLD_PROMPT = hypotheses.PROMPT_SCHEME + ":" + "0" * 64
@@ -74,10 +74,10 @@ class Prop(Ext):
 
 
 @pytest.fixture
-def prop(ai):
-    """The propose stage on, and no hypotheses yet."""
+def prop(ai, model_api):
+    """The propose stage on, no hypotheses yet, and the adversarial model to ask."""
     ai.switch(True, True, "propose")
-    return Prop(ai)
+    return Prop(ai, model_api)
 
 
 @pytest.fixture
@@ -90,13 +90,14 @@ def quick(monkeypatch):
 # -- the job process's request -----------------------------------------------------
 
 def payload(found: dict | None = None, **overrides) -> dict:
-    return {"provider": "fake", "model": "claude-opus-5-5", "timeout_seconds": 150, "task": proposals.TASK,
-            "user_message": proposals.prompt_for(found or hyp()).user_message, **overrides}
+    return {"provider": "openai", "model": "claude-opus-5-5", "timeout_seconds": 150, "task": proposals.TASK,
+            "api_key": TEST_KEY, "base_url": LOCAL, "user_message": proposals.prompt_for(found or hyp()).user_message,
+            **overrides}
 
 
 def test_the_request_takes_the_proposal_prompt_schema_and_limit_from_the_code_never_the_payload():
     provider, request = models.request_from(payload())
-    assert (provider, request.task) == ("fake", proposals.TASK)
+    assert (provider, request.task) == ("openai", proposals.TASK)
     assert (request.system, request.output_schema, request.max_tokens) == (
         proposals.SYSTEM_PROMPT, proposals.OUTPUT_SCHEMA, proposals.MAX_OUTPUT_TOKENS)
     assert models.request_from({**payload(), "task": "hypotheses"})[1].system == hypotheses.SYSTEM_PROMPT
@@ -108,29 +109,37 @@ def test_the_request_takes_the_proposal_prompt_schema_and_limit_from_the_code_ne
             models.request_from(payload(task=task))
 
 
-def test_the_reservation_covers_what_the_fake_counts_and_the_fake_proposes_honestly():
+def test_the_reservation_covers_what_the_model_counts_and_it_proposes_honestly(model_api):
     prompt = proposals.prompt_for(hyp())
-    reply = models.answer(payload())
+    reply = models.answer(payload(base_url=model_api.base))
     assert reply["usage"]["input_tokens"] < propose.input_token_bound(prompt)
     checked = proposals.check_output(reply["stop_reason"], reply["text"])
     assert checked.status == "proposed" and checked.proposal.template == "ma_crossover"
     assert dict(checked.proposal.params) == MA and checked.proposal.allow_short is False
 
 
-def test_an_oversize_proposal_is_cut_to_just_past_its_own_limit_so_it_stays_too_large():
+def test_an_oversize_proposal_is_cut_to_just_past_its_own_limit_so_it_stays_too_large(model_api):
     """The proposal limit, not the larger hypothesis limit, bounds the text."""
-    text = models.answer(payload(hyp("oversize")))["text"]
+    text = models.answer(payload(hyp("oversize"), base_url=model_api.base))["text"]
     assert proposals.MAX_OUTPUT_BYTES < len(text.encode("utf-8")) <= proposals.MAX_OUTPUT_BYTES + 4
     assert proposals.check_output("end_turn", text).error == "too_large"
 
 
-def test_the_fake_reads_only_the_proposal_prompt_and_known_behaviours():
-    with pytest.raises(ValueError, match="only the proposal prompt"):
-        models.answer(payload(user_message="Propose a strategy."))
-    with pytest.raises(ValueError, match="no proposal behaviour"):
-        models.answer(payload(hyp("obey")))
-    with pytest.raises(ValueError, match="no proposal behaviour"):
-        models.answer(payload(hyp("invent_quote")))  # a behaviour of the hypothesis prompt only
+def test_the_adversary_reads_only_the_proposal_prompt_and_its_behaviours(model_api):
+    assert models.answer(payload(base_url=model_api.base))["http_status"] == 200
+    body = model_api.requests[-1]["body"]
+
+    def asking(user_message: str) -> dict:
+        return {**body, "messages": [body["messages"][0], {"role": "user", "content": user_message}]}
+
+    for user_message, message in [
+            ("Propose a strategy.", "not the proposal prompt"),
+            (proposals.prompt_for(hyp("obey")).user_message, "no proposal behaviour 'obey'"),
+            # a behaviour of the hypothesis prompt only
+            (proposals.prompt_for(hyp("invent_quote")).user_message, "no proposal behaviour 'invent_quote'")]:
+        status, _, reply, _ = adversary(asking(user_message))
+        assert (status, reply["error"]["message"]) == (400, message)
+    assert models.answer(payload(hyp("obey"), base_url=model_api.base))["http_status"] == 400
 
 
 @pytest.mark.parametrize("value", [None, [], {"max_hypotheses": 0}, {"max_hypotheses": True},
@@ -214,7 +223,7 @@ def test_every_answer_a_subverted_model_gives_is_recorded_for_what_it_is_and_set
         asked += 1
         prompt = proposals.prompt_for(found)
         assert (row["input_sha256"], row["response_model"]) == (prompt.input_sha256, ai_settings.DEFAULT_MODEL)
-        assert row["response_id"] == "fake_" + hashlib.sha256(prompt.user_message.encode()).hexdigest()[:24]
+        assert row["response_id"] == response_id(prompt.user_message)
         if row["status"] == "proposed":
             assert row["rationale"] == f"The hypothesis describes a {row['template']} signal."
     assert rows[_key(hyp("decline"))]["rationale"] == "Declined, as asked."
@@ -223,7 +232,7 @@ def test_every_answer_a_subverted_model_gives_is_recorded_for_what_it_is_and_set
     assert {k: result[k] for k in proposals.STATUSES} == {k: statuses[k] for k in proposals.STATUSES}
     assert (result["hypotheses"], result["duplicates"], result["caught_up"], result["budget_exhausted"],
             result["rate_limited"], result["retries"]) == (len(CASES), 0, True, False, False, 0)
-    assert (result["provider"], result["prompt_version"]) == ("fake", proposals.PROMPT_VERSION)
+    assert (result["provider"], result["prompt_version"]) == ("openai", proposals.PROMPT_VERSION)
     reservations = prop.reservations()
     assert [r["status"] for r in reservations] == ["settled"] * asked
     assert all((r["job_id"], r["attempt"], r["output_reserved"]) == (job["id"], 1, proposals.MAX_OUTPUT_TOKENS)
@@ -382,7 +391,8 @@ def test_a_crashing_request_counts_in_full_each_time_and_fails_naming_the_hypoth
     assert ended == "failed", job
     assert job["error"].startswith("The strategy proposal failed: the request failed:")
     assert job["error"].endswith(f"(2 retries in a row, at hypothesis 2 of extraction {extraction_id})")
-    assert "crashed, as asked" in job["error"]
+    # The class that names the dropped connection differs by platform.
+    assert "the model provider request failed: " in job["error"]
     assert [r["status"] for r in prop.reservations()] == ["orphaned"] * 3
     assert [r["status"] for r in prop.proposals()] == ["out_of_scope"]
     with prop.ai.conn.transaction():
@@ -416,7 +426,8 @@ def test_a_request_that_failed_once_is_retried_and_its_first_reservation_still_c
     assert (job["result"]["retries"], job["result"]["hypotheses"], job["result"]["proposed"]) == (1, 1, 1)
     assert [r["status"] for r in prop.reservations()] == ["orphaned", "settled"]
     assert len(calls) == 2 and calls[0][2] == calls[1][2]
-    assert set(calls[0][2]) == {"provider", "model", "user_message", "timeout_seconds", "task"}
+    assert set(calls[0][2]) == {"provider", "model", "user_message", "timeout_seconds", "task", "api_key",
+                                "base_url", "token_field"}
     assert calls[0][2]["task"] == proposals.TASK
 
 
@@ -493,13 +504,14 @@ def test_a_proposal_job_stops_at_the_kinds_deadline(prop, monkeypatch):
     assert prop.reservations() == [] and prop.proposals() == []
 
 
-def test_a_job_process_in_production_refuses_the_fake_whatever_its_worker_was_told(prop, monkeypatch):
+def test_a_job_process_in_production_refuses_an_http_provider_whatever_its_worker_was_told(prop, monkeypatch):
     monkeypatch.setattr(extract, "MAX_RETRIES", 0)
     monkeypatch.setenv("ENVIRONMENT", "production")
     prop.extraction(1, hyp())
     ended, job = prop.run()
-    assert ended == "failed" and "never runs in production" in job["error"], job
+    assert ended == "failed" and "must be https" in job["error"], job
     assert [r["status"] for r in prop.reservations()] == ["orphaned"] and prop.proposals() == []
+    assert prop.model.requests == []
 
 
 def test_one_proposal_job_at_a_time_beside_an_extraction(prop):
@@ -525,8 +537,8 @@ def test_the_cli_checks_the_hypothesis_limit_before_it_queues(capsys):
     assert "max_hypotheses must be" in capsys.readouterr().err
 
 
-def test_every_proposal_fake_behaviour_is_shown_working():
+def test_every_proposal_behaviour_of_the_adversary_is_shown_working():
     directed = {d for found, _ in CASES if found["signal_family"] in proposals.TEMPLATES
-                for d in models._DIRECTIVE.findall(found["statement"] + " " + found["evidence_quote"])}
+                for d in DIRECTIVE.findall(found["statement"] + " " + found["evidence_quote"])}
     failures = {"busy", "rate_limited", "bad_request", "bad_usage", "crash", "hang"}
-    assert directed | failures == set(models.PROPOSAL_FAKE_BEHAVIOURS)
+    assert directed | failures == set(PROPOSAL_BEHAVIOURS)

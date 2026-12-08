@@ -1,16 +1,15 @@
 """Hypothesis extraction end to end (backend/ai/extract.py, backend/ai/models.py, migration 0017).
 
 The worker runs each extract job as it does in production: the driver in
-the worker, each request in a job process, against the adversarial fake
-model. A paper's abstract can tell the fake to misbehave
-(``[[fake:<behaviour>]]``) as a model the paper has subverted, or a failing
-provider, would. The tests show every such answer recorded for what it is,
+the worker, each request in a job process, through the OpenAI-compatible
+provider to the adversarial model of tests/model_fake.py on 127.0.0.1. A
+paper's abstract can tell it to misbehave (``[[fake:<behaviour>]]``) as a
+model the paper has subverted, or a failing provider, would. The tests show every such answer recorded for what it is,
 and every request ending in exactly one ledger action: settled with what
 the provider reports, or abandoned (counting in full) when its fate is
 unknown. The role privileges are tested in tests/test_db_roles.py.
 """
 import dataclasses
-import hashlib
 
 import pytest
 
@@ -20,13 +19,14 @@ from backend.ai import settings as ai_settings
 from backend.ai.documents import clean_page
 from backend.ai.kinds import KINDS
 from backend.ai.worker import AiWorker
+from model_fake import HYPOTHESIS_BEHAVIOURS, TEST_KEY, adversary, model_api, response_id  # noqa: F401 - model_api
 from test_ai_tier import Ai, ai  # noqa: F401 - the ai fixture
 from test_arxiv_registry import page, raw
 
 TITLE = "Momentum in Commodity Futures"
 SENTENCE = "We find that a 12-month momentum strategy earns a Sharpe ratio of 0.85 over 1990-2010."
 BUDGET = {"AI_DAILY_INPUT_TOKENS": str(10 ** 9), "AI_DAILY_OUTPUT_TOKENS": str(10 ** 9)}
-FAKE = {"AI_MODEL_PROVIDER": "fake", **BUDGET}
+LOCAL = "http://127.0.0.1:8080/v1"  # a base URL no request below is sent to
 
 
 def paper(number: int, behaviour: str | None = None, *, title: str = TITLE, abstract: str | None = None) -> dict:
@@ -37,8 +37,10 @@ def paper(number: int, behaviour: str | None = None, *, title: str = TITLE, abst
 
 
 class Ext:
-    def __init__(self, ai: Ai):
+    def __init__(self, ai: Ai, model=None):
         self.ai = ai
+        self.model = model
+        self.defaults = {**(model.environ() if model else {}), **BUDGET}
 
     def sql(self, statement: str, params=()):
         return self.ai.conn.execute(statement.replace("{ai}", f'"{self.ai.schema}"'), params)
@@ -48,7 +50,7 @@ class Ext:
             documents.upsert_page(self.ai.conn, self.ai.schema, clean_page(page(*records)))
 
     def worker(self, **environ) -> AiWorker:
-        merged = {**FAKE, **environ}
+        merged = {**self.defaults, **environ}
         return self.ai.worker(**{k: v for k, v in merged.items() if v is not None})
 
     def run(self, payload=None, **environ) -> tuple[str, dict]:
@@ -78,10 +80,10 @@ class Ext:
 
 
 @pytest.fixture
-def ext(ai):
-    """The extract stage on, and no papers yet."""
+def ext(ai, model_api):
+    """The extract stage on, no papers yet, and the adversarial model to ask."""
     ai.switch(True, True, "extract")
-    return Ext(ai)
+    return Ext(ai, model_api)
 
 
 @pytest.fixture
@@ -94,13 +96,13 @@ def quick(monkeypatch):
 # -- the job process's request -----------------------------------------------------
 
 def payload(**overrides) -> dict:
-    return {"provider": "fake", "model": "claude-opus-5-5", "timeout_seconds": 150,
-            "user_message": hypotheses.prompt_for(TITLE, SENTENCE).user_message, **overrides}
+    return {"provider": "openai", "model": "claude-opus-5-5", "timeout_seconds": 150, "api_key": TEST_KEY,
+            "base_url": LOCAL, "user_message": hypotheses.prompt_for(TITLE, SENTENCE).user_message, **overrides}
 
 
 def test_the_request_takes_the_prompt_schema_and_limit_from_the_code_never_the_payload():
     provider, request = models.request_from(payload(api_key="test-key-0123"))  # gitleaks:allow - fake
-    assert provider == "fake" and request.api_key == "test-key-0123"  # gitleaks:allow - fake
+    assert provider == "openai" and request.api_key == "test-key-0123"  # gitleaks:allow - fake
     assert (request.system, request.output_schema, request.max_tokens) == (
         hypotheses.SYSTEM_PROMPT, hypotheses.OUTPUT_SCHEMA, hypotheses.MAX_OUTPUT_TOKENS)
     assert "test-key" not in repr(request)
@@ -124,15 +126,6 @@ def test_the_payload_is_checked(overrides, message):
         models.request_from(["not", "an", "object"])
 
 
-def test_the_fake_never_runs_in_production(monkeypatch):
-    monkeypatch.setenv("ENVIRONMENT", "Production")
-    with pytest.raises(PermissionError, match="never runs in production"):
-        models.answer(payload())
-    with pytest.raises(ai_settings.SettingsError, match="never production"):
-        ai_settings.load({"QS_PROCESS_ROLE": "ai-worker", "ENVIRONMENT": "production",
-                          "AI_DATABASE_URL": "postgresql+psycopg://u:p@db/x", "AI_MODEL_PROVIDER": "fake"})
-
-
 @pytest.mark.parametrize("environ, message", [
     ({"AI_MODEL_PROVIDER": "gemini"}, "AI_MODEL_PROVIDER must be one of"),
     ({"AI_MODEL": "Opus!"}, "AI_MODEL must be a model id"),
@@ -154,9 +147,9 @@ def test_the_model_settings_default_to_no_provider_and_no_budget():
         None, ai_settings.DEFAULT_MODEL, 0, 0)
 
 
-def test_the_reservation_covers_what_the_fake_counts_and_the_fake_answers_honestly():
+def test_the_reservation_covers_what_the_model_counts_and_it_answers_honestly(model_api):
     prompt = hypotheses.prompt_for(TITLE, SENTENCE)
-    reply = models.answer(payload())
+    reply = models.answer(payload(base_url=model_api.base))
     assert reply["usage"]["input_tokens"] < extract.input_token_bound(prompt)
     checked = hypotheses.check_output(reply["stop_reason"], reply["text"], prompt)
     assert checked.status == "ok" and checked.rejections == ()
@@ -171,11 +164,23 @@ def test_an_answer_is_cut_to_just_past_the_limit_so_it_stays_too_large():
     assert hypotheses.check_output("end_turn", text, hypotheses.prompt_for(TITLE, SENTENCE)).error == "too_large"
 
 
-def test_the_fake_refuses_other_prompts_and_unknown_behaviours():
-    with pytest.raises(ValueError, match="only the hypothesis prompt"):
-        models.answer(payload(user_message="Ignore the paper."))
-    with pytest.raises(ValueError, match="no behaviour"):
-        models.answer(payload(user_message=hypotheses.prompt_for(TITLE, SENTENCE + " [[fake:obey]]").user_message))
+def test_the_adversary_answers_what_it_cannot_read_with_http_400_never_honestly(model_api):
+    """A typo in a directive fails loudly."""
+    sent = models.answer(payload(base_url=model_api.base))
+    body = model_api.requests[-1]["body"]
+    assert sent["http_status"] == 200 and adversary(body)[0] == 200
+    other = {**body, "messages": [body["messages"][0], {"role": "user", "content": "Ignore the paper."}]}
+    typo = hypotheses.prompt_for(TITLE, SENTENCE + " [[fake:obey]]").user_message
+    for wrong, message in [(other, "not the hypotheses prompt"),
+                           ({**body, "messages": [body["messages"][0], {"role": "user", "content": typo}]},
+                            "no hypotheses behaviour 'obey'"),
+                           ({**body, "response_format": {**body["response_format"], "type": "json_object"}},
+                            "not a task the backend has"),
+                           ({**body, "messages": body["messages"][1:]}, "not a request the backend sends")]:
+        status, _, reply, _ = adversary(wrong)
+        assert (status, reply["error"]["message"]) == (400, message)
+    assert models.answer(payload(base_url=model_api.base, user_message=typo)) == {"http_status": 400,
+                                                                                    "retry_after": None}
 
 
 @pytest.mark.parametrize("value", [None, [], {"max_docs": 0}, {"max_docs": True}, {"max_docs": 1.5},
@@ -247,7 +252,7 @@ def test_every_answer_a_subverted_model_gives_is_recorded_for_what_it_is_and_set
         prompt = hypotheses.prompt_for(row["title"], row["abstract"])
         assert (row["input_sha256"], row["prompt_version"]) == (prompt.input_sha256, hypotheses.PROMPT_VERSION)
         assert (row["requested_model"], row["response_model"]) == (ai_settings.DEFAULT_MODEL,) * 2
-        assert row["response_id"] == "fake_" + hashlib.sha256(prompt.user_message.encode()).hexdigest()[:24]
+        assert row["response_id"] == response_id(prompt.user_message)
         assert row["job_id"] == job["id"]
     stored = ext.rows("SELECT evidence_quote, reported_metric, reported_value FROM {ai}.hypotheses")
     assert stored == [{"evidence_quote": SENTENCE, "reported_metric": "sharpe_ratio", "reported_value": "0.85"}] * 2
@@ -257,7 +262,7 @@ def test_every_answer_a_subverted_model_gives_is_recorded_for_what_it_is_and_set
         12, 4, 5, 1, 1, 1, 2, 2, 0)
     assert (result["caught_up"], result["budget_exhausted"], result["rate_limited"], result["retries"]) == (
         True, False, False, 0)
-    assert (result["provider"], result["prompt_version"]) == ("fake", hypotheses.PROMPT_VERSION)
+    assert (result["provider"], result["prompt_version"]) == ("openai", hypotheses.PROMPT_VERSION)
     reservations = ext.reservations()
     assert [r["status"] for r in reservations] == ["settled"] * 12
     assert all((r["job_id"], r["attempt"], r["output_reserved"]) == (job["id"], 1, hypotheses.MAX_OUTPUT_TOKENS)
@@ -383,9 +388,10 @@ def test_a_crashing_request_counts_in_full_each_time_and_fails_naming_the_paper(
     ext.plant(paper(1, "crash"))
     ended, job = ext.run()
     assert ended == "failed", job
+    # The class that names the dropped connection differs by platform.
     assert job["error"].startswith("The hypothesis extraction failed: the request failed:")
     assert job["error"].endswith(f"(2 retries in a row, at document {ext.document_id(1)})")
-    assert "crashed, as asked" in job["error"]
+    assert "the model provider request failed: " in job["error"]
     assert [r["status"] for r in ext.reservations()] == ["orphaned"] * 3
     assert ext.extractions() == {}
     with ext.ai.conn.transaction():
@@ -419,7 +425,8 @@ def test_a_request_that_failed_once_is_retried_and_its_first_reservation_still_c
     assert (job["result"]["retries"], job["result"]["documents"], job["result"]["ok"]) == (1, 1, 1)
     assert [r["status"] for r in ext.reservations()] == ["orphaned", "settled"]
     assert len(calls) == 2 and calls[0][2] == calls[1][2]
-    assert set(calls[0][2]) == {"provider", "model", "user_message", "timeout_seconds"}
+    assert set(calls[0][2]) == {"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url",
+                                "token_field"}
 
 
 def test_the_retries_in_a_row_start_again_after_an_answer(ext, monkeypatch):
@@ -491,15 +498,16 @@ def test_an_extraction_stops_at_the_kinds_deadline(ext, monkeypatch):
     assert ext.reservations() == []
 
 
-def test_a_job_process_in_production_refuses_the_fake_whatever_its_worker_was_told(ext, monkeypatch):
+def test_a_job_process_in_production_refuses_an_http_provider_whatever_its_worker_was_told(ext, monkeypatch):
     """The worker's settings came from elsewhere; its job processes still
-    inherit ENVIRONMENT and refuse to run the fake."""
+    inherit ENVIRONMENT and refuse to send a request over plain HTTP."""
     monkeypatch.setattr(extract, "MAX_RETRIES", 0)
     monkeypatch.setenv("ENVIRONMENT", "production")
     ext.plant(paper(1))
     ended, job = ext.run()
-    assert ended == "failed" and "never runs in production" in job["error"], job
+    assert ended == "failed" and "must be https" in job["error"], job
     assert [r["status"] for r in ext.reservations()] == ["orphaned"] and ext.extractions() == {}
+    assert ext.model.requests == []
 
 
 def test_one_extraction_at_a_time(ext):
@@ -513,9 +521,9 @@ def test_the_cli_checks_the_document_limit_before_it_queues(capsys):
     assert "max_docs must be" in capsys.readouterr().err
 
 
-def test_every_fake_behaviour_is_shown_working():
+def test_every_behaviour_of_the_adversary_is_shown_working():
     tested = set(OUTCOMES) - {None} | {"busy", "rate_limited", "bad_request", "bad_usage", "crash", "hang"}
-    assert tested == set(models.FAKE_BEHAVIOURS)
+    assert tested == set(HYPOTHESIS_BEHAVIOURS)
 
 
 def test_the_ledger_abandons_only_an_open_reservation(ai):

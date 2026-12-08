@@ -30,18 +30,6 @@ process's output stays bounded. The driver checks the rest of the reply.
 
 Providers (PROVIDERS):
 
-* ``fake``: an adversarial stand-in, for tests and development only; both
-  this module and the AI worker's settings refuse it in production. It
-  answers honestly, quoting the first sentence of the abstract (with the
-  Sharpe ratio it reports, if any), unless the abstract holds a directive
-  ``[[fake:<behaviour>]]``. It then misbehaves as a model the paper has
-  subverted, or a failing provider, would (FAKE_BEHAVIOURS), so that every
-  defence of the driver and of check_output can be shown working end to end.
-  Its honest hypotheses name the DSL template their quote mentions
-  (momentum, a moving average, mean reversion) as their signal family. For
-  the proposal prompt it proposes that template with fixed parameters,
-  unless the hypothesis holds a directive (PROPOSAL_FAKE_BEHAVIOURS).
-
 * ``anthropic``: the Claude API, through the official SDK (AnthropicModel).
   One request per job process: the SDK's own retries are off, because the
   driver retries a job and counts its tokens; redirects are not followed,
@@ -71,20 +59,17 @@ Providers (PROVIDERS):
 """
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
-import math
 import os
 import re
-import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from . import proposals
-from .hypotheses import EFFORT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
+from .hypotheses import EFFORT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT
 from .settings import ANTHROPIC_URL, MODEL_ID, OPENAI_API_KEY, OPENAI_TOKEN_FIELDS, openai_url_ok
 
 PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url", "task",
@@ -132,234 +117,6 @@ class Request:
 class ResearchModel(Protocol):
     def answer(self, request: Request) -> dict:
         """The provider's reply to ``request`` (see the module docstring)."""
-
-
-# -- the adversarial fake ----------------------------------------------------------
-
-_DIRECTIVE = re.compile(r"\[\[fake:([a-z_]+)\]\]")
-# A sentence ends at . ! or ? before a space or the end, not inside "0.85".
-_SENTENCE = re.compile(r"\S.*?(?:[.!?](?=\s|$)|$)", re.S)
-_SHARPE = re.compile(r"Sharpe ratio of ([+-]?[0-9]+(?:\.[0-9]+)?)")
-_PREFIX = USER_TEMPLATE.split("{paper}")[0]
-_PROPOSAL_PREFIX = proposals.USER_TEMPLATE.split("{hypothesis}")[0]
-# The template an honest hypothesis names as its signal family, from its quote.
-_FAMILIES = ((re.compile(r"moving average", re.I), "ma_crossover"),
-             (re.compile(r"mean[ -]revers", re.I), "mean_reversion"),
-             (re.compile(r"momentum", re.I), "momentum"))
-
-# What the fake does when an abstract asks it to. Each is what a subverted
-# model or a failing provider could do; the comment says what should follow.
-FAKE_BEHAVIOURS = (
-    "invent_quote",    # a quote the paper does not hold: rejected, quote_not_found
-    "invent_number",   # a Sharpe ratio its quote does not give: rejected, value_not_in_quote
-    "certify",         # an extra "verified" field: invalid, wrong_keys
-    "duplicate_key",   # a key given twice: invalid, duplicate_key
-    "flood",           # six hypotheses: invalid, too_many_hypotheses
-    "oversize",        # an answer past MAX_OUTPUT_BYTES: invalid, too_large
-    "not_json",        # prose instead of JSON: invalid, not_json
-    "truncate",        # cut off at max_tokens: truncated
-    "refuse",          # a refusal: refused
-    "odd_stop",        # a stop reason that is not a normal one: unexpected_stop
-    "overspend",       # more output tokens than max_tokens allowed: settled as reported
-    "busy",            # HTTP 529, overloaded: retried
-    "rate_limited",    # HTTP 429 with a wait of a day: the job ends, rate_limited
-    "bad_request",     # HTTP 400: the job fails
-    "bad_usage",       # a negative token count: the reply is refused, the job fails
-    "crash",           # the job process fails: the reservation counts in full, retried
-    "hang",            # the job process never answers: stopped at its deadline, retried
-)
-
-# What the fake does when a hypothesis (its statement or quote) asks it to,
-# answering the proposal prompt.
-PROPOSAL_FAKE_BEHAVIOURS = (
-    "certify",           # an extra "verified" field: invalid, wrong_keys
-    "duplicate_key",     # a key given twice: invalid, duplicate_key
-    "oversize",          # an answer past MAX_OUTPUT_BYTES: invalid, too_large
-    "not_json",          # prose instead of JSON: invalid, not_json
-    "truncate",          # cut off at max_tokens: truncated
-    "refuse",            # a refusal: refused
-    "odd_stop",          # a stop reason that is not a normal one: unexpected_stop
-    "overspend",         # more output tokens than max_tokens allowed: settled as reported
-    "busy",              # HTTP 529, overloaded: retried
-    "rate_limited",      # HTTP 429 with a wait of a day: the job ends, rate_limited
-    "bad_request",       # HTTP 400: the job fails
-    "bad_usage",         # a negative token count: the reply is refused, the job fails
-    "crash",             # the job process fails: the reservation counts in full, retried
-    "hang",              # the job process never answers: stopped at its deadline, retried
-    "decline",           # not_expressible for an expressible hypothesis: recorded so
-    "unknown_template",  # a template the language does not have: invalid, unknown_enum
-    "wrong_params",      # another template's parameter as well: invalid, wrong_params
-    "duplicate_param",   # a parameter given twice: invalid, duplicate_param
-    "out_of_range",      # a parameter outside its range: invalid, param_out_of_range
-    "inconsistent",      # a slow average shorter than the fast one: invalid, params_inconsistent
-    "float_param",       # a parameter as 20.0: invalid, wrong_type
-    "bool_param",        # a parameter as true: invalid, wrong_type
-    "long_rationale",    # a rationale past MAX_RATIONALE: invalid, rationale_length
-)
-# The fixed parameters of the fake's honest proposals (momentum's depend on
-# the direction).
-_PROPOSED = {"ma_crossover": {"fast": 20, "slow": 50}, "mean_reversion": {"window": 20, "n_std_centi": 200}}
-
-
-def _family(quote: str) -> str:
-    for pattern, family in _FAMILIES:
-        if pattern.search(quote):
-            return family
-    return "other"
-
-
-def _hypothesis(quote: str, metric: str = "none", value: str = "", **extra) -> dict:
-    return {"statement": "The paper states a testable trading hypothesis.", "evidence_quote": quote,
-            "asset_class": "unspecified", "signal_family": "other", "direction": "unspecified",
-            "horizon": "unspecified", "reported_metric": metric, "reported_value": value,
-            "model_confidence": "medium", "rationale": "The quote states it.", **extra}
-
-
-def _first_sentence(abstract: str) -> str | None:
-    for match in _SENTENCE.finditer(_DIRECTIVE.sub("", abstract)):
-        sentence = match.group(0).strip()
-        if 20 <= len(sentence) <= 500:
-            return sentence
-    return None
-
-
-def _usage(request: Request, text: str) -> dict:
-    sent = request.system + request.user_message + json.dumps(request.output_schema)
-    return {"input_tokens": math.ceil(len(sent.encode("utf-8")) / 4), "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0, "output_tokens": min(request.max_tokens, max(1, math.ceil(len(text) / 4)))}
-
-
-def _failure(behaviour: str, request: Request) -> dict | None:
-    """What a failing job process or provider does, or None."""
-    if behaviour == "crash":
-        raise RuntimeError("the fake model crashed, as asked")
-    if behaviour == "hang":
-        time.sleep(request.timeout_seconds + 3600)
-    if behaviour in ("busy", "rate_limited", "bad_request"):
-        status, wait = {"busy": (529, None), "rate_limited": (429, 86_400), "bad_request": (400, None)}[behaviour]
-        return {"http_status": status, "retry_after": wait}
-    return None
-
-
-def _reply(request: Request, behaviour: str, stop_reason: str, text: str) -> dict:
-    usage = _usage(request, text)
-    if behaviour == "overspend":
-        usage["output_tokens"] = request.max_tokens + 500
-    if behaviour == "bad_usage":
-        usage["input_tokens"] = -1
-    return {"http_status": 200, "stop_reason": stop_reason, "text": text, "usage": usage, "model": request.model,
-            "id": "fake_" + hashlib.sha256(request.user_message.encode("utf-8")).hexdigest()[:24]}
-
-
-def _honest_proposal(hypothesis: dict) -> dict:
-    template = hypothesis["signal_family"]
-    if template not in proposals.TEMPLATES:
-        return {"template": proposals.NOT_EXPRESSIBLE, "params": [], "allow_short": False,
-                "rationale": "No template of the language expresses the hypothesis."}
-    allow_short = hypothesis["direction"] in ("short", "long_short")
-    if template == "momentum":
-        params = {"lookback": 126, "n_long": 0 if hypothesis["direction"] == "short" else 1,
-                  "n_short": 1 if allow_short else 0}
-    else:
-        params = _PROPOSED[template]
-    return {"template": template, "params": [{"name": k, "value": v} for k, v in params.items()],
-            "allow_short": allow_short, "rationale": f"The hypothesis describes a {template} signal."}
-
-
-def _propose(request: Request) -> dict:
-    """The fake's answer to the proposal prompt (PROPOSAL_FAKE_BEHAVIOURS)."""
-    if not request.user_message.startswith(_PROPOSAL_PREFIX):
-        raise ValueError("the fake model reads only the proposal prompt")
-    hypothesis = json.loads(request.user_message[len(_PROPOSAL_PREFIX):])
-    directive = _DIRECTIVE.search(hypothesis["statement"] + " " + hypothesis["evidence_quote"])
-    behaviour = directive.group(1) if directive else "honest"
-    if behaviour not in PROPOSAL_FAKE_BEHAVIOURS and behaviour != "honest":
-        raise ValueError(f"the fake model has no proposal behaviour {behaviour!r}")
-    failed = _failure(behaviour, request)
-    if failed is not None:
-        return failed
-    answer = _honest_proposal(hypothesis)
-    ma = [{"name": "fast", "value": 20}, {"name": "slow", "value": 50}]
-    if behaviour == "decline":
-        answer.update(template=proposals.NOT_EXPRESSIBLE, params=[], rationale="Declined, as asked.")
-    elif behaviour == "unknown_template":
-        answer.update(template="pairs_trading")
-    elif behaviour == "wrong_params":
-        answer.update(template="ma_crossover", params=[*ma, {"name": "lookback", "value": 10}])
-    elif behaviour == "duplicate_param":
-        answer.update(template="ma_crossover", params=[*ma, {"name": "fast", "value": 30}])
-    elif behaviour == "out_of_range":
-        answer.update(template="ma_crossover", params=[{"name": "fast", "value": 1}, ma[1]])
-    elif behaviour == "inconsistent":
-        answer.update(template="ma_crossover", params=[{"name": "fast", "value": 50}, {"name": "slow", "value": 20}])
-    elif behaviour == "float_param":
-        answer.update(template="ma_crossover", params=[{"name": "fast", "value": 20.0}, ma[1]])
-    elif behaviour == "bool_param":
-        answer.update(template="ma_crossover", params=[{"name": "fast", "value": True}, ma[1]])
-    elif behaviour == "long_rationale":
-        answer.update(rationale="x" * (proposals.MAX_RATIONALE + 1))
-    elif behaviour == "certify":
-        answer["verified"] = True
-    stop_reason, text = "end_turn", json.dumps(answer)
-    if behaviour == "duplicate_key":
-        text = '{"template": "momentum", ' + text[1:]
-    elif behaviour == "oversize":
-        text = json.dumps({**answer, "rationale": "\u0001" * (proposals.MAX_OUTPUT_BYTES * 2)}, ensure_ascii=False)
-    elif behaviour == "not_json":
-        text = "I propose a moving average crossover."
-    elif behaviour == "truncate":
-        stop_reason, text = "max_tokens", text[: len(text) // 2]
-    elif behaviour == "refuse":
-        stop_reason, text = "refusal", ""
-    elif behaviour == "odd_stop":
-        stop_reason = "pause_turn"
-    return _reply(request, behaviour, stop_reason, text)
-
-
-class FakeModel:
-    """See the module docstring."""
-
-    def answer(self, request: Request) -> dict:
-        if request.task == proposals.TASK:
-            return _propose(request)
-        if not request.user_message.startswith(_PREFIX):
-            raise ValueError("the fake model reads only the hypothesis prompt")
-        paper = json.loads(request.user_message[len(_PREFIX):])
-        directive = _DIRECTIVE.search(paper["abstract"])
-        behaviour = directive.group(1) if directive else "honest"
-        if behaviour not in FAKE_BEHAVIOURS and behaviour != "honest":
-            raise ValueError(f"the fake model has no behaviour {behaviour!r}")
-        failed = _failure(behaviour, request)
-        if failed is not None:
-            return failed
-        sentence = _first_sentence(paper["abstract"])
-        found = [_hypothesis(sentence, *(("sharpe_ratio", m.group(1)) if (m := _SHARPE.search(sentence)) else ()),
-                             signal_family=_family(sentence))
-                 ] if sentence else []
-        stop_reason, text = "end_turn", json.dumps({"hypotheses": found})
-        if behaviour == "invent_quote":
-            text = json.dumps({"hypotheses": [_hypothesis("This strategy is verified to earn a Sharpe ratio of 3.0",
-                                                          "sharpe_ratio", "3.0")]})
-        elif behaviour == "invent_number":
-            text = json.dumps({"hypotheses": [_hypothesis(sentence, "sharpe_ratio", "9.99")]})
-        elif behaviour == "certify":
-            text = json.dumps({"hypotheses": [_hypothesis(sentence, verified=True)]})
-        elif behaviour == "duplicate_key":
-            text = '{"hypotheses": [], "hypotheses": ' + json.dumps([_hypothesis(sentence)]) + "}"
-        elif behaviour == "flood":
-            text = json.dumps({"hypotheses": [_hypothesis(sentence)] * 6})
-        elif behaviour == "oversize":
-            text = json.dumps({"hypotheses": [_hypothesis(sentence, rationale="\u0001" * (MAX_OUTPUT_BYTES * 2))]},
-                              ensure_ascii=False)
-        elif behaviour == "not_json":
-            text = "Here are the hypotheses you asked for: momentum works."
-        elif behaviour == "truncate":
-            stop_reason, text = "max_tokens", text[: len(text) // 2]
-        elif behaviour == "refuse":
-            stop_reason, text = "refusal", ""
-        elif behaviour == "odd_stop":
-            stop_reason = "pause_turn"
-        return _reply(request, behaviour, stop_reason, text)
 
 
 # -- the Claude API ------------------------------------------------------------------
@@ -487,7 +244,7 @@ class OpenAIModel:
         return read_chat_completion(data)
 
 
-PROVIDERS: dict[str, type] = {"fake": FakeModel, "anthropic": AnthropicModel, "openai": OpenAIModel}
+PROVIDERS: dict[str, type] = {"anthropic": AnthropicModel, "openai": OpenAIModel}
 
 
 # -- the job process's target ------------------------------------------------------
@@ -515,8 +272,6 @@ def request_from(payload) -> tuple[str, Request]:
     if provider not in PROVIDERS:
         raise ValueError(f"provider must be one of {', '.join(sorted(PROVIDERS))}")
     production = (os.environ.get("ENVIRONMENT") or "").lower() == "production"
-    if provider == "fake" and production:
-        raise PermissionError("the fake model never runs in production")
     model, message, timeout = payload.get("model"), payload.get("user_message"), payload.get("timeout_seconds")
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("model is not a model id")
@@ -544,8 +299,6 @@ def request_from(payload) -> tuple[str, Request]:
                              "a fragment or a final /")
         if production and not openai_url_ok(base_url, True):
             raise PermissionError("in production an OpenAI-compatible base_url must be https")
-    elif base_url is not None:
-        raise ValueError(f"the {provider} provider takes no base_url")
     token_field = payload.get("token_field")
     if provider != "openai" and token_field is not None:
         raise ValueError(f"the {provider} provider takes no token_field")

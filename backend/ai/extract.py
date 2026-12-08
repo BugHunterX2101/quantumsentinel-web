@@ -4,7 +4,8 @@ The AI worker runs this for an ``extract`` job (backend/ai/kinds.py) with
 the payload ``{"max_docs": 500}``, ``max_docs`` optional. It asks the model
 (AI_MODEL_PROVIDER, AI_MODEL) about every document not yet extracted with
 this document version, prompt version and model, newest first, in batches
-of BATCH, one request at a time. For each:
+of BATCH, one request at a time. It asks nothing unless that model has
+qualified (backend/ai/qualifications.py); the job fails instead. For each:
 
 1. It builds the prompt (hypotheses.prompt_for). A paper whose title is
    empty once normalised cannot be sent; it is skipped for the rest of the
@@ -52,7 +53,7 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 
-from . import child, documents, hypotheses, ledger, pacing, queue
+from . import child, documents, hypotheses, ledger, pacing, qualifications, queue
 from .worker import Interrupted
 
 log = logging.getLogger("backend.ai.extract")
@@ -146,12 +147,16 @@ class Asker:
     """What a driver that asks the model one question at a time shares
     (here and backend/ai/propose.py): the job's ownership, its end, the
     request path with its ledger actions and retries, and the guard around
-    the driver's loop. A subclass names its task (WHAT, PROMPT_VERSION,
-    COUNTS, which include input_tokens and output_tokens) and gives
-    ``check_payload`` and ``loop``."""
+    the driver's loop, which refuses a model that has not qualified
+    (qualifications.key_for: keyed by the hypothesis prompt version, the
+    only one the benchmark measures, whatever the driver's own). A subclass
+    names its task (WHAT, PROMPT_VERSION, COUNTS, which include input_tokens
+    and output_tokens) and gives ``check_payload`` and ``loop``; only the
+    qualification driver sets NEEDS_QUALIFICATION false."""
     WHAT: str
     PROMPT_VERSION: str
     COUNTS: tuple[str, ...]
+    NEEDS_QUALIFICATION = True
 
     def __init__(self, worker, job: dict, spec):
         self.worker, self.job, self.spec = worker, job, spec
@@ -203,6 +208,13 @@ class Asker:
             return self.fail("no model provider is configured (AI_MODEL_PROVIDER)")
         deadline = time.monotonic() + self.spec.timeout_seconds
         try:
+            if self.NEEDS_QUALIFICATION:
+                key = qualifications.key_for(self.settings)
+                with self.conn.transaction():
+                    passed = qualifications.qualified(self.conn, self.schema, key)
+                if not passed:
+                    return self.fail(f"{key.describe()} has not qualified with this prompt and policy"
+                                     " (manage ai-qualify)")
             return self.loop(limit, deadline)
         except ledger.BudgetExhausted as exc:
             log.info("%s %s: %s", self.WHAT, self.job["id"], exc)

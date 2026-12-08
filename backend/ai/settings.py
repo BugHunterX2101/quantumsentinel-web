@@ -27,11 +27,21 @@ CROSSREF_URL = "https://api.crossref.org"
 # production.
 ANTHROPIC_URL = "https://api.anthropic.com"
 _API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
+# An OpenAI-compatible provider's key: longer than the others (an OpenAI
+# project key is about 164 characters) and, at some providers, with dots.
+OPENAI_API_KEY = re.compile(r"[A-Za-z0-9._-]{8,256}")
+# How an OpenAI-compatible request caps its output. max_tokens is what most
+# providers take (NVIDIA's API catalog, Groq, OpenRouter, vLLM); OpenAI's
+# reasoning models refuse it and take max_completion_tokens instead. There
+# is no fallback from one to the other: a provider that ignored the field it
+# was sent would answer without a cap.
+OPENAI_TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 # The research model (backend/ai/models.py, backend/ai/extract.py). The
 # provider is unset by default, so no extraction runs until one is chosen;
-# ``fake`` is refused in production, and ``anthropic`` needs
-# AI_ANTHROPIC_API_KEY.
-MODEL_PROVIDERS = ("fake", "anthropic")
+# ``fake`` is refused in production, ``anthropic`` needs AI_ANTHROPIC_API_KEY,
+# and ``openai`` (any OpenAI-compatible chat completions API) needs
+# AI_OPENAI_API_KEY and AI_OPENAI_BASE_URL.
+MODEL_PROVIDERS = ("fake", "anthropic", "openai")
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_DAILY_TOKENS = 10 ** 9
 # A model id, as every module of the AI tier and the database (migration
@@ -78,6 +88,19 @@ def _number(name: str, default: str, environ, minimum: float) -> float:
     return value
 
 
+def openai_url_ok(url, production: bool) -> bool:
+    """Whether ``url`` may be an OpenAI-compatible provider's base URL: http(s)
+    (only https in production), printable ASCII, no user, query, fragment or
+    final /. Which hosts a job process can reach is the egress proxy's to
+    say (deploy/smokescreen/acl.yaml), not this."""
+    if not isinstance(url, str) or not re.fullmatch(r"https?://[!-~]+", url) or url.endswith("/"):
+        return False
+    if production and not url.startswith("https://"):
+        return False
+    authority = url.split("://", 1)[1].split("/", 1)[0]
+    return authority != "" and not any(c in url for c in "?#") and "@" not in authority
+
+
 def libpq_url(url: str) -> str:
     """A SQLAlchemy-style psycopg URL, as libpq takes it."""
     for prefix in ("postgresql+psycopg://", "postgresql://", "postgres://"):
@@ -107,6 +130,12 @@ class Settings:
     # The Claude API key, required with the anthropic provider; out of
     # repr() like the OpenAlex key.
     anthropic_api_key: str | None = field(default=None, repr=False)
+    # An OpenAI-compatible provider: the base URL its paths start from (as
+    # https://api.openai.com/v1 or https://integrate.api.nvidia.com/v1), its
+    # key, out of repr() like the others, and the field that caps output.
+    openai_base_url: str | None = None
+    openai_api_key: str | None = field(default=None, repr=False)
+    openai_token_field: str = "max_tokens"
     model_provider: str | None = None
     model: str = DEFAULT_MODEL
     # The most input and output tokens all AI workers together may use in a
@@ -160,6 +189,19 @@ def load(environ=None) -> Settings:
         raise SettingsError("AI_ANTHROPIC_API_KEY must be 8 to 128 letters, digits, - or _")
     if model_provider == "anthropic" and anthropic_api_key is None:
         raise SettingsError("AI_MODEL_PROVIDER=anthropic needs AI_ANTHROPIC_API_KEY (or AI_ANTHROPIC_API_KEY_FILE)")
+    openai_base_url = setting("AI_OPENAI_BASE_URL", None, environ)
+    if openai_base_url is not None and not openai_url_ok(openai_base_url, environment == "production"):
+        raise SettingsError("AI_OPENAI_BASE_URL must be an http(s) URL (https in production) without a user, "
+                            "a query, a fragment or a final /")
+    openai_api_key = setting("AI_OPENAI_API_KEY", None, environ)
+    if openai_api_key is not None and not OPENAI_API_KEY.fullmatch(openai_api_key):
+        raise SettingsError("AI_OPENAI_API_KEY must be 8 to 256 letters, digits, ., - or _")
+    openai_token_field = setting("AI_OPENAI_TOKEN_FIELD", "max_tokens", environ)
+    if openai_token_field not in OPENAI_TOKEN_FIELDS:
+        raise SettingsError(f"AI_OPENAI_TOKEN_FIELD must be one of {', '.join(OPENAI_TOKEN_FIELDS)}")
+    if model_provider == "openai" and (openai_api_key is None or openai_base_url is None):
+        raise SettingsError("AI_MODEL_PROVIDER=openai needs AI_OPENAI_API_KEY (or AI_OPENAI_API_KEY_FILE) "
+                            "and AI_OPENAI_BASE_URL")
     model = setting("AI_MODEL", DEFAULT_MODEL, environ)
     if not MODEL_ID.fullmatch(model or ""):
         raise SettingsError("AI_MODEL must be a model id (letters, digits and . : @ _ / -)")
@@ -188,6 +230,9 @@ def load(environ=None) -> Settings:
         crossref_url=service_urls["AI_CROSSREF_URL"],
         anthropic_url=service_urls["AI_ANTHROPIC_URL"],
         anthropic_api_key=anthropic_api_key,
+        openai_base_url=openai_base_url,
+        openai_api_key=openai_api_key,
+        openai_token_field=openai_token_field,
         openalex_api_key=openalex_api_key,
         model_provider=model_provider,
         model=model,

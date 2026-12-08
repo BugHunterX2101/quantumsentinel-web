@@ -110,7 +110,7 @@ def test_the_request_takes_the_prompt_schema_and_limit_from_the_code_never_the_p
 
 
 @pytest.mark.parametrize("overrides, message", [
-    ({"provider": "openai"}, "provider must be one of"), ({"provider": None}, "provider must be one of"),
+    ({"provider": "gemini"}, "provider must be one of"), ({"provider": None}, "provider must be one of"),
     ({"model": "Claude Opus"}, "model id"), ({"model": ""}, "model id"), ({"model": 5}, "model id"),
     ({"user_message": ""}, "user_message"), ({"user_message": "x" * (models.MAX_USER_MESSAGE + 1)}, "user_message"),
     ({"timeout_seconds": 0}, "timeout_seconds"), ({"timeout_seconds": 601}, "timeout_seconds"),
@@ -134,7 +134,7 @@ def test_the_fake_never_runs_in_production(monkeypatch):
 
 
 @pytest.mark.parametrize("environ, message", [
-    ({"AI_MODEL_PROVIDER": "openai"}, "AI_MODEL_PROVIDER must be one of"),
+    ({"AI_MODEL_PROVIDER": "gemini"}, "AI_MODEL_PROVIDER must be one of"),
     ({"AI_MODEL": "Opus!"}, "AI_MODEL must be a model id"),
     ({"AI_MODEL": "/meta/llama-3.3-70b-instruct"}, "AI_MODEL must be a model id"),
     ({"AI_MODEL": "m" * 129}, "AI_MODEL must be a model id"),

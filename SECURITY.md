@@ -202,8 +202,12 @@
   and any private, loopback or link-local address (cloud metadata
   included), with 407. It logs every decision. The AI worker loads no env
   file, so it holds no secret but its own database password and, if the
-  operator sets them, OpenAlex's free API key and the Claude API key. The
-  Claude key reaches a job process only in its stdin payload.
+  operator sets them, OpenAlex's free API key and the key of the research
+  model's provider (the Claude API, or an OpenAI-compatible API). A model
+  key reaches a job process only in its stdin payload, and the request
+  follows no redirect. An OpenAI-compatible provider's base URL is the
+  operator's choice (https in production); its host is reachable only once
+  the operator adds it to smokescreen's allow-list.
 - Paper metadata from the internet is parsed only in an AI job process,
   and only if it is UTF-8 with no DTD, so no XML entity can be declared or
   expanded. The AI worker checks every field of the job's result again

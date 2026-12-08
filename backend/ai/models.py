@@ -3,9 +3,9 @@
 The extract driver (backend/ai/extract.py) never calls a model itself. For
 each paper it runs ``answer`` in a job process (backend/ai/child.py) with
 the payload ``{"provider", "model", "user_message", "timeout_seconds"}``,
-plus, for a provider that needs them, ``api_key`` and ``base_url``: handed to
-that process alone, like the OpenAlex key, and in no payload the database
-keeps.
+plus, for a provider that needs them, ``api_key`` and ``base_url`` (and, for
+``openai``, ``token_field``): handed to that process alone, like the OpenAlex
+key, and in no payload the database keeps.
 
 The system prompt, the output schema, max_tokens and the effort are not in
 the payload:
@@ -49,23 +49,46 @@ Providers (PROVIDERS):
   structured-output schema and the task's effort go in ``output_config``;
   no thinking or sampling parameter is sent. In production the base URL can
   only be ANTHROPIC_URL.
+
+* ``openai``: any OpenAI-compatible chat completions API (OpenAI, NVIDIA's
+  API catalog, Groq, OpenRouter, a vLLM server...), over plain HTTP
+  (OpenAIModel): one POST to ``<base_url>/chat/completions``, with the key
+  as a bearer token. Like the Claude provider it makes one attempt and
+  follows no redirect; the proxy comes only from HTTP_PROXY/HTTPS_PROXY, as
+  in backend/ai/oai_fetch.py. The output schema goes in ``response_format``
+  as a strict ``json_schema`` named for the task, and nothing else does: no
+  JSON-mode or provider-specific fallback, and no sampling or reasoning
+  parameter. Whether a model keeps to the schema is the qualification
+  gate's to find out. The reply is read into the Claude provider's shape:
+  ``finish_reason`` stop, length and content_filter become end_turn,
+  max_tokens and refusal (as does a ``refusal`` in the message), any other
+  is passed on as it is; only the message's ``content`` is read, never a
+  reasoning field; ``prompt_tokens``, which counts cached tokens too,
+  becomes input_tokens. A 200 without both token counts is no answer: the
+  job process fails, so the reservation counts in full rather than as
+  nothing. In production the base URL must be https; which hosts are
+  reachable is the egress proxy's allow-list (deploy/smokescreen/acl.yaml).
 """
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from . import proposals
 from .hypotheses import EFFORT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
-from .settings import ANTHROPIC_URL, MODEL_ID
+from .settings import ANTHROPIC_URL, MODEL_ID, OPENAI_API_KEY, OPENAI_TOKEN_FIELDS, openai_url_ok
 
-PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url", "task"})
+PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url", "task",
+                          "token_field"})
 MAX_USER_MESSAGE = 64 * 1024
 MAX_TIMEOUT_SECONDS = 600
 _API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
@@ -103,6 +126,7 @@ class Request:
     task: str = "hypotheses"
     base_url: str | None = None
     effort: str = EFFORT
+    token_field: str = "max_tokens"
 
 
 class ResearchModel(Protocol):
@@ -378,7 +402,92 @@ class AnthropicModel:
                 "model": message.model, "id": message.id}
 
 
-PROVIDERS: dict[str, type] = {"fake": FakeModel, "anthropic": AnthropicModel}
+# -- OpenAI-compatible APIs -------------------------------------------------------------
+
+OPENAI_USER_AGENT = "quantumsentinel-ai-model/1"
+# The most of a chat completion read: the task's answer (at most 64 KiB, as
+# much as six times longer as JSON text) and its envelope.
+MAX_RESPONSE_BYTES = 1 << 20
+_OPENAI_STOPS = {"stop": "end_turn", "length": "max_tokens", "content_filter": "refusal"}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError with the 3xx status
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    proxies = {scheme: os.environ[name] for scheme, name in (("http", "HTTP_PROXY"), ("https", "HTTPS_PROXY"))
+               if os.environ.get(name)}
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect())
+
+
+def _count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("the answer does not say how many tokens it used")
+    return value
+
+
+def read_chat_completion(body: bytes) -> dict:
+    """A chat completion, read into the Claude provider's reply shape; raises
+    ValueError when it is not one."""
+    try:
+        out = json.loads(body)
+    except ValueError:
+        raise ValueError("the answer is not JSON") from None
+    choices = out.get("choices") if isinstance(out, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) \
+            or not isinstance(choices[0].get("message"), dict):
+        raise ValueError("the answer is not a chat completion")
+    usage = out.get("usage")
+    if not isinstance(usage, dict):
+        raise ValueError("the answer does not say how many tokens it used")
+    counts = {"input_tokens": _count(usage.get("prompt_tokens")), "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0, "output_tokens": _count(usage.get("completion_tokens"))}
+    choice, message = choices[0], choices[0]["message"]
+    content, refusal, finish = message.get("content"), message.get("refusal"), choice.get("finish_reason")
+    if isinstance(refusal, str) and refusal:
+        stop_reason, text = "refusal", ""
+    else:
+        stop_reason = _OPENAI_STOPS.get(finish, finish) if isinstance(finish, str) else None
+        text = content if isinstance(content, str) else ""
+    return {"http_status": 200, "stop_reason": stop_reason, "text": text, "usage": counts,
+            "model": out.get("model"), "id": out.get("id")}
+
+
+class OpenAIModel:
+    """See the module docstring."""
+
+    def answer(self, request: Request) -> dict:
+        body = {"model": request.model, "stream": False, request.token_field: request.max_tokens,
+                "messages": [{"role": "system", "content": request.system},
+                             {"role": "user", "content": request.user_message}],
+                "response_format": {"type": "json_schema", "json_schema": {
+                    "name": request.task, "schema": request.output_schema, "strict": True}}}
+        post = urllib.request.Request(
+            request.base_url + "/chat/completions", data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Authorization": f"Bearer {request.api_key}", "Content-Type": "application/json",
+                     "Accept": "application/json", "Accept-Encoding": "identity", "User-Agent": OPENAI_USER_AGENT})
+        try:
+            # request_from allows only an http(s) base URL.
+            with _opener().open(post, timeout=request.timeout_seconds) as response:  # nosec B310
+                status, headers = response.status, response.headers
+                data = response.read(MAX_RESPONSE_BYTES + 1) if status == 200 else b""
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return {"http_status": exc.code, "retry_after": _retry_after(exc.headers)}
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            # Only the class: the message could name the URL, and nothing of
+            # the request leaves this process.
+            raise ConnectionError(f"the model provider request failed: {type(exc).__name__}") from None
+        if status != 200:
+            return {"http_status": status, "retry_after": _retry_after(headers)}
+        if len(data) > MAX_RESPONSE_BYTES:
+            raise ValueError(f"the answer is larger than {MAX_RESPONSE_BYTES} bytes")
+        return read_chat_completion(data)
+
+
+PROVIDERS: dict[str, type] = {"fake": FakeModel, "anthropic": AnthropicModel, "openai": OpenAIModel}
 
 
 # -- the job process's target ------------------------------------------------------
@@ -427,14 +536,28 @@ def request_from(payload) -> tuple[str, Request]:
             raise ValueError("base_url must be an http(s) URL without a query or a final /")
         if production and base_url != ANTHROPIC_URL:
             raise PermissionError(f"in production the Claude API is {ANTHROPIC_URL}")
+    elif provider == "openai":
+        if api_key is None or not OPENAI_API_KEY.fullmatch(api_key):
+            raise ValueError("the openai provider needs an api_key of 8 to 256 letters, digits, ., - or _")
+        if not openai_url_ok(base_url, False):
+            raise ValueError("the openai provider needs a base_url: an http(s) URL without a user, a query, "
+                             "a fragment or a final /")
+        if production and not openai_url_ok(base_url, True):
+            raise PermissionError("in production an OpenAI-compatible base_url must be https")
     elif base_url is not None:
         raise ValueError(f"the {provider} provider takes no base_url")
+    token_field = payload.get("token_field")
+    if provider != "openai" and token_field is not None:
+        raise ValueError(f"the {provider} provider takes no token_field")
+    token_field = "max_tokens" if token_field is None else token_field
+    if token_field not in OPENAI_TOKEN_FIELDS:
+        raise ValueError(f"token_field must be one of {', '.join(OPENAI_TOKEN_FIELDS)}")
     name = payload.get("task", "hypotheses")
     if not isinstance(name, str) or name not in TASKS:
         raise ValueError(f"task must be one of {', '.join(sorted(TASKS))}")
     task = TASKS[name]
     return provider, Request(model, task.system, message, task.output_schema, task.max_tokens, float(timeout),
-                             api_key, name, base_url, task.effort)
+                             api_key, name, base_url, task.effort, token_field)
 
 
 def answer(payload: dict) -> dict:

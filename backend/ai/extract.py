@@ -239,6 +239,9 @@ class Asker:
             # To the job process alone: run_child writes the payload to its
             # stdin, and no row or log line holds it.
             payload["api_key"], payload["base_url"] = self.settings.anthropic_api_key, self.settings.anthropic_url
+        elif self.settings.model_provider == "openai":
+            payload["api_key"], payload["base_url"] = self.settings.openai_api_key, self.settings.openai_base_url
+            payload["token_field"] = self.settings.openai_token_field
         try:
             out = self.worker.run_child(self.job, self.spec.target, payload, self.spec.child_timeout_seconds,
                                         self.spec.child_output_max_bytes)

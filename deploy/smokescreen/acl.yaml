@@ -4,6 +4,7 @@
 #                      redirects here)
 #   api.openalex.org   OpenAlex
 #   api.crossref.org   Crossref
+#   api.anthropic.com  the Claude API (the research model's anthropic provider)
 version: v1
 services: []
 default:
@@ -14,3 +15,4 @@ default:
     - oaipmh.arxiv.org
     - api.openalex.org
     - api.crossref.org
+    - api.anthropic.com

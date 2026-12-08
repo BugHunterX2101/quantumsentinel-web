@@ -3,10 +3,12 @@
 The extract driver (backend/ai/extract.py) never calls a model itself. For
 each paper it runs ``answer`` in a job process (backend/ai/child.py) with
 the payload ``{"provider", "model", "user_message", "timeout_seconds"}``,
-plus, for a provider that needs one, ``api_key``: handed to that process
-alone, like the OpenAlex key, and in no payload the database keeps.
+plus, for a provider that needs them, ``api_key`` and ``base_url``: handed to
+that process alone, like the OpenAlex key, and in no payload the database
+keeps.
 
-The system prompt, the output schema and max_tokens are not in the payload:
+The system prompt, the output schema, max_tokens and the effort are not in
+the payload:
 ``answer`` takes them from the code of the payload's ``task`` (TASKS):
 ``hypotheses`` (the default) from backend/ai/hypotheses.py, ``proposal``
 from backend/ai/proposals.py (the propose driver, backend/ai/propose.py).
@@ -40,7 +42,13 @@ Providers (PROVIDERS):
   the proposal prompt it proposes that template with fixed parameters,
   unless the hypothesis holds a directive (PROPOSAL_FAKE_BEHAVIOURS).
 
-R5-2 adds the Claude provider.
+* ``anthropic``: the Claude API, through the official SDK (AnthropicModel).
+  One request per job process: the SDK's own retries are off, because the
+  driver retries a job and counts its tokens; redirects are not followed,
+  because the API never sends one and the key would go with it. The
+  structured-output schema and the task's effort go in ``output_config``;
+  no thinking or sampling parameter is sent. In production the base URL can
+  only be ANTHROPIC_URL.
 """
 from __future__ import annotations
 
@@ -54,27 +62,32 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from . import proposals
-from .hypotheses import MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
+from .hypotheses import EFFORT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
+from .settings import ANTHROPIC_URL
 
-PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "task"})
+PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url", "task"})
 MAX_USER_MESSAGE = 64 * 1024
 MAX_TIMEOUT_SECONDS = 600
 _MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
+_API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
+_BASE_URL = re.compile(r"https?://[!-~]+")
+_RETRY_AFTER = re.compile(r"[0-9]{1,9}")
 
 
 @dataclass(frozen=True)
 class Task:
-    """What a prompt is: its system prompt, output schema and limits."""
+    """What a prompt is: its system prompt, output schema, limits and effort."""
     system: str
     output_schema: dict
     max_tokens: int
     max_output_bytes: int
+    effort: str
 
 
 TASKS: dict[str, Task] = {
-    "hypotheses": Task(SYSTEM_PROMPT, OUTPUT_SCHEMA, MAX_OUTPUT_TOKENS, MAX_OUTPUT_BYTES),
+    "hypotheses": Task(SYSTEM_PROMPT, OUTPUT_SCHEMA, MAX_OUTPUT_TOKENS, MAX_OUTPUT_BYTES, EFFORT),
     proposals.TASK: Task(proposals.SYSTEM_PROMPT, proposals.OUTPUT_SCHEMA, proposals.MAX_OUTPUT_TOKENS,
-                         proposals.MAX_OUTPUT_BYTES),
+                         proposals.MAX_OUTPUT_BYTES, proposals.EFFORT),
 }
 
 
@@ -89,6 +102,8 @@ class Request:
     timeout_seconds: float
     api_key: str | None = field(default=None, repr=False)
     task: str = "hypotheses"
+    base_url: str | None = None
+    effort: str = EFFORT
 
 
 class ResearchModel(Protocol):
@@ -324,7 +339,47 @@ class FakeModel:
         return _reply(request, behaviour, stop_reason, text)
 
 
-PROVIDERS: dict[str, type] = {"fake": FakeModel}
+# -- the Claude API ------------------------------------------------------------------
+
+def _retry_after(headers) -> int | None:
+    value = (headers.get("retry-after") or "").strip() if headers is not None else ""
+    return int(value) if _RETRY_AFTER.fullmatch(value) else None
+
+
+class AnthropicModel:
+    """See the module docstring."""
+
+    def answer(self, request: Request) -> dict:
+        # Imported here: only a job process that asks Claude pays for the SDK.
+        import anthropic
+
+        timeout = anthropic.Timeout(request.timeout_seconds, connect=min(10.0, request.timeout_seconds))
+        http = anthropic.DefaultHttpxClient(follow_redirects=False, timeout=timeout)
+        client = anthropic.Anthropic(api_key=request.api_key, base_url=request.base_url, max_retries=0,
+                                     timeout=timeout, http_client=http)
+        with client:
+            try:
+                message = client.messages.create(
+                    model=request.model, max_tokens=request.max_tokens, system=request.system,
+                    messages=[{"role": "user", "content": request.user_message}],
+                    output_config={"format": {"type": "json_schema", "schema": request.output_schema},
+                                   "effort": request.effort})
+            except anthropic.APIStatusError as exc:
+                return {"http_status": exc.status_code, "retry_after": _retry_after(exc.response.headers)}
+            except anthropic.AnthropicError as exc:
+                # Only the class: the SDK's message or its cause could name
+                # the URL, and nothing of the request leaves this process.
+                raise ConnectionError(f"the Claude API request failed: {type(exc).__name__}") from None
+        usage = message.usage
+        return {"http_status": 200, "stop_reason": message.stop_reason,
+                "text": "".join(block.text for block in message.content if block.type == "text"),
+                "usage": {name: getattr(usage, name, None) or 0
+                          for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                                       "output_tokens")},
+                "model": message.model, "id": message.id}
+
+
+PROVIDERS: dict[str, type] = {"fake": FakeModel, "anthropic": AnthropicModel}
 
 
 # -- the job process's target ------------------------------------------------------
@@ -351,7 +406,8 @@ def request_from(payload) -> tuple[str, Request]:
     provider = payload.get("provider")
     if provider not in PROVIDERS:
         raise ValueError(f"provider must be one of {', '.join(sorted(PROVIDERS))}")
-    if provider == "fake" and (os.environ.get("ENVIRONMENT") or "").lower() == "production":
+    production = (os.environ.get("ENVIRONMENT") or "").lower() == "production"
+    if provider == "fake" and production:
         raise PermissionError("the fake model never runs in production")
     model, message, timeout = payload.get("model"), payload.get("user_message"), payload.get("timeout_seconds")
     if not isinstance(model, str) or not _MODEL.fullmatch(model):
@@ -360,15 +416,26 @@ def request_from(payload) -> tuple[str, Request]:
         raise ValueError(f"user_message must be text of at most {MAX_USER_MESSAGE} characters")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_seconds must be from 1 to {MAX_TIMEOUT_SECONDS}")
-    api_key = payload.get("api_key")
+    api_key, base_url = payload.get("api_key"), payload.get("base_url")
     if api_key is not None and not isinstance(api_key, str):
         raise ValueError("api_key must be text")
+    if provider == "anthropic":
+        if api_key is None or not _API_KEY.fullmatch(api_key):
+            raise ValueError("the anthropic provider needs an api_key of 8 to 128 letters, digits, - or _")
+        base_url = ANTHROPIC_URL if base_url is None else base_url
+        if not isinstance(base_url, str) or not _BASE_URL.fullmatch(base_url) or any(c in base_url for c in "?#") \
+                or base_url.endswith("/"):
+            raise ValueError("base_url must be an http(s) URL without a query or a final /")
+        if production and base_url != ANTHROPIC_URL:
+            raise PermissionError(f"in production the Claude API is {ANTHROPIC_URL}")
+    elif base_url is not None:
+        raise ValueError(f"the {provider} provider takes no base_url")
     name = payload.get("task", "hypotheses")
     if not isinstance(name, str) or name not in TASKS:
         raise ValueError(f"task must be one of {', '.join(sorted(TASKS))}")
     task = TASKS[name]
     return provider, Request(model, task.system, message, task.output_schema, task.max_tokens, float(timeout),
-                             api_key, name)
+                             api_key, name, base_url, task.effort)
 
 
 def answer(payload: dict) -> dict:

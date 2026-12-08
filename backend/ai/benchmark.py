@@ -368,7 +368,9 @@ def run(provider: str, model: str, *, bench: BenchmarkSet | None = None,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.ai.benchmark", description=__doc__.split("\n")[0])
-    parser.add_argument("--provider", required=True, choices=sorted(models.PROVIDERS))
+    # Only the fake from the command line: a metered provider waits until the
+    # benchmark can count what a run costs.
+    parser.add_argument("--provider", required=True, choices=["fake"])
     parser.add_argument("--model", required=True)
     parser.add_argument("--fake-behaviour")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)

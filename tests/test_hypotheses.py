@@ -307,10 +307,10 @@ def test_the_prompt_version_is_pinned_and_follows_everything_that_shapes_the_ans
     """Changing the prompt, the schema or the output cap must be a reviewed
     change of this value, as it lets every paper be extracted again."""
     assert hypotheses.PROMPT_VERSION == \
-        "qs-prompt-sha256-v1:bd445ceab065f480e6a29e301580633848dd14aa9901419cdb67bb389983ad88"
+        "qs-prompt-sha256-v1:c61339241ab9476f99c64699db6a46629824087d34767bd128b671ddbf85c90f"
     assert hypotheses._prompt_version() == hypotheses.PROMPT_VERSION
     for name, value in (("MAX_OUTPUT_TOKENS", 4097), ("SYSTEM_PROMPT", hypotheses.SYSTEM_PROMPT + " "),
-                        ("USER_TEMPLATE", "Paper:\n{paper}"),
+                        ("USER_TEMPLATE", "Paper:\n{paper}"), ("EFFORT", "high"),
                         ("OUTPUT_SCHEMA", {**hypotheses.OUTPUT_SCHEMA, "description": "x"})):
         with monkeypatch.context() as patched:
             patched.setattr(hypotheses, name, value)

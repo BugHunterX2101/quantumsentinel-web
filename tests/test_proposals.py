@@ -254,7 +254,7 @@ def test_the_prompt_version_hashes_what_shapes_the_answer(monkeypatch):
     version = proposals._prompt_version()
     assert version == proposals.PROMPT_VERSION and version.startswith("qs-prompt-sha256-v1:")
     for name, value in (("SYSTEM_PROMPT", "other"), ("USER_TEMPLATE", "{hypothesis}"), ("MAX_OUTPUT_TOKENS", 2048),
-                        ("OUTPUT_SCHEMA", {}), ("TASK", "other")):
+                        ("OUTPUT_SCHEMA", {}), ("TASK", "other"), ("EFFORT", "high")):
         with monkeypatch.context() as patch:
             patch.setattr(proposals, name, value)
             assert proposals._prompt_version() != version, name

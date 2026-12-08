@@ -235,6 +235,10 @@ class Asker:
                    "user_message": user_message, "timeout_seconds": REQUEST_TIMEOUT_SECONDS}
         if task is not None:
             payload["task"] = task
+        if self.settings.model_provider == "anthropic":
+            # To the job process alone: run_child writes the payload to its
+            # stdin, and no row or log line holds it.
+            payload["api_key"], payload["base_url"] = self.settings.anthropic_api_key, self.settings.anthropic_url
         try:
             out = self.worker.run_child(self.job, self.spec.target, payload, self.spec.child_timeout_seconds,
                                         self.spec.child_output_max_bytes)

@@ -2,3 +2,6 @@
 frontend/vendor/** -text
 # Shell scripts run on Linux, where a carriage return breaks every line.
 *.sh text eol=lf
+# The licence files are pinned by hash (tests/test_licence.py): never convert them.
+/LICENSE -text
+/NOTICE -text

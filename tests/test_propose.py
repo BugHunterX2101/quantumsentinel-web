@@ -255,6 +255,9 @@ def test_a_paper_is_extracted_then_its_hypothesis_proposed_by_the_two_stages(pro
     assert (row["fast"], row["slow"]) == (20, 50)
 
 
+OTHER_MODEL = "meta/Llama-3.3-70B-Instruct"
+
+
 def test_each_hypothesis_is_asked_about_once_per_prompt_and_model_newest_extraction_first(prop):
     prop.extraction(1, hyp(family="momentum"))
     newest = prop.extraction(2, hyp(), hyp(family="value"))
@@ -266,13 +269,13 @@ def test_each_hypothesis_is_asked_about_once_per_prompt_and_model_newest_extract
     ended, job = prop.run()
     assert ended == "succeeded" and (job["result"]["hypotheses"], job["result"]["caught_up"]) == (0, True)
     assert len(prop.proposals()) == 3 and len(prop.reservations()) == 2
-    # Another model asks only about the hypotheses its own extractions found.
-    ended, job = prop.run(AI_MODEL="claude-sonnet-5-5")
+    # Another model (an OpenAI-compatible provider's id) asks only about the hypotheses its own extractions found.
+    ended, job = prop.run(AI_MODEL=OTHER_MODEL)
     assert ended == "succeeded" and (job["result"]["hypotheses"], job["result"]["caught_up"]) == (0, True)
-    prop.extraction(1, hyp(family="mean_reversion"), model="claude-sonnet-5-5")
-    ended, job = prop.run(AI_MODEL="claude-sonnet-5-5")
+    prop.extraction(1, hyp(family="mean_reversion"), model=OTHER_MODEL)
+    ended, job = prop.run(AI_MODEL=OTHER_MODEL)
     assert ended == "succeeded" and job["result"]["proposed"] == 1
-    assert [r["requested_model"] for r in prop.proposals()][-1] == "claude-sonnet-5-5"
+    assert [r["requested_model"] for r in prop.proposals()][-1] == OTHER_MODEL
     assert len(prop.reservations()) == 3
 
 

@@ -58,6 +58,7 @@ from psycopg import Connection, sql
 from .documents import canonical
 from .hypotheses import PROMPT_SCHEME, normalise, outcome_of, too_deep
 from .ledger import Usage
+from .settings import MODEL_ID
 
 TASK = "proposal"
 TEMPLATES = ("ma_crossover", "momentum", "mean_reversion")
@@ -309,7 +310,6 @@ def check_output(stop_reason, answer) -> Checked:
 
 # -- recording ----------------------------------------------------------------------
 
-_MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
 _RESPONSE_ID = re.compile(r"[!-~]{1,128}")
 _STOP_REASON = re.compile(r"[a-z_]{1,32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -324,7 +324,7 @@ def _t(schema: str, name: str) -> sql.Composable:
 
 
 def _model_id(model: str) -> str:
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("requested_model is not a model id")
     return model
 
@@ -348,7 +348,7 @@ def record_proposal(conn: Connection, schema: str, *, job_id: str, extraction_id
     version and model. A request that got no answer must leave no row."""
     if checked.status not in STATUSES or checked.status == "out_of_scope":
         raise ValueError(f"not an answer's status: {checked.status!r}")
-    if response_model is not None and not (isinstance(response_model, str) and _MODEL.fullmatch(response_model)):
+    if response_model is not None and not (isinstance(response_model, str) and MODEL_ID.fullmatch(response_model)):
         response_model = None
     if response_id is not None and not (isinstance(response_id, str) and _RESPONSE_ID.fullmatch(response_id)):
         response_id = None

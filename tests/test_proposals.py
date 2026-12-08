@@ -8,9 +8,7 @@ DSL the trusted tier parses an accepted proposal with) give the same answer
 on every boundary. The driver is tested end to end in tests/test_propose.py.
 """
 import hashlib
-import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 from psycopg import errors
@@ -20,7 +18,8 @@ from backend.ai import hypotheses, proposals
 from backend.ai.ledger import Usage
 from backend.ai.proposals import check_output
 from backend.services import strategy_spec
-from test_hypotheses import Db, MODEL, PROMPT as PAPER_PROMPT, GOLDEN, check_output as check_paper
+from backend.ai.settings import MODEL_ID
+from test_hypotheses import Db, MODEL, migration as migration_module, PROMPT as PAPER_PROMPT, GOLDEN, check_output as check_paper
 
 HYPOTHESIS = {"statement": "Time-series momentum in commodity futures earns a positive risk-adjusted return.",
               "evidence_quote": "earns an annualized Sharpe ratio of 0.85 over 1990–2010",
@@ -264,12 +263,10 @@ def test_the_prompt_version_hashes_what_shapes_the_answer(monkeypatch):
 # -- the table ----------------------------------------------------------------------
 
 def test_the_migration_checks_the_same_values_as_the_code():
-    path = Path(__file__).parents[1] / "backend" / "migrations" / "versions" / "0020_ai_proposals.py"
-    spec = importlib.util.spec_from_file_location("migration_0020", path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
+    migration = migration_module("0020_ai_proposals")
     assert migration.STATUSES == proposals.STATUSES and migration.ERRORS == proposals.ERRORS
-    assert migration.MODEL == "'^" + proposals._MODEL.pattern + "$'"
+    assert migration.MODEL == migration_module("0021_ai_model_ids").OLD_MODEL
+    assert proposals.MODEL_ID is MODEL_ID
     assert {p.strip('"') for p in migration.PARAMS} == set(proposals.PARAM_NAMES)
 
 
@@ -389,7 +386,7 @@ _NOT_PROPOSED = {"template": None, "fast": None, "slow": None, "allow_short": No
     {"status": "verified"}, {"status": "invalid"}, {"error": "not_json"},
     {"status": "invalid", "error": "bad", **_NOT_PROPOSED}, {"template": None}, {"allow_short": None},
     {"rationale": None}, {"rationale": "r" * 501}, {"template": "pairs_trading"}, {"input_sha256": None},
-    {"input_sha256": "X" * 64}, {"prompt_version": "v1"}, {"requested_model": "Claude"}, {"response_model": "a b"},
+    {"input_sha256": "X" * 64}, {"prompt_version": "v1"}, {"requested_model": "/claude-opus-5-5"}, {"response_model": "a b"},
     {"response_id": "a b"}, {"stop_reason": "End"}, {"output_tokens": -1}, {"lookback": 20}, {"slow": None},
     {"window": 20}, {"status": "out_of_scope", **_NOT_PROPOSED},
     {"status": "out_of_scope", "input_sha256": None, "output_tokens": 5, **_NOT_PROPOSED},

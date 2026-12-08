@@ -34,15 +34,15 @@ caller keeps that transaction short and never holds it across a request.
 """
 from __future__ import annotations
 
-import re
 import uuid
 from dataclasses import dataclass
 
 from psycopg import Connection, sql
 
+from .settings import MODEL_ID
+
 LOCK_PREFIX = "qs-ai-token-budget:"
 MAX_TOKENS = 10 ** 9
-_MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
 
 
 class BudgetExhausted(Exception):
@@ -111,7 +111,7 @@ def reserve(conn: Connection, schema: str, *, job_id: str, attempt: int, worker_
     for name, value in (("input_tokens", input_tokens), ("max_output_tokens", max_output_tokens)):
         if _count(name, value) < 1:
             raise ValueError(f"{name} must be at least 1")
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("model is not a model id")
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
         raise ValueError("attempt must be a whole number from 1")

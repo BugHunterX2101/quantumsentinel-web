@@ -61,6 +61,7 @@ from psycopg.types.json import Jsonb
 
 from .documents import MAX_ABSTRACT, MAX_TITLE, canonical
 from .ledger import Usage
+from .settings import MODEL_ID
 
 PROMPT_SCHEME = "qs-prompt-sha256-v1"
 MAX_HYPOTHESES = 5
@@ -415,7 +416,6 @@ def check_output(stop_reason, answer, prompt: Prompt) -> Checked:
 
 # -- recording ----------------------------------------------------------------------
 
-_MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
 _RESPONSE_ID = re.compile(r"[!-~]{1,128}")
 _STOP_REASON = re.compile(r"[a-z_]{1,32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -440,9 +440,9 @@ def record_extraction(conn: Connection, schema: str, *, job_id: str, document_id
     """
     if checked.status not in STATUSES:
         raise ValueError(f"unknown extraction status {checked.status!r}")
-    if not isinstance(requested_model, str) or not _MODEL.fullmatch(requested_model):
+    if not isinstance(requested_model, str) or not MODEL_ID.fullmatch(requested_model):
         raise ValueError("requested_model is not a model id")
-    if response_model is not None and not (isinstance(response_model, str) and _MODEL.fullmatch(response_model)):
+    if response_model is not None and not (isinstance(response_model, str) and MODEL_ID.fullmatch(response_model)):
         response_model = None
     if response_id is not None and not (isinstance(response_id, str) and _RESPONSE_ID.fullmatch(response_id)):
         response_id = None

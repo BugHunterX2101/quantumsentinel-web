@@ -46,7 +46,9 @@ def error(kind: str) -> dict:
 class FakeClaude:
     """POST /v1/messages on 127.0.0.1. Each request gets the next item of the
     script, (status, headers, body, delay), if any, or else an honest
-    message from the model it asked for."""
+    message from the model it asked for. As an egress proxy it answers a
+    plain-HTTP request in absolute form the same way, and refuses every
+    CONNECT, as smokescreen refuses a host it does not allow."""
 
     def __init__(self):
         self.script: list = []
@@ -61,8 +63,8 @@ class FakeClaude:
                     body = json.loads(raw)
                 except ValueError:
                     body = None
-                request = {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
-                           "body": body, "raw": raw}
+                request = {"method": "POST", "path": self.path,
+                           "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body, "raw": raw}
                 with fake.lock:
                     fake.requests.append(request)
                     item = fake.script.pop(0) if fake.script else None
@@ -81,6 +83,14 @@ class FakeClaude:
                     self.wfile.write(data)
                 except OSError:
                     pass
+
+            def do_CONNECT(self):  # noqa: N802 - http.server's name
+                with fake.lock:
+                    fake.requests.append({"method": "CONNECT", "path": self.path, "headers": {}, "body": None,
+                                          "raw": b""})
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def log_message(self, *args):
                 pass
@@ -213,6 +223,27 @@ def test_a_slow_answer_times_out_once(claude):
     assert (code, stdout) == (1, b"")
     assert stderr.strip().splitlines()[-1] == b"ConnectionError: the Claude API request failed: APITimeoutError"
     assert len(claude.requests) == 1 and time.monotonic() - started < 30
+
+
+# -- the egress proxy ------------------------------------------------------------------
+# In production a job process's only way out is smokescreen, named by
+# HTTPS_PROXY in its environment (backend/ai/child.py, CHILD_ENVIRONMENT).
+
+def test_a_plain_http_request_goes_through_the_proxy(claude, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", claude.base)
+    assert ok(payload("http://api.invalid"))["http_status"] == 200
+    [sent] = claude.requests
+    assert (sent["method"], sent["path"]) == ("POST", "http://api.invalid/v1/messages")
+    assert sent["headers"]["authorization"] == f"Bearer {TEST_KEY}"
+
+
+def test_an_https_request_tunnels_through_the_proxy_and_a_refusal_fails_the_process(claude, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", claude.base)
+    code, stdout, stderr = run(payload("https://api.invalid"))
+    assert [(r["method"], r["path"]) for r in claude.requests] == [("CONNECT", "api.invalid:443")]
+    assert (code, stdout) == (1, b"")
+    assert stderr.strip().splitlines()[-1] == b"ConnectionError: the Claude API request failed: APIConnectionError"
+    assert TEST_KEY.encode() not in stderr
 
 
 # -- the request's checks ----------------------------------------------------------

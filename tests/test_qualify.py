@@ -189,7 +189,7 @@ def test_a_key_changes_with_each_thing_a_verdict_depends_on(ai):
     others.append(qualifications.key_for(ai.settings(**base), dataclasses.replace(POLICY, bench_runs=2)))
     assert len({key.digest, *(other.digest for other in others)}) == 6
     # The key does not follow the API key, nor the other provider's settings.
-    assert qualifications.key_for(ai.settings(**{**base, "AI_OPENAI_API_KEY": "other-0123456789",
+    assert qualifications.key_for(ai.settings(**{**base, "AI_OPENAI_API_KEY": "other-0123456789",  # gitleaks:allow - fake
                                                  "AI_ANTHROPIC_URL": "https://elsewhere.example"})) == key
     anthropic = qualifications.key_for(ai.settings(AI_MODEL_PROVIDER="anthropic", AI_ANTHROPIC_API_KEY="canary-ai-key"))
     assert (anthropic.endpoint, anthropic.token_field) == ("https://api.anthropic.com", None)

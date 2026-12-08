@@ -55,7 +55,7 @@ from .documents import canonical, clean_text
 from .settings import MODEL_ID, MODEL_PROVIDERS
 
 SCHEME = "qs-qualify-sha256-v1"
-KEY_SCHEME = "qs-qualify-key-v1"
+KEY_SCHEME = "qs-qualify-key-v1"  # gitleaks:allow - a version label, not a key
 BENCH, HOLDOUT = "bench", "holdout"
 VERDICTS = ("qualified", "not_qualified")
 MAX_RUNS = 10

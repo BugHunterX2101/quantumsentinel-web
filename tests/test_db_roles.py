@@ -24,6 +24,7 @@ from backend.database import (Base, _alembic_config, _configure_session, current
                               head_revision, migrate)
 from backend.services import backtest_service, research_jobs, security_service
 from conftest import _admin, _libpq, schema_url
+from model_fake import model_api  # noqa: F401 - the adversarial model
 from research_job_helpers import InlineJobProcess
 
 _RELATIONS = ("SELECT c.relname FROM pg_class c WHERE c.relnamespace = %s::regnamespace"
@@ -781,9 +782,9 @@ def test_the_ai_worker_looks_up_metadata_as_its_own_role(provisioned, capsys, mo
                 conn.execute(statement)
 
 
-def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys):
+def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys, model_api):
     """The app role queues an extraction (manage ai-extract); the AI worker,
-    as qs_ai_worker, asks the fake model about each paper, reserves and
+    as qs_ai_worker, asks the adversarial model (tests/model_fake.py) about each paper, reserves and
     settles its tokens and records the answers. The app role only reads
     them; neither role may change or delete an extraction or a reservation."""
     from backend.ai import documents, ledger
@@ -809,7 +810,7 @@ def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys):
     assert manage._ai_extract(app_sessions, None, "ops@example.com") == 1
     assert "already queued or running" in capsys.readouterr().err
     settings = ai_settings.load({
-        "QS_PROCESS_ROLE": "ai-worker", "AI_MODEL_PROVIDER": "fake", **BUDGET,
+        "QS_PROCESS_ROLE": "ai-worker", **model_api.environ(), **BUDGET,
         "AI_DATABASE_URL": provisioned.url(roles.ai_worker).render_as_string(hide_password=False),
         "AI_DB_SCHEMA": ai, "AI_WORKER_HEARTBEAT_SECONDS": "0.5"})
     runner = AiWorker(settings)
@@ -846,7 +847,7 @@ def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys):
                 conn.execute(statement)
 
 
-def test_the_ai_worker_proposes_strategy_signals_as_its_own_role(provisioned, capsys):
+def test_the_ai_worker_proposes_strategy_signals_as_its_own_role(provisioned, capsys, model_api):
     """The app role queues an extraction and then a proposal job (manage
     ai-propose); the AI worker, as qs_ai_worker, runs both, and the proposal
     is recorded. The app role only reads proposals; neither role may change
@@ -869,7 +870,7 @@ def test_the_ai_worker_proposes_strategy_signals_as_its_own_role(provisioned, ca
     for flag in ("research_intelligence", "extract", "propose"):
         assert manage._set_flag(app_sessions, flag, True, "ops@example.com", "role test") == 0
     settings = ai_settings.load({
-        "QS_PROCESS_ROLE": "ai-worker", "AI_MODEL_PROVIDER": "fake", **BUDGET,
+        "QS_PROCESS_ROLE": "ai-worker", **model_api.environ(), **BUDGET,
         "AI_DATABASE_URL": provisioned.url(roles.ai_worker).render_as_string(hide_password=False),
         "AI_DB_SCHEMA": ai, "AI_WORKER_HEARTBEAT_SECONDS": "0.5"})
     capsys.readouterr()

@@ -18,12 +18,13 @@ from backend.ai import settings as ai_settings
 from test_ai_tier import ai  # noqa: F401 - the ai fixture
 from test_arxiv_sync import PROXY_VARIABLES
 from test_extract import SENTENCE, TITLE, ext, paper  # noqa: F401 - the ext fixture
+from model_fake import hypothesis, model_api  # noqa: F401 - ext's fixture
 from test_proposals import HYPOTHESIS
 
 TEST_KEY = "test-Key_0123456789"  # gitleaks:allow - a fake key
 MODEL = "claude-haiku-5-5"
 TARGET = "backend.ai.models:answer"
-HONEST = json.dumps({"hypotheses": [models._hypothesis(SENTENCE, "sharpe_ratio", "0.85")]})
+HONEST = json.dumps({"hypotheses": [hypothesis(SENTENCE, "sharpe_ratio", "0.85")]})
 USAGE = {"input_tokens": 1200, "output_tokens": 180, "cache_creation_input_tokens": None,
          "cache_read_input_tokens": None}
 # What the SDK reads from its environment, and the worker's own key: none
@@ -266,7 +267,6 @@ def test_the_request_takes_the_key_url_and_effort_and_hides_the_key():
     ({"base_url": "ftp://127.0.0.1"}, "base_url"), ({"base_url": "http://127.0.0.1/"}, "base_url"),
     ({"base_url": "http://127.0.0.1?x=1"}, "base_url"), ({"base_url": "http://127.0.0.1#x"}, "base_url"),
     ({"base_url": "http://a b"}, "base_url"), ({"base_url": 5}, "base_url"),
-    ({"provider": "fake"}, "takes no base_url"),
 ])
 def test_the_request_is_checked(overrides, message):
     with pytest.raises(ValueError, match=message) as raised:

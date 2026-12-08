@@ -33,19 +33,16 @@ The report names the set by the hash of its content and the prompt version,
 so two reports compare only when both agree. Prices are not applied: they
 change, and tokens are what the ledger counts.
 
-The fake provider can be asked to misbehave on every paper
-(``fake_behaviour``, one of models.FAKE_BEHAVIOURS except ``hang``: this
-harness calls the provider in its own process, with no job process to stop).
-
-    python -m backend.ai.benchmark --provider fake --model claude-opus-5-5 [--fake-behaviour flood]
+The harness calls the provider in its own process, outside the worker,
+the job queue and the token ledger, so a run is not metered. It has no
+command for that reason: the qualification gate, still to come, will run it
+through the ledger.
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import math
-import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -243,15 +240,22 @@ def score(case: Case, checked: Checked, result: CaseResult) -> CaseResult:
     return result
 
 
+def _payload(provider: str, model: str, user_message: str, timeout_seconds: float, api_key: str | None,
+             base_url: str | None, token_field: str | None) -> dict:
+    """The job process payload the extract driver would send."""
+    payload = {"provider": provider, "model": model, "user_message": user_message, "timeout_seconds": timeout_seconds}
+    for name, value in (("api_key", api_key), ("base_url", base_url), ("token_field", token_field)):
+        if value is not None:
+            payload[name] = value
+    return payload
+
+
 def run_case(case: Case, provider: str, model: str, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-             api_key: str | None = None, fake_behaviour: str | None = None, clock=time.perf_counter) -> CaseResult:
+             api_key: str | None = None, base_url: str | None = None, token_field: str | None = None,
+             clock=time.perf_counter) -> CaseResult:
     """Send ``case`` to the provider as the extract driver would, and score the answer."""
-    abstract = case.abstract if fake_behaviour is None else f"{case.abstract} [[fake:{fake_behaviour}]]"
-    prompt = prompt_for(case.title, abstract)
-    payload = {"provider": provider, "model": model, "user_message": prompt.user_message,
-               "timeout_seconds": timeout_seconds}
-    if api_key is not None:
-        payload["api_key"] = api_key
+    prompt = prompt_for(case.title, case.abstract)
+    payload = _payload(provider, model, prompt.user_message, timeout_seconds, api_key, base_url, token_field)
     result = CaseResult(case.id, "error", claims=len(case.claims))
     started = clock()
     try:
@@ -297,7 +301,7 @@ def _percentile(values: list[float], fraction: float) -> float | None:
 
 
 def report(bench: BenchmarkSet, results: list[CaseResult], *, provider: str, model: str,
-           fake_behaviour: str | None = None, per_case: bool = False) -> dict:
+           per_case: bool = False) -> dict:
     """The scores of ``results`` (one per case of ``bench``, in order)."""
     def total(name: str) -> int:
         return sum(getattr(r, name) for r in results)
@@ -320,7 +324,7 @@ def report(bench: BenchmarkSet, results: list[CaseResult], *, provider: str, mod
     latencies = [r.latency_seconds for r in results if r.latency_seconds is not None]
     out = {
         "set": bench.name, "set_sha256": bench.sha256, "prompt_version": PROMPT_VERSION,
-        "provider": provider, "model": model, "fake_behaviour": fake_behaviour,
+        "provider": provider, "model": model,
         "cases": len(results), "outcomes": dict(sorted(outcomes.items())), "errors": dict(sorted(errors.items())),
         "valid_rate": _ratio(outcomes.get("ok", 0), len(results)),
         "claims": claims, "proposed": proposed, "kept": kept, "rejections": dict(sorted(rejections.items())),
@@ -345,47 +349,16 @@ def report(bench: BenchmarkSet, results: list[CaseResult], *, provider: str, mod
 
 
 def run(provider: str, model: str, *, bench: BenchmarkSet | None = None,
-        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, api_key: str | None = None,
-        fake_behaviour: str | None = None, per_case: bool = False, clock=time.perf_counter) -> dict:
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, api_key: str | None = None, base_url: str | None = None,
+        token_field: str | None = None, per_case: bool = False, clock=time.perf_counter) -> dict:
     """Run every case of ``bench`` (the shipped set by default) and report.
 
-    A payload the provider cannot take (an unknown provider or model id, the
-    fake in production) stops the run before any case is sent.
+    A payload the provider cannot take (an unknown provider or model id, a
+    missing key, an http base URL in production) stops the run before any
+    case is sent.
     """
-    if fake_behaviour is not None:
-        if provider != "fake":
-            raise ValueError("only the fake provider takes a behaviour")
-        if fake_behaviour not in models.FAKE_BEHAVIOURS or fake_behaviour == "hang":
-            raise ValueError(f"the fake has no behaviour {fake_behaviour!r} this harness can run")
     bench = bench or load_set()
-    models.request_from({"provider": provider, "model": model, "user_message": "-",
-                         "timeout_seconds": timeout_seconds, **({"api_key": api_key} if api_key else {})})
-    results = [run_case(case, provider, model, timeout_seconds=timeout_seconds, api_key=api_key,
-                        fake_behaviour=fake_behaviour, clock=clock) for case in bench.cases]
-    return report(bench, results, provider=provider, model=model, fake_behaviour=fake_behaviour,
-                  per_case=per_case)
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m backend.ai.benchmark", description=__doc__.split("\n")[0])
-    # Only the fake from the command line: a metered provider waits until the
-    # benchmark can count what a run costs.
-    parser.add_argument("--provider", required=True, choices=["fake"])
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--fake-behaviour")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--set", type=Path, default=BENCHMARK_SET, help="a labelled set (default: the shipped one)")
-    parser.add_argument("--per-case", action="store_true", help="also report each case")
-    args = parser.parse_args(argv)
-    try:
-        out = run(args.provider, args.model, bench=load_set(args.set), timeout_seconds=args.timeout,
-                  fake_behaviour=args.fake_behaviour, per_case=args.per_case)
-    except (ValueError, PermissionError) as exc:
-        print(f"benchmark: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(out, indent=1))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    models.request_from(_payload(provider, model, "-", timeout_seconds, api_key, base_url, token_field))
+    results = [run_case(case, provider, model, timeout_seconds=timeout_seconds, api_key=api_key, base_url=base_url,
+                        token_field=token_field, clock=clock) for case in bench.cases]
+    return report(bench, results, provider=provider, model=model, per_case=per_case)

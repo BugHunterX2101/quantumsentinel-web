@@ -38,10 +38,10 @@ OPENAI_API_KEY = re.compile(r"[A-Za-z0-9._-]{8,256}")
 OPENAI_TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 # The research model (backend/ai/models.py, backend/ai/extract.py). The
 # provider is unset by default, so no extraction runs until one is chosen;
-# ``fake`` is refused in production, ``anthropic`` needs AI_ANTHROPIC_API_KEY,
-# and ``openai`` (any OpenAI-compatible chat completions API) needs
-# AI_OPENAI_API_KEY and AI_OPENAI_BASE_URL.
-MODEL_PROVIDERS = ("fake", "anthropic", "openai")
+# ``anthropic`` needs AI_ANTHROPIC_API_KEY, and ``openai`` (any
+# OpenAI-compatible chat completions API) needs AI_OPENAI_API_KEY and
+# AI_OPENAI_BASE_URL.
+MODEL_PROVIDERS = ("anthropic", "openai")
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_DAILY_TOKENS = 10 ** 9
 # A model id, as every module of the AI tier and the database (migration
@@ -182,8 +182,6 @@ def load(environ=None) -> Settings:
     model_provider = setting("AI_MODEL_PROVIDER", None, environ)
     if model_provider is not None and model_provider not in MODEL_PROVIDERS:
         raise SettingsError(f"AI_MODEL_PROVIDER must be one of {', '.join(MODEL_PROVIDERS)}")
-    if model_provider == "fake" and environment == "production":
-        raise SettingsError("AI_MODEL_PROVIDER=fake is for tests and development, never production")
     anthropic_api_key = setting("AI_ANTHROPIC_API_KEY", None, environ)
     if anthropic_api_key is not None and not _API_KEY.fullmatch(anthropic_api_key):
         raise SettingsError("AI_ANTHROPIC_API_KEY must be 8 to 128 letters, digits, - or _")

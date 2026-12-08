@@ -236,7 +236,9 @@ def test_smokescreen_is_pinned_and_allows_only_the_research_hosts():
     acl = yaml.safe_load((smokescreen / "acl.yaml").read_text())
     assert acl["services"] == []
     assert acl["default"]["action"] == "enforce"
-    assert acl["default"]["allowed_domains"] == ["oaipmh.arxiv.org", "api.openalex.org", "api.crossref.org"]
+    assert acl["default"]["allowed_domains"] == [
+        "oaipmh.arxiv.org", "api.openalex.org", "api.crossref.org", "api.anthropic.com",
+    ]
     assert "global_allow_list" not in acl
     assert not {"mitm_domains", "allowed_external_proxies"} & set(acl["default"])
 

@@ -197,11 +197,13 @@
   the research services, and has no route to the internet of its own. Its
   only way out is the smokescreen egress proxy, built from a pinned
   release. Smokescreen forwards only to `oaipmh.arxiv.org`,
-  `api.openalex.org` and `api.crossref.org` and refuses every other host,
+  `api.openalex.org`, `api.crossref.org` and `api.anthropic.com` and
+  refuses every other host,
   and any private, loopback or link-local address (cloud metadata
   included), with 407. It logs every decision. The AI worker loads no env
   file, so it holds no secret but its own database password and, if the
-  operator sets one, OpenAlex's free API key.
+  operator sets them, OpenAlex's free API key and the Claude API key. The
+  Claude key reaches a job process only in its stdin payload.
 - Paper metadata from the internet is parsed only in an AI job process,
   and only if it is UTF-8 with no DTD, so no XML entity can be declared or
   expanded. The AI worker checks every field of the job's result again

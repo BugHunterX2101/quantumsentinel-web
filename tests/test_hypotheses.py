@@ -110,6 +110,9 @@ INVALID = [
     ('{"hypotheses": NaN}', "not_json"),
     ('{"hypotheses": [Infinity]}', "not_json"),
     ("[" * 30_000 + "]" * 30_000, "not_json"),
+    ("[" * (hypotheses.MAX_JSON_DEPTH + 1) + "]" * (hypotheses.MAX_JSON_DEPTH + 1), "not_json"),
+    ('{"hypotheses": ' + "[" * hypotheses.MAX_JSON_DEPTH + '{"a": 1, "a": 2}' + "]" * hypotheses.MAX_JSON_DEPTH
+     + "}", "not_json"),
     (None, "not_json"),
     ({"hypotheses": []}, "not_json"),
     ('{"hypotheses": [], "hypotheses": []}', "duplicate_key"),
@@ -139,6 +142,27 @@ def test_an_answer_that_is_not_one_object_of_the_schema_is_invalid_whole(text, e
 
 def test_every_error_code_is_tested():
     assert {error for _, error in INVALID} == set(hypotheses.ERRORS)
+
+
+def test_nesting_is_refused_past_the_same_depth_on_every_platform():
+    """Where the JSON parser runs out of recursion differs by platform; the
+    depth an answer may nest does not, and a hook deep inside a refused
+    answer is never reached."""
+    depth = hypotheses.MAX_JSON_DEPTH
+    assert check_output("end_turn", "[" * depth + "]" * depth, PROMPT).error == "not_an_object"
+    assert check_output("end_turn", '{"a": 1, "a": 2}', PROMPT).error == "duplicate_key"
+    for deep in (depth + 1, 5_000, 8_192):
+        assert check_output("end_turn", "[" * deep + "]" * deep, PROMPT).error == "not_json"
+        assert check_output("end_turn", "[" * deep + '{"a": 1, "a": 2}' + "]" * deep, PROMPT).error == "not_json"
+
+
+@pytest.mark.parametrize("text, deep", [
+    ('"' + "[" * 100 + '"', False), ('"\\"' + "[" * 100 + '"', False), ('"\\\\"' + "[" * 100, True),
+    ("[" * 32 + "]" * 32 + "[" * 32, False), ("{" * 20 + "[" * 13, True), ("]" * 5 + "[" * 36, False)])
+def test_too_deep_counts_only_brackets_outside_strings(text, deep):
+    """A bracket inside a string (an escaped quote does not end it) never
+    counts; a stray closing bracket the parser refuses first may undercount."""
+    assert hypotheses.too_deep(text) is deep
 
 
 def test_enums_are_matched_whatever_their_case_and_kept_in_ours():

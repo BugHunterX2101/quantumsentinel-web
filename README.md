@@ -12,7 +12,7 @@
 [![Tests](https://img.shields.io/badge/Tests-pytest-blue)](tests/)
 [![FIPS 203](https://img.shields.io/badge/FIPS_203-ML--KEM--768-cyan)](https://csrc.nist.gov/pubs/fips/203/final)
 [![FIPS 204](https://img.shields.io/badge/FIPS_204-ML--DSA--65-purple)](https://csrc.nist.gov/pubs/fips/204/final)
-[![License](https://img.shields.io/badge/License-Apache_2.0-green)](LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL_3.0--only-blue)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 [![Paper Trading](https://img.shields.io/badge/Trading-Paper_Only-orange)](SECURITY.md)
 
@@ -1247,7 +1247,13 @@ Do **not** open a public GitHub issue to report security vulnerabilities. Follow
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Copyright (C) 2026 Vedit Agrawal.
+
+QuantumSentinel is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only): see [LICENSE](LICENSE) and [NOTICE](NOTICE). You may use, study, change and share it. If you distribute it, or let people use a changed version over a network, you must release your complete source code under this same licence and keep the copyright and licence notices.
+
+Versions up to and including commit 377fd66 were published under the Apache License 2.0, and copies of those versions keep that licence.
+
+three.js, in `frontend/vendor/`, is under the MIT License: see [three.LICENSE.txt](frontend/vendor/three.LICENSE.txt).
 
 ---
 

@@ -22,6 +22,8 @@ COPY --from=cpp-builder /wheels /wheels
 RUN pip install --no-cache-dir /wheels/qs_fast-*.whl && rm -rf /wheels
 COPY backend ./backend
 COPY frontend ./frontend
+# The licence travels with every copy of the image (AGPL-3.0-only).
+COPY LICENSE NOTICE ./
 # Ensure app user owns only what it needs; root owns the rest (read-only at runtime)
 RUN chown -R app:app /app
 # Dataset blobs (DATASET_ROOT). A named volume mounted here starts as a copy

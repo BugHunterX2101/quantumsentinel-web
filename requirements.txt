@@ -24,6 +24,9 @@ statsmodels>=0.14
 # Phase 3: Regime detection
 hmmlearn>=0.3
 
+# AI tier: the official Claude SDK, for the research model's Anthropic provider
+anthropic>=2.18,<3
+
 # Phase 4: C++ bindings
 pybind11>=2.12
 

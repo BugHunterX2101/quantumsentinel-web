@@ -74,3 +74,12 @@ def test_codeowners_gives_the_licence_files_to_the_copyright_holder():
 def test_the_docker_image_carries_the_licence():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"^COPY LICENSE NOTICE \./$", dockerfile, re.MULTILINE)
+
+
+def test_the_native_package_declares_the_licence_and_its_author():
+    # The image installs the qs-fast wheel built from cpp/: its metadata must
+    # name the same licence and copyright holder as NOTICE.
+    setup = (ROOT / "cpp" / "setup.py").read_text(encoding="utf-8")
+    assert re.search(r'^    license="AGPL-3\.0-only",', setup, re.MULTILINE)
+    assert re.search(r'^    author="Vedit Agrawal",$', setup, re.MULTILINE)
+    assert "Classifier" not in setup and "classifiers" not in setup

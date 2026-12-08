@@ -56,7 +56,7 @@ from typing import Mapping
 from psycopg import Connection, sql
 
 from .documents import canonical
-from .hypotheses import PROMPT_SCHEME, normalise, outcome_of
+from .hypotheses import PROMPT_SCHEME, normalise, outcome_of, too_deep
 from .ledger import Usage
 
 TASK = "proposal"
@@ -223,6 +223,8 @@ def _parse(answer) -> dict:
         text = bytes(answer).decode("utf-8")
     except UnicodeDecodeError:
         raise _Invalid("not_utf8") from None
+    if too_deep(text):
+        raise _Invalid("not_json")
     try:
         value = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant)
     except _Invalid:

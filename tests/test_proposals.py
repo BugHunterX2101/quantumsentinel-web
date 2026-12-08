@@ -105,6 +105,26 @@ def test_a_deep_answer_is_not_json_not_a_crash():
     assert len(text) <= proposals.MAX_OUTPUT_BYTES and check_output("end_turn", text).error == "not_json"
 
 
+def test_nesting_is_refused_past_the_same_depth_on_every_platform():
+    """A 16 KiB answer can nest 8,192 levels: Linux parses that, Windows
+    does not. The depth an answer may nest is the same everywhere, and a
+    duplicate key deep inside a refused answer is never reached."""
+    depth = hypotheses.MAX_JSON_DEPTH
+    assert check_output("end_turn", "[" * depth + "]" * depth).error == "not_an_object"
+    for deep in (depth + 1, 5_000, proposals.MAX_OUTPUT_BYTES // 2):
+        assert check_output("end_turn", "[" * deep + "]" * deep).error == "not_json"
+    for deep in (depth + 1, 5_000):
+        params = "[" * deep + '{"name": "fast", "name": "slow"}' + "]" * deep
+        text = answer(params=[0]).replace("[0]", params)
+        assert len(text) <= proposals.MAX_OUTPUT_BYTES and check_output("end_turn", text).error == "not_json"
+
+
+def test_brackets_in_the_rationale_do_not_count_as_nesting():
+    rationale = '[{"' * 40 + "\\" * 3 + "]"
+    checked = check_output("end_turn", answer(rationale=rationale))
+    assert checked.status == "proposed" and checked.proposal.rationale == rationale
+
+
 def test_every_error_is_shown_reachable():
     assert {error for _, error in INVALID} == set(proposals.ERRORS)
 

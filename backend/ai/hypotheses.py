@@ -70,6 +70,11 @@ MAX_QUOTE = 500
 MAX_RATIONALE = 500
 MAX_VALUE = 32
 MAX_OUTPUT_BYTES = 64 * 1024
+# Arrays and objects an answer may nest. The schemas need 3; where the JSON
+# parser runs out of recursion differs by platform (Windows stops thousands
+# of levels before Linux), so without this the same deep answer would be
+# recorded for one reason on one worker and another on the next.
+MAX_JSON_DEPTH = 32
 # Five hypotheses at their caps come to about 2,500 tokens.
 MAX_OUTPUT_TOKENS = 4096
 MAX_MODEL = 128
@@ -272,6 +277,35 @@ def _refuse_constant(name):
     raise _Invalid("not_json")
 
 
+def too_deep(text: str) -> bool:
+    """Whether JSON text nests arrays and objects deeper than MAX_JSON_DEPTH.
+
+    Brackets inside strings do not count. It decides before the parser
+    runs, so no hook (a duplicate key, NaN) deep inside such an answer is
+    reached on one platform and not on another. Text that is not JSON is
+    left to the parser, which refuses it at or before the first bracket
+    this count gets wrong."""
+    depth = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
 def _parse(answer) -> dict:
     if isinstance(answer, str):
         try:
@@ -286,6 +320,8 @@ def _parse(answer) -> dict:
         text = bytes(answer).decode("utf-8")
     except UnicodeDecodeError:
         raise _Invalid("not_utf8") from None
+    if too_deep(text):
+        raise _Invalid("not_json")
     try:
         value = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant)
     except _Invalid:

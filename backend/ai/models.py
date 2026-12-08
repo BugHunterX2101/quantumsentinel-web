@@ -63,12 +63,11 @@ from typing import Protocol
 
 from . import proposals
 from .hypotheses import EFFORT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, OUTPUT_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
-from .settings import ANTHROPIC_URL
+from .settings import ANTHROPIC_URL, MODEL_ID
 
 PAYLOAD_KEYS = frozenset({"provider", "model", "user_message", "timeout_seconds", "api_key", "base_url", "task"})
 MAX_USER_MESSAGE = 64 * 1024
 MAX_TIMEOUT_SECONDS = 600
-_MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
 _API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
 _BASE_URL = re.compile(r"https?://[!-~]+")
 _RETRY_AFTER = re.compile(r"[0-9]{1,9}")
@@ -410,7 +409,7 @@ def request_from(payload) -> tuple[str, Request]:
     if provider == "fake" and production:
         raise PermissionError("the fake model never runs in production")
     model, message, timeout = payload.get("model"), payload.get("user_message"), payload.get("timeout_seconds")
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("model is not a model id")
     if not isinstance(message, str) or not message or len(message) > MAX_USER_MESSAGE:
         raise ValueError(f"user_message must be text of at most {MAX_USER_MESSAGE} characters")

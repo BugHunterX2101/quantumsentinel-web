@@ -25,6 +25,7 @@ from backend.ai import documents, hypotheses, ledger, queue
 from backend.ai.documents import clean_page
 from backend.ai.hypotheses import check_output, normalise, numbers_in, prompt_for
 from backend.ai.ledger import BudgetExhausted, Limits, Usage
+from backend.ai.settings import MODEL_ID
 from conftest import _libpq
 from test_ai_tier import Ai
 from test_arxiv_registry import page, raw
@@ -352,15 +353,25 @@ def test_the_strategy_templates_are_signal_families():
     assert templates <= set(hypotheses.SIGNAL_FAMILIES)
 
 
+def migration(name: str):
+    """The migration module backend/migrations/versions/<name>.py."""
+    path = Path(__file__).parents[1] / "backend" / "migrations" / "versions" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"migration_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_the_migration_checks_the_same_values_as_the_code():
-    path = Path(__file__).parents[1] / "backend" / "migrations" / "versions" / "0016_ai_hypotheses.py"
-    spec = importlib.util.spec_from_file_location("migration_0016", path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
+    migration_0016, model_ids = migration("0016_ai_hypotheses"), migration("0021_ai_model_ids")
     for name in ("ASSET_CLASSES", "SIGNAL_FAMILIES", "DIRECTIONS", "HORIZONS", "METRICS", "CONFIDENCES",
                  "STATUSES", "ERRORS"):
-        assert getattr(migration, name) == getattr(hypotheses, name), name
-    assert migration.MODEL == "'^" + hypotheses._MODEL.pattern + "$'" == "'^" + ledger._MODEL.pattern + "$'"
+        assert getattr(migration_0016, name) == getattr(hypotheses, name), name
+    # 0021 widened the model ids 0016 and 0020 checked; the code checks them as 0021 does.
+    assert migration_0016.MODEL == model_ids.OLD_MODEL
+    assert model_ids.MODEL == "'^" + MODEL_ID.pattern + "$'"
+    assert hypotheses.MODEL_ID is ledger.MODEL_ID is MODEL_ID
+    assert {table for table, _ in model_ids.COLUMNS} == {"extractions", "token_reservations", "proposals"}
 
 
 # -- the token budget, without a database ----------------------------------------
@@ -508,7 +519,7 @@ def _insert_hypothesis(db, **overrides):
     {"status": "refused", "rejections": '[{"ordinal": 1, "reason": "quote_length"}]'}, {"hypothesis_count": 6},
     {"hypothesis_count": 5, "rejections": '[{"ordinal": 6, "reason": "quote_length"}]'}, {"rejections": "{}"},
     {"content_hash": "sha256:" + "0" * 64}, {"prompt_version": "v1"}, {"input_sha256": "X" * 64},
-    {"requested_model": "Claude"}, {"response_model": "a b"}, {"response_id": "a b"}, {"stop_reason": "End"},
+    {"requested_model": "/claude-opus-5-5"}, {"response_model": "a b"}, {"response_id": "a b"}, {"stop_reason": "End"},
     {"error": "Bad Error", "status": "invalid"}, {"error": "not_ok", "status": "invalid"}, {"output_tokens": -1},
     {"rejections": '"[]"'}, {"rejections": "[1, 2, 3, 4, 5, 6]"},
 ])

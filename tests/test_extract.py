@@ -136,6 +136,8 @@ def test_the_fake_never_runs_in_production(monkeypatch):
 @pytest.mark.parametrize("environ, message", [
     ({"AI_MODEL_PROVIDER": "openai"}, "AI_MODEL_PROVIDER must be one of"),
     ({"AI_MODEL": "Opus!"}, "AI_MODEL must be a model id"),
+    ({"AI_MODEL": "/meta/llama-3.3-70b-instruct"}, "AI_MODEL must be a model id"),
+    ({"AI_MODEL": "m" * 129}, "AI_MODEL must be a model id"),
     ({"AI_DAILY_INPUT_TOKENS": "-1"}, "AI_DAILY_INPUT_TOKENS"),
     ({"AI_DAILY_OUTPUT_TOKENS": str(10 ** 9 + 1)}, "AI_DAILY_OUTPUT_TOKENS"),
     ({"AI_DAILY_OUTPUT_TOKENS": "1e6"}, "AI_DAILY_OUTPUT_TOKENS"),
@@ -289,6 +291,17 @@ def test_each_paper_is_asked_about_once_per_version_prompt_and_model(ext):
     ended, job = ext.run()
     assert ended == "succeeded" and job["result"]["documents"] == 1
     assert len(ext.rows("SELECT id FROM {ai}.extractions")) == 5 and len(ext.reservations()) == 5
+
+
+def test_an_openai_compatible_model_id_is_asked_and_recorded(ext):
+    """Publisher/name ids, some in mixed case (migration 0021)."""
+    model = "Qwen/Qwen2.5-72B-Instruct"
+    ext.plant(paper(1))
+    ended, job = ext.run(AI_MODEL=model)
+    assert ended == "succeeded" and (job["result"]["model"], job["result"]["ok"]) == (model, 1), job
+    row = ext.extractions()["2611.00001"]
+    assert (row["requested_model"], row["response_model"]) == (model, model)
+    assert [r["model"] for r in ext.reservations()] == [model]
 
 
 def test_a_paper_that_cannot_be_sent_is_skipped_without_a_request(ext):

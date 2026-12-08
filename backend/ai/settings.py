@@ -34,7 +34,11 @@ _API_KEY = re.compile(r"[A-Za-z0-9_-]{8,128}")
 MODEL_PROVIDERS = ("fake", "anthropic")
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_DAILY_TOKENS = 10 ** 9
-_MODEL = re.compile(r"[a-z0-9][a-z0-9.:@_-]{0,127}")
+# A model id, as every module of the AI tier and the database (migration
+# 0021) check it: the Claude API's ids (claude-opus-5-5), and the
+# publisher/name ids, some in mixed case, of OpenAI-compatible providers
+# (meta/llama-3.3-70b-instruct, Qwen/Qwen2.5-72B-Instruct).
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:@_/-]{0,127}")
 
 # Settings the AI worker must never be given: the trusted tier's database
 # URL, keys and secrets, and every database password but its own. In
@@ -157,8 +161,8 @@ def load(environ=None) -> Settings:
     if model_provider == "anthropic" and anthropic_api_key is None:
         raise SettingsError("AI_MODEL_PROVIDER=anthropic needs AI_ANTHROPIC_API_KEY (or AI_ANTHROPIC_API_KEY_FILE)")
     model = setting("AI_MODEL", DEFAULT_MODEL, environ)
-    if not _MODEL.fullmatch(model or ""):
-        raise SettingsError("AI_MODEL must be a model id (lower-case letters, digits and . : @ _ -)")
+    if not MODEL_ID.fullmatch(model or ""):
+        raise SettingsError("AI_MODEL must be a model id (letters, digits and . : @ _ / -)")
     daily = {}
     for name in ("AI_DAILY_INPUT_TOKENS", "AI_DAILY_OUTPUT_TOKENS"):
         raw = setting(name, "0", environ)

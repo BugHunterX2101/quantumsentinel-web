@@ -78,6 +78,23 @@ function toast(title, body, type = 'info', duration = 3800) {
 // Uses credentials:'include' so HttpOnly cookies are sent automatically.
 // Adds X-CSRF-Token header for all state-changing requests.
 // ===========================================================================
+// An error response's detail as one line of text: a string as it is; a
+// refusal ({rejection: ...}) by its rejection; a validation error list as
+// "field: message" pairs.
+function detailMessage(detail) {
+  if (detail === undefined || detail === null || detail === '') return '';
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d) => {
+      const loc = Array.isArray(d && d.loc) ? d.loc.filter((p) => p !== 'body').join('.') : '';
+      const msg = d && d.msg !== undefined ? String(d.msg) : JSON.stringify(d);
+      return loc ? `${loc}: ${msg}` : msg;
+    }).join('; ');
+  }
+  if (typeof detail === 'object' && detail.rejection) return String(detail.rejection);
+  return JSON.stringify(detail);
+}
+
 function api(path, opts = {}, opts2 = {}) {
   const method = (opts.method || 'GET').toUpperCase();
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
@@ -112,8 +129,13 @@ function api(path, opts = {}, opts2 = {}) {
       handleTokenExpiry();
       throw new Error('Session expired. Please log in again.');
     }
-    if (!r.ok) throw new Error(body.detail || r.statusText);
-    return body;
+    if (!r.ok) {
+      const err = new Error(detailMessage(body.detail) || r.statusText);
+      err.status = r.status;
+      err.body = body;
+      throw err;
+    }
+    return opts2.withStatus ? { status: r.status, body } : body;
   }).catch((err) => {
     if (!opts2.silent) toast('Request failed', err.message, 'error');
     throw err;
@@ -688,6 +710,7 @@ function switchView(view) {
     if (view === 'dashboard')    loadDashboard();
     if (view === 'trading')      loadTrading();
     if (view === 'strategies')   loadStrategies();
+    if (view === 'research')     loadProposals();
     if (view === 'portfolio')    loadPortfolio();
     if (view === 'security')     loadSecurity();
     if (view === 'integrations') loadIntegrations();
@@ -2526,6 +2549,208 @@ async function loadCommunity() {
     issuesEl.textContent = ''; releasesEl.textContent = '';
   }
 }
+
+// ===========================================================================
+// AI strategy proposals (Research view). A proposal is a signal a model
+// proposed for a hypothesis it extracted from a paper. Every string in one is
+// model or paper text: it is shown with textContent only, never as markup,
+// and nothing in it becomes a link.
+// ===========================================================================
+// The choices the strategy DSL knows; tests/test_frontend_proposals.py pins
+// them to backend/services/dataset_providers.py and strategy_spec.py.
+const PROPOSAL_FAMILIES = ['CRYPTO_SPOT_EOD', 'EQUITY_EOD', 'FUND_NAV_EOD', 'FUTURES_CONTINUOUS_EOD', 'FX_SPOT_EOD', 'INDEX_EOD'];
+const PROPOSAL_SIZING = [['fixed_fractional', 'Fixed fractional', 'fraction_bps', 'Fraction of equity (bps)', 200],
+                         ['volatility_target', 'Volatility target', 'target_vol_bps', 'Target volatility (bps a year)', 1500]];
+const PROPOSAL_COST_MODELS = [['retail', 'Retail broker'], ['institutional', 'Institutional'], ['zero_cost', 'Zero cost']];
+const PROPOSALS_PAGE = 50;
+const _proposals = { gen: 0, before: null };
+
+function proposalSignalText(signal, allowShort) {
+  if (!signal) return 'no signal';
+  const params = Object.entries(signal).filter(([k]) => k !== 'template').map(([k, v]) => `${k}=${v}`);
+  return `${signal.template}${params.length ? ' (' + params.join(', ') + ')' : ''} · ${allowShort ? 'long/short' : 'long only'}`;
+}
+
+async function loadProposals(append = false) {
+  const list = document.getElementById('proposals-list');
+  const more = document.getElementById('proposals-more');
+  if (!list || !more) return;
+  // Refresh, the status toggle and "Load older" can overlap: only the newest
+  // request may write the list.
+  const gen = ++_proposals.gen;
+  const all = document.getElementById('proposals-all').checked;
+  let path = `/api/research/proposals?limit=${PROPOSALS_PAGE}`;
+  if (all) path += '&all=true';
+  if (append && _proposals.before) path += '&before=' + encodeURIComponent(_proposals.before);
+  if (!append) {
+    _proposals.before = null;
+    more.classList.add('hidden');
+    setChildren(list, [makeEl('div', { cls: 'empty-state', text: 'Loading proposals…' })]);
+  }
+  more.disabled = true;
+  let rows;
+  try {
+    rows = await api(path, {}, { silent: true });
+  } catch (err) {
+    if (gen !== _proposals.gen) return;
+    more.disabled = false;
+    const msg = makeEl('div', { cls: 'empty-state', text: `Could not load proposals: ${err.message}` });
+    if (append) list.appendChild(msg); else setChildren(list, [msg]);
+    return;
+  }
+  if (gen !== _proposals.gen) return;
+  more.disabled = false;
+  if (!append) list.replaceChildren();
+  rows.forEach((p) => list.appendChild(proposalItem(p)));
+  if (!list.children.length) {
+    list.appendChild(makeEl('div', { cls: 'empty-state',
+      text: all ? 'No proposals yet.' : 'No proposals waiting to be accepted.' }));
+  }
+  if (rows.length) _proposals.before = rows[rows.length - 1].created_at;
+  more.classList.toggle('hidden', rows.length < PROPOSALS_PAGE);
+}
+
+function proposalItem(p) {
+  const h = p.hypothesis || {};
+  const doc = p.document || {};
+  const when = new Date(p.created_at);
+  const facts = [h.asset_class, h.signal_family, h.direction, h.horizon].filter(Boolean);
+  if (h.reported_metric) facts.push(`reported ${h.reported_metric} ${h.reported_value ?? ''}`.trim());
+  const model = p.response_model || p.requested_model;
+  if (model) facts.push(`model ${model}`);
+  const item = makeEl('article', { cls: 'proposal-item', attrs: { 'data-proposal-id': p.id }, children: [
+    makeEl('div', { cls: 'proposal-meta', children: [
+      makeBadge(String(p.status).replace(/_/g, ' '), p.status === 'proposed' ? 'proposal-ok' : 'proposal-other'),
+      makeEl('span', { cls: 'proposal-signal', text: proposalSignalText(p.signal, p.allow_short) }),
+      makeEl('span', { cls: 'proposal-when', text: Number.isNaN(when.getTime()) ? '' : when.toLocaleString() }),
+    ] }),
+    h.statement ? makeEl('p', { cls: 'proposal-text proposal-statement', text: h.statement }) : null,
+    h.evidence_quote ? makeEl('blockquote', { cls: 'proposal-text proposal-quote', text: h.evidence_quote }) : null,
+    p.rationale ? makeEl('p', { cls: 'proposal-text', children: [
+      makeEl('strong', { text: 'Why this signal: ' }), document.createTextNode(p.rationale)] }) : null,
+    p.error ? makeEl('p', { cls: 'proposal-text proposal-error', text: p.error }) : null,
+    makeEl('p', { cls: 'proposal-source',
+      text: `${doc.title || 'Untitled document'} · ${doc.source || '?'}:${doc.source_id || '?'}` }),
+    facts.length ? makeEl('p', { cls: 'proposal-source', text: `Hypothesis: ${facts.join(' · ')}` }) : null,
+  ] });
+  if (p.status === 'proposed' && p.signal) item.appendChild(proposalAcceptForm(p));
+  return item;
+}
+
+function proposalSelect(options, value) {
+  const sel = makeEl('select');
+  options.forEach(([v, text]) => sel.appendChild(makeEl('option', { text, attrs: { value: v } })));
+  sel.value = value;
+  return sel;
+}
+
+// No min/max: the DSL owns the ranges, and a choice it refuses is a refused
+// click that counts, so the browser must not block it first.
+function proposalNumber(value) {
+  return makeEl('input', { attrs: { type: 'number', step: '1', inputmode: 'numeric', value: String(value) } });
+}
+
+function proposalField(label, input) {
+  const textNode = document.createTextNode(label);
+  return { el: makeEl('label', { children: [textNode, input] }), textNode };
+}
+
+function proposalAcceptForm(p) {
+  const family = proposalSelect(PROPOSAL_FAMILIES.map((f) => [f, f]), 'EQUITY_EOD');
+  const symbols = makeEl('input', { attrs: { type: 'text', maxlength: '200', placeholder: 'AAPL, MSFT', autocomplete: 'off' } });
+  const method = proposalSelect(PROPOSAL_SIZING.map(([v, t]) => [v, t]), PROPOSAL_SIZING[0][0]);
+  const sizingValue = proposalNumber(PROPOSAL_SIZING[0][4]);
+  const sizingField = proposalField(PROPOSAL_SIZING[0][3], sizingValue);
+  const cost = proposalSelect(PROPOSAL_COST_MODELS, 'retail');
+  const leverage = proposalNumber(10000);
+  const maxDrawdown = proposalNumber(2000);
+  const maxPosition = proposalNumber(5000);
+  const btn = makeEl('button', { cls: 'btn-primary ripple-btn', attrs: { type: 'submit' },
+    children: [makeEl('span', { cls: 'btn-label', text: 'Accept proposal' })] });
+  const outcome = makeEl('div', { cls: 'proposal-outcome', attrs: { 'aria-live': 'polite' } });
+
+  method.addEventListener('change', () => {
+    const chosen = PROPOSAL_SIZING.find(([v]) => v === method.value);
+    const other = PROPOSAL_SIZING.find(([v]) => v !== method.value);
+    sizingField.textNode.textContent = chosen[3];
+    if (sizingValue.value === String(other[4])) sizingValue.value = String(chosen[4]);
+  });
+
+  const form = makeEl('form', { cls: 'proposal-accept', attrs: { novalidate: '' }, children: [
+    makeEl('div', { cls: 'row', children: [proposalField('Dataset family', family).el,
+                                            proposalField('Symbols (comma-separated)', symbols).el] }),
+    makeEl('div', { cls: 'row', children: [proposalField('Sizing', method).el, sizingField.el] }),
+    makeEl('div', { cls: 'row', children: [proposalField('Cost model', cost).el,
+                                            proposalField('Leverage limit (bps)', leverage).el] }),
+    makeEl('div', { cls: 'row', children: [proposalField('Max drawdown (bps)', maxDrawdown).el,
+                                            proposalField('Max position (bps)', maxPosition).el] }),
+    makeEl('p', { cls: 'hint proposal-note', text: 'Values are basis points: 100 bps = 1%. Each Accept with choices '
+      + 'not used before for this proposal is recorded as a trial of its strategy family, even if the strategy DSL '
+      + 'refuses the spec. Accepting the same choices again returns the same version and counts nothing new.' }),
+    btn,
+    outcome,
+  ] });
+
+  let inFlight = false;
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (inFlight) return;
+    const show = (cls, lines) => {
+      outcome.className = `proposal-outcome ${cls}`;
+      setChildren(outcome, lines.map((text) => makeEl('div', { text })));
+    };
+    const syms = symbols.value.split(/[\s,]+/).filter(Boolean);
+    if (!syms.length) { show('error', ['Enter at least one symbol.']); return; }
+    const numbers = {};
+    for (const [name, input, label] of [['sizing', sizingValue, sizingField.textNode.textContent],
+      ['leverage', leverage, 'Leverage limit'], ['drawdown', maxDrawdown, 'Max drawdown'],
+      ['position', maxPosition, 'Max position']]) {
+      const n = Number(input.value);
+      if (input.value.trim() === '' || !Number.isInteger(n)) {
+        show('error', [`${label} must be a whole number of basis points.`]);
+        return;
+      }
+      numbers[name] = n;
+    }
+    const sizingKey = PROPOSAL_SIZING.find(([v]) => v === method.value)[2];
+    const body = {
+      universe: { family: family.value, symbols: syms },
+      sizing: { method: method.value, [sizingKey]: numbers.sizing },
+      cost_model: cost.value,
+      leverage_limit_bps: numbers.leverage,
+      risk_limits: { max_drawdown_bps: numbers.drawdown, max_position_bps: numbers.position },
+    };
+    inFlight = true;
+    setButtonLoading(btn, true, 'Accepting…');
+    show('', []);
+    try {
+      const res = await api(`/api/research/proposals/${encodeURIComponent(p.id)}/accept`,
+        { method: 'POST', body: JSON.stringify(body) }, { silent: true, withStatus: true });
+      const versionId = (res.body.strategy && res.body.strategy.version_id) || res.body.acceptance.strategy_version_id;
+      show('ok', res.status === 201
+        ? [`Accepted: registered strategy version ${versionId}.`]
+        : [`Same choices as before: strategy version ${versionId}.`, 'No new trial was counted.']);
+    } catch (err) {
+      const d = err.body && err.body.detail;
+      if (err.status === 422 && d && typeof d === 'object' && !Array.isArray(d) && d.status === 'refused') {
+        show('refused', [`The strategy DSL refused this spec: ${d.rejection}`,
+          'The refusal is recorded and counted as a trial of this strategy family.']);
+      } else {
+        show('error', [err.message]);
+      }
+    } finally {
+      inFlight = false;
+      setButtonLoading(btn, false);
+    }
+  });
+
+  return makeEl('details', { cls: 'proposal-accept-wrap', children: [
+    makeEl('summary', { text: 'Accept with my choices…' }), form] });
+}
+
+document.getElementById('proposals-refresh').addEventListener('click', () => loadProposals());
+document.getElementById('proposals-all').addEventListener('change', () => loadProposals());
+document.getElementById('proposals-more').addEventListener('click', () => loadProposals(true));
 
 // ===========================================================================
 // Resume session on page load — uses HttpOnly cookie via /api/auth/refresh

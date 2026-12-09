@@ -1172,3 +1172,28 @@ h3 { font-family: var(--f-ui); font-size: 10.5px; font-weight: 700; letter-spaci
   border-top: 1px solid var(--b1);
   display: flex; align-items: center; gap: 8px;
 }
+
+/* ── AI strategy proposals (Research view) ───────────────────────────────── */
+.proposals-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.proposals-controls { display: flex; align-items: center; gap: 8px; }
+.proposals-list { display: flex; flex-direction: column; gap: 12px; }
+.proposal-item { border: 1px solid var(--b1); border-radius: var(--r-md); padding: 14px 16px; background: var(--s1); }
+.proposal-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--f-mono); font-size: 11.5px; }
+.proposal-signal { overflow-wrap: anywhere; }
+.proposal-when { color: var(--text-3); margin-left: auto; }
+/* Model and paper text: kept as written, and a long unbroken string wraps. */
+.proposal-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--f-ui); font-size: 12.5px; line-height: 1.6; margin: 8px 0 0; }
+.proposal-quote { border-left: 3px solid var(--b1); padding-left: 10px; color: var(--text-2); }
+.proposal-error { color: var(--red); }
+.proposal-source { font-family: var(--f-mono); font-size: 11px; color: var(--text-3); margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-accept-wrap { margin-top: 10px; }
+.proposal-accept-wrap > summary { cursor: pointer; font-family: var(--f-ui); font-size: 12.5px; color: var(--accent); }
+.proposal-accept { margin-top: 10px; }
+.proposal-note { margin: 4px 0 10px; }
+.proposal-outcome { font-family: var(--f-ui); font-size: 12.5px; margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal-outcome.ok { color: var(--green); }
+.proposal-outcome.refused { color: var(--amber); }
+.proposal-outcome.error { color: var(--red); }
+.badge.proposal-ok    { background: var(--green-lo); color: var(--green); border: 1px solid rgba(13,122,82,.18); }
+.badge.proposal-other { background: var(--amber-lo); color: var(--amber); border: 1px solid rgba(176,110,0,.18); }
+#proposals-more { margin-top: 12px; }

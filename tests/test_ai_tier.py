@@ -16,7 +16,7 @@ import time
 import psycopg
 import pytest
 
-from backend.ai import child, flags, queue, selftest
+from backend.ai import child, flags, qualifications, queue, selftest
 from backend.ai import settings as ai_settings
 from backend.ai.kinds import KINDS, TARGETS, AiKind
 from backend.ai.worker import AiWorker
@@ -273,14 +273,27 @@ class Ai:
     def job(self, job_id):
         return queue.get(self.conn, self.schema, job_id)
 
-    def worker(self, **environ) -> AiWorker:
-        settings = ai_settings.load({
+    def settings(self, **environ) -> ai_settings.Settings:
+        return ai_settings.load({
             "QS_PROCESS_ROLE": "ai-worker", "AI_DATABASE_URL": self.url.render_as_string(hide_password=False),
             "AI_DB_SCHEMA": self.schema, "AI_WORKER_HEARTBEAT_SECONDS": "0.2", "AI_JOB_LEASE_SECONDS": "30",
             **environ})
-        runner = AiWorker(settings)
+
+    def worker(self, **environ) -> AiWorker:
+        runner = AiWorker(self.settings(**environ))
         runner.connect()
         return runner
+
+    def qualify(self, verdict: str = "qualified", **environ) -> qualifications.Key:
+        """Record a verdict for the model a worker with these settings asks
+        (backend/ai/qualifications.py), as a qualification job would."""
+        key = qualifications.key_for(self.settings(**environ))
+        with self.conn.transaction():
+            qualifications.record_verdict(
+                self.conn, self.schema, key=key, verdict=verdict,
+                failed=[] if verdict == "qualified" else ["bench:floor:recall"], stopped_early=False, reports={},
+                attested_by=OPS, terms="test terms", job_id="planted")
+        return key
 
 
 @pytest.fixture
@@ -293,7 +306,8 @@ def ai(make_engine):
 def test_every_flag_starts_off_and_a_stage_needs_the_master_flag_too(ai):
     assert [(r["name"], r["enabled"], r["effective"]) for r in flags.listing(ai.conn, ai.schema)] == [
         (flags.MASTER, False, False), ("arxiv_sync", False, False), ("extract", False, False),
-        ("metadata_sync", False, False), ("propose", False, False), ("selftest", False, False)]
+        ("metadata_sync", False, False), ("propose", False, False),
+        ("qualify", False, False), ("selftest", False, False)]
     with pytest.raises(queue.StageOff):
         ai.enqueue()
     ai.switch(master=False, stage=True)

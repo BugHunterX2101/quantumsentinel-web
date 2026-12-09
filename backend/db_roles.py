@@ -238,6 +238,10 @@ AI_WORKER_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # never becomes a strategy here; the AI worker has no privilege on any
     # table of the trusted tier.
     "proposals": ("SELECT", "INSERT"),
+    # The qualification gate (migration 0022): append-only too. It records
+    # each scored answer and a key's one verdict, and never changes either.
+    "qualification_cases": ("SELECT", "INSERT"),
+    "qualifications": ("SELECT", "INSERT"),
     # The daily token budget: it reserves, then settles, releases or orphans
     # a reservation, and never deletes one.
     "token_reservations": ("SELECT", "INSERT", "UPDATE"),
@@ -257,6 +261,8 @@ APP_AI_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "extractions": ("SELECT",),
     "hypotheses": ("SELECT",),
     "proposals": ("SELECT",),
+    "qualification_cases": ("SELECT",),
+    "qualifications": ("SELECT",),
     "token_reservations": ("SELECT",),
 }
 # Set on qs_ai_worker itself, so they hold whatever its client sets.

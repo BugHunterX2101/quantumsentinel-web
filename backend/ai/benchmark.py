@@ -33,10 +33,10 @@ The report names the set by the hash of its content and the prompt version,
 so two reports compare only when both agree. Prices are not applied: they
 change, and tokens are what the ledger counts.
 
-The harness calls the provider in its own process, outside the worker,
-the job queue and the token ledger, so a run is not metered. It has no
-command for that reason: the qualification gate, still to come, will run it
-through the ledger.
+``run`` calls the provider in its own process, outside the worker, the job
+queue and the token ledger, so a run is not metered. It has no command for
+that reason: the qualification driver (backend/ai/qualify.py) asks the same
+cases through the ledger and scores them with ``score_reply`` and ``report``.
 """
 from __future__ import annotations
 
@@ -273,6 +273,13 @@ def run_case(case: Case, provider: str, model: str, *, timeout_seconds: float = 
     if reply.http_status != 200:
         result.outcome = f"http_{reply.http_status}"
         return result
+    return score_reply(case, prompt, reply, result)
+
+
+def score_reply(case: Case, prompt, reply: extract.Reply, result: CaseResult) -> CaseResult:
+    """``result`` with the tokens and the score of an HTTP 200 reply to
+    ``prompt`` (prompt_for of ``case``): what run_case and the qualification
+    driver (backend/ai/qualify.py) record."""
     result.input_tokens = reply.usage.input_tokens
     result.cache_creation_input_tokens = reply.usage.cache_creation_input_tokens
     result.cache_read_input_tokens = reply.usage.cache_read_input_tokens

@@ -485,6 +485,11 @@ def test_the_ai_allow_lists_keep_the_ai_worker_to_its_own_jobs():
     assert set(db_roles.AI_WORKER_TABLE_PRIVILEGES["token_reservations"]) == {"SELECT", "INSERT", "UPDATE"}
     for table in ("extractions", "hypotheses", "proposals", "token_reservations"):
         assert set(db_roles.APP_AI_TABLE_PRIVILEGES[table]) == {"SELECT"}
+    # Qualification cases and verdicts are append-only: the AI worker records
+    # them, the app only reads them.
+    for table in ("qualification_cases", "qualifications"):
+        assert set(db_roles.AI_WORKER_TABLE_PRIVILEGES[table]) == {"SELECT", "INSERT"}
+        assert set(db_roles.APP_AI_TABLE_PRIVILEGES[table]) == {"SELECT"}
     for allowed in (db_roles.AI_WORKER_TABLE_PRIVILEGES, db_roles.APP_AI_TABLE_PRIVILEGES):
         assert all(p and set(p) <= set(db_roles.TABLE_PRIVILEGES) for p in allowed.values())
 
@@ -782,6 +787,16 @@ def test_the_ai_worker_looks_up_metadata_as_its_own_role(provisioned, capsys, mo
                 conn.execute(statement)
 
 
+def _plant_qualified(conn, ai: str, settings) -> None:
+    """As the AI worker would after a qualify job: the configured model has
+    qualified (backend/ai/qualifications.py), so extract and propose may ask it."""
+    from backend.ai import qualifications
+    with conn.transaction():
+        assert qualifications.record_verdict(
+            conn, ai, key=qualifications.key_for(settings), verdict="qualified", failed=[], stopped_early=False,
+            reports={}, attested_by="ops@example.com", terms="role test terms", job_id="planted") is not None
+
+
 def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys, model_api):
     """The app role queues an extraction (manage ai-extract); the AI worker,
     as qs_ai_worker, asks the adversarial model (tests/model_fake.py) about each paper, reserves and
@@ -813,6 +828,7 @@ def test_the_ai_worker_extracts_hypotheses_as_its_own_role(provisioned, capsys, 
         "QS_PROCESS_ROLE": "ai-worker", **model_api.environ(), **BUDGET,
         "AI_DATABASE_URL": provisioned.url(roles.ai_worker).render_as_string(hide_password=False),
         "AI_DB_SCHEMA": ai, "AI_WORKER_HEARTBEAT_SECONDS": "0.5"})
+    _plant_qualified(ai_worker, ai, settings)
     runner = AiWorker(settings)
     runner.connect()
     try:
@@ -873,6 +889,7 @@ def test_the_ai_worker_proposes_strategy_signals_as_its_own_role(provisioned, ca
         "QS_PROCESS_ROLE": "ai-worker", **model_api.environ(), **BUDGET,
         "AI_DATABASE_URL": provisioned.url(roles.ai_worker).render_as_string(hide_password=False),
         "AI_DB_SCHEMA": ai, "AI_WORKER_HEARTBEAT_SECONDS": "0.5"})
+    _plant_qualified(ai_worker, ai, settings)
     capsys.readouterr()
     assert manage._ai_extract(app_sessions, None, "ops@example.com") == 0
     assert manage._ai_propose(app_sessions, 0, "ops@example.com") == 1

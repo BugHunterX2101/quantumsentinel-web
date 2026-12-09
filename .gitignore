@@ -27,3 +27,7 @@ backend/services/_qs_fast*.so
 
 # Frozen dataset blobs (config.DATASET_ROOT default for local runs)
 /data/
+
+# The qualification holdout (backend/ai/qualifications.py): kept out of the
+# public repository until its owner decides it may be published.
+/backend/ai/benchmark_holdout.json

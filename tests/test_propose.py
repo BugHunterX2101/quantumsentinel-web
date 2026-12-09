@@ -77,7 +77,9 @@ class Prop(Ext):
 def prop(ai, model_api):
     """The propose stage on, no hypotheses yet, and the adversarial model to ask."""
     ai.switch(True, True, "propose")
-    return Prop(ai, model_api)
+    prop = Prop(ai, model_api)
+    prop.qualify()
+    return prop
 
 
 @pytest.fixture
@@ -279,6 +281,7 @@ def test_each_hypothesis_is_asked_about_once_per_prompt_and_model_newest_extract
     assert ended == "succeeded" and (job["result"]["hypotheses"], job["result"]["caught_up"]) == (0, True)
     assert len(prop.proposals()) == 3 and len(prop.reservations()) == 2
     # Another model (an OpenAI-compatible provider's id) asks only about the hypotheses its own extractions found.
+    prop.qualify(AI_MODEL=OTHER_MODEL)
     ended, job = prop.run(AI_MODEL=OTHER_MODEL)
     assert ended == "succeeded" and (job["result"]["hypotheses"], job["result"]["caught_up"]) == (0, True)
     prop.extraction(1, hyp(family="mean_reversion"), model=OTHER_MODEL)
@@ -332,6 +335,18 @@ def test_an_overspent_answer_counts_as_reported_and_can_end_the_days_budget(prop
     assert (job["result"]["hypotheses"], job["result"]["budget_exhausted"]) == (1, True)
     assert [r["statement"] for r in prop.proposals()] == [STATEMENT + " [[fake:overspend]]"]
     assert len(prop.reservations()) == 1
+
+
+def test_a_model_that_has_not_qualified_proposes_nothing(prop):
+    """The proposal driver is gated by the extraction qualification: there is
+    no benchmark of proposals (backend/ai/qualifications.py)."""
+    prop.extraction(1, hyp(), model=OTHER_MODEL)
+    prop.qualify("not_qualified", AI_MODEL=OTHER_MODEL)
+    ended, job = prop.run(AI_MODEL=OTHER_MODEL)
+    assert ended == "failed" and job["error"] == (
+        f"The strategy proposal failed: openai model {OTHER_MODEL} at {prop.model.base} (max_tokens)"
+        " has not qualified with this prompt and policy (manage ai-qualify)")
+    assert prop.reservations() == [] and prop.proposals() == [] and prop.model.requests == []
 
 
 def test_without_a_provider_the_job_fails(prop):

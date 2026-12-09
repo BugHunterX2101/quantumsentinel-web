@@ -17,6 +17,8 @@
     python -m backend.manage ai-metadata-sync <openalex|crossref> --by <who> [--max-docs <N>]
     python -m backend.manage ai-extract --by <who> [--max-docs <N>]
     python -m backend.manage ai-propose --by <who> [--max-hypotheses <N>]
+    python -m backend.manage ai-qualify <anthropic|openai> <MODEL> --by <who> --terms <text> [--endpoint <URL>]
+    python -m backend.manage ai-qualifications
     python -m backend.manage ai-job <AI_JOB_ID>
 
 Roles are granted only here — out of band, by someone with shell access to
@@ -81,8 +83,17 @@ the current prompt and model, within the daily token budget
 running. ``ai-propose`` queues strategy-signal proposals
 (backend/ai/propose.py) for every extracted hypothesis without one for the
 current prompt and model; a person accepts a proposal, or not, in the
-trusted tier. At most one is queued or running. ``ai-job`` prints an AI
-job's state and result.
+trusted tier. At most one is queued or running. Both refuse to ask a
+model that has not qualified (backend/ai/qualifications.py).
+``ai-qualify`` queues the qualification of a model (backend/ai/qualify.py):
+the AI worker, which must be configured to ask that model at that endpoint
+(the provider's default for anthropic), asks it the labelled sets through
+the token ledger and records a final verdict. ``--by`` names who attests
+that the provider's terms allow production use, and ``--terms`` what they
+are (gate 5). At most one is queued or running; a job that ends without a
+verdict (the budget spent, the deadline) is resumed by queueing it again.
+``ai-qualifications`` prints every verdict. ``ai-job`` prints an AI job's
+state and result.
 """
 import argparse
 import sys
@@ -153,6 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     ai_propose = commands.add_parser("ai-propose", help="queue strategy-signal proposals for extracted hypotheses")
     ai_propose.add_argument("--by", required=True, help="who queues it")
     ai_propose.add_argument("--max-hypotheses", type=int, help="stop after this many hypotheses")
+    ai_qualify = commands.add_parser("ai-qualify", help="queue the qualification of a model on the labelled sets")
+    ai_qualify.add_argument("provider", help="anthropic or openai")
+    ai_qualify.add_argument("model", help="the model id the AI worker is configured to ask")
+    ai_qualify.add_argument("--by", required=True,
+                            help="who queues it and attests that the provider's terms allow production use")
+    ai_qualify.add_argument("--terms", required=True, help="the provider's terms that allow it, and where")
+    ai_qualify.add_argument("--endpoint", help="the provider's base URL (default for anthropic: its API)")
+    commands.add_parser("ai-qualifications", help="print every model qualification verdict")
     ai_job = commands.add_parser("ai-job", help="print an AI job's state and result")
     ai_job.add_argument("job")
     args = parser.parse_args(argv)
@@ -203,6 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ai-propose":
         init_db()
         return _ai_propose(SessionLocal, args.max_hypotheses, args.by)
+    if args.command == "ai-qualify":
+        init_db()
+        return _ai_qualify(SessionLocal, args.provider, args.model, args.endpoint, args.by, args.terms)
+    if args.command == "ai-qualifications":
+        init_db()
+        return _print_qualifications(SessionLocal)
     if args.command == "ai-job":
         init_db()
         return _print_ai_job(SessionLocal, args.job)
@@ -438,6 +463,54 @@ def _ai_propose(session_factory, max_hypotheses: int | None, queued_by: str) -> 
         security_service.write_audit_log(db, None, "AI_JOB_QUEUED", "ai_job", job_id,
                                          {"kind": "propose", "queued_by": queued_by.strip()[:320], **payload})
         print(f"AI job queued: {job_id}")
+    return 0
+
+
+def _ai_qualify(session_factory, provider: str, model: str, endpoint: str | None, queued_by: str,
+                terms: str) -> int:
+    from .ai import qualifications, queue
+    from .ai.settings import ANTHROPIC_URL
+    from .services import security_service
+
+    if endpoint is None and provider == "anthropic":
+        endpoint = ANTHROPIC_URL
+    payload = {"provider": provider, "model": model, "endpoint": endpoint, "attested_by": (queued_by or "").strip(),
+               "terms": (terms or "").strip()}
+    try:
+        qualifications.check_request(payload)
+    except ValueError as exc:
+        print(f"ai-qualify: {exc}", file=sys.stderr)
+        return 1
+    with session_factory() as db:
+        conn, schema = _ai_connection(db)
+        try:
+            job_id = queue.enqueue(conn, schema, "qualify", payload, queued_by)
+        except queue.EnqueueError as exc:
+            print(f"ai-qualify: {exc}", file=sys.stderr)
+            return 1
+        db.commit()
+        security_service.write_audit_log(db, None, "AI_JOB_QUEUED", "ai_job", job_id,
+                                         {"kind": "qualify", "queued_by": queued_by.strip()[:320],
+                                          "provider": provider, "model": model, "endpoint": endpoint})
+        print(f"AI job queued: {job_id}")
+    return 0
+
+
+def _print_qualifications(session_factory) -> int:
+    from .ai import qualifications
+
+    with session_factory() as db:
+        conn, schema = _ai_connection(db)
+        rows = qualifications.listing(conn, schema)
+    for row in rows:
+        field = f" ({row['token_field']})" if row["token_field"] else ""
+        failed = f" failed: {', '.join(row['failed'])}" if row["failed"] else ""
+        early = " (stopped early)" if row["stopped_early"] else ""
+        current = "" if row["current"] else " [an earlier prompt or policy]"
+        print(f"{row['created_at']:%Y-%m-%d %H:%M} {row['provider']} {row['model']} at {row['endpoint']}{field}: "
+              f"{row['verdict']}{early}{failed}{current}; terms attested by {row['attested_by']}")
+    if not rows:
+        print("no model has a qualification verdict")
     return 0
 
 

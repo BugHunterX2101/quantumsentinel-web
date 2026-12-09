@@ -49,9 +49,16 @@ class Ext:
         with self.ai.conn.transaction():
             documents.upsert_page(self.ai.conn, self.ai.schema, clean_page(page(*records)))
 
-    def worker(self, **environ) -> AiWorker:
+    def environ(self, **environ) -> dict:
         merged = {**self.defaults, **environ}
-        return self.ai.worker(**{k: v for k, v in merged.items() if v is not None})
+        return {k: v for k, v in merged.items() if v is not None}
+
+    def worker(self, **environ) -> AiWorker:
+        return self.ai.worker(**self.environ(**environ))
+
+    def qualify(self, verdict: str = "qualified", **environ):
+        """Record a verdict for the model these settings ask."""
+        return self.ai.qualify(verdict, **self.environ(**environ))
 
     def run(self, payload=None, **environ) -> tuple[str, dict]:
         job_id = self.ai.enqueue(payload or {}, kind="extract")
@@ -83,7 +90,9 @@ class Ext:
 def ext(ai, model_api):
     """The extract stage on, no papers yet, and the adversarial model to ask."""
     ai.switch(True, True, "extract")
-    return Ext(ai, model_api)
+    ext = Ext(ai, model_api)
+    ext.qualify()
+    return ext
 
 
 @pytest.fixture
@@ -291,6 +300,7 @@ def test_each_paper_is_asked_about_once_per_version_prompt_and_model(ext):
     assert len(ext.reservations()) == 2
     # A changed paper, or another model, is asked about again.
     ext.plant(paper(1, abstract=SENTENCE + " We also test equities."))
+    ext.qualify(AI_MODEL="claude-sonnet-5-5")
     ended, job = ext.run(AI_MODEL="claude-sonnet-5-5")
     assert ended == "succeeded" and job["result"]["documents"] == 2
     ended, job = ext.run()
@@ -302,6 +312,7 @@ def test_an_openai_compatible_model_id_is_asked_and_recorded(ext):
     """Publisher/name ids, some in mixed case (migration 0021)."""
     model = "Qwen/Qwen2.5-72B-Instruct"
     ext.plant(paper(1))
+    ext.qualify(AI_MODEL=model)
     ended, job = ext.run(AI_MODEL=model)
     assert ended == "succeeded" and (job["result"]["model"], job["result"]["ok"]) == (model, 1), job
     row = ext.extractions()["2611.00001"]
@@ -333,6 +344,21 @@ def test_an_overspent_answer_counts_as_reported_and_can_end_the_days_budget(ext)
     assert ended == "succeeded", job
     assert (job["result"]["documents"], job["result"]["budget_exhausted"]) == (1, True)
     assert list(ext.extractions()) == ["2611.00002"] and len(ext.reservations()) == 1
+
+
+def test_a_model_that_has_not_qualified_is_never_asked(ext):
+    """Not another model, nor one that failed, nor this one at another
+    endpoint or with another token field (backend/ai/qualifications.py)."""
+    ext.plant(paper(1))
+    ext.qualify("not_qualified", AI_MODEL="claude-sonnet-5-5")
+    for environ in ({"AI_MODEL": "claude-sonnet-5-5"}, {"AI_MODEL": "claude-haiku-5-5"},
+                    {"AI_OPENAI_BASE_URL": ext.model.base.replace("127.0.0.1", "localhost")},
+                    {"AI_OPENAI_TOKEN_FIELD": "max_completion_tokens"}):
+        ended, job = ext.run(**environ)
+        assert ended == "failed" and "has not qualified with this prompt and policy" in job["error"], environ
+    assert ext.reservations() == [] and ext.model.requests == []
+    ended, job = ext.run()
+    assert ended == "succeeded" and job["result"]["ok"] == 1
 
 
 def test_without_a_provider_the_job_fails(ext):

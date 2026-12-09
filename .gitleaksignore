@@ -1,2 +1,5 @@
 # The fake OpenAlex test key in the R4-4 commit, before it carried a gitleaks:allow marker.
 49fa337538f109bf0df17afa85d8b666621e93bd:tests/test_metadata_sync.py:generic-api-key:29
+# The qualification key's version label and a fake test key in the gate commit, before they carried gitleaks:allow markers.
+a8e16b5b83e62901e333336bac7e772c9e683b6b:backend/ai/qualifications.py:generic-api-key:58
+a8e16b5b83e62901e333336bac7e772c9e683b6b:tests/test_qualify.py:generic-api-key:192

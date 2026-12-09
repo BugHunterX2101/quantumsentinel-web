@@ -1,6 +1,6 @@
 import datetime as dt
 from typing import Any, Literal
-from pydantic import BaseModel, EmailStr, Field, FiniteFloat, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, FiniteFloat, field_validator, model_validator
 import re
 
 # ---------------------------------------------------------------------------
@@ -609,6 +609,36 @@ class StrategyTagRequest(BaseModel):
     """A tag for one of the caller's strategy versions (strategy_registry.tag
     checks it)."""
     label: str
+
+
+class ProposalAcceptRequest(BaseModel):
+    """What a person chooses when they accept a model's proposal: every part
+    of the spec but the signal and ``allow_short``, which come from the
+    proposal and cannot be given here.
+
+    The universe is checked here, since it names the family a refused spec is
+    counted in. The rest is checked only by the DSL when the spec is whole
+    (services/proposal_acceptance.py), so a choice it refuses is a refused
+    click that counts, not an invalid request that does not."""
+    model_config = ConfigDict(extra="forbid")
+    universe: dict[str, Any]
+    sizing: Any
+    cost_model: Any
+    leverage_limit_bps: Any
+    risk_limits: Any
+
+    @field_validator("universe")
+    @classmethod
+    def valid_universe(cls, value: dict[str, Any]) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        from .services.strategy_spec import Universe
+
+        try:
+            return Universe.model_validate(value).model_dump(mode="python")
+        except ValidationError as exc:
+            raise ValueError("; ".join(f"{'.'.join(map(str, e['loc'])) or 'universe'}: {e['msg']}"
+                                       for e in exc.errors(include_url=False))) from None
 
 
 class ResearchPipelineRequest(BaseModel):

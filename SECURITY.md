@@ -72,6 +72,14 @@
   `qs_csrf` cookie is never accepted in place of the header: a browser
   attaches cookies to cross-site requests, but only same-origin script (or a
   passing CORS preflight) can set the header.
+- **Browser-session-only actions**: accepting a model's strategy proposal
+  (`POST /api/research/proposals/{id}/accept`) requires the `qs_access`
+  cookie and this session's CSRF header, and refuses a bearer token or an
+  API key with 401 even when valid, so a credential held by a script cannot
+  turn AI output into a strategy. This enforces the transport, not a human:
+  a script driving the user's own logged-in browser passes. Proposal text
+  (rationale, hypothesis statement and quote) is model output and is
+  returned as data, never markup; a UI must render it as text.
 - **HMAC-signed API requests**: SDK/trading clients can authenticate via
   `X-QS-KEY-ID`, `X-QS-TIMESTAMP`, `X-QS-NONCE`, `X-QS-SIGNATURE` headers.
   The signature is the hex HMAC-SHA256, keyed with the API key's secret, of

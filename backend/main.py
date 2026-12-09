@@ -61,8 +61,9 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, trading_service, portfolio_service, security_service, integration_service, order_security
-from .services import (dataset_registry, paper_broker, research_jobs, research_pipelines, research_sweeps,
-                       research_trials, strategy_registry, strategy_validation, trial_matrix, validation_manifest)
+from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
+                       research_sweeps, research_trials, strategy_registry, strategy_validation, trial_matrix,
+                       validation_manifest)
 from .services import walk_forward as walk_forward_service
 from .services import stat_tests as stat_tests_service
 from .services import redis_store
@@ -629,6 +630,19 @@ def get_current_user(
     if not user or not user.is_active:
         raise HTTPException(401, "User not found or inactive")
     return user
+
+
+def get_session_user(request: Request, db: Session = Depends(get_db)) -> models.User:
+    """The user of a browser session, and only of one: the request must carry
+    the session cookie (and, as for any cookie on a state-changing request,
+    this session's CSRF token in X-CSRF-Token). An SDK's bearer token or an
+    API key is refused even when valid, so what this guards (a person
+    accepting a model's proposal) is never done by a script holding a
+    credential. That a person made the click is enforced by transport only:
+    a script that drives the user's own browser session passes."""
+    if not request.cookies.get("qs_access"):
+        raise HTTPException(401, "This action needs a browser session")
+    return get_current_user(request, authorization=None, db=db)
 
 
 def require_api_scope(scope: str):
@@ -2149,6 +2163,75 @@ def tag_strategy(version_id: str, req: schemas.StrategyTagRequest,
     security_service.write_audit_log(db, user.id, "STRATEGY_TAGGED", "strategy_version", version_id,
                                      {"label": req.label})
     return strategy_registry.view(strategy_registry.held(db, user.id, version_id))
+
+
+def _proposal_error(exc: proposal_acceptance.ProposalError) -> HTTPException:
+    if isinstance(exc, proposal_acceptance.ProposalNotFound):
+        return HTTPException(404, "Proposal not found")
+    return HTTPException(409 if isinstance(exc, proposal_acceptance.NotProposed) else 422, str(exc))
+
+
+@app.get("/api/research/proposals")
+def list_proposals(status: str | None = Query("proposed", pattern="^[a-z_]{1,16}$"),
+                   all_statuses: bool = Query(False, alias="all"),
+                   before: dt.datetime | None = Query(None),
+                   limit: int = Query(50, ge=1, le=200),
+                   user: models.User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """Strategy signals models proposed for extracted hypotheses, newest
+    first, each with its hypothesis and the document it came from; only those
+    with ``status`` (``proposed``, the ones that can be accepted, unless
+    ``all``), and only those created before ``before`` (the ``created_at``
+    of the last one of the page before). Their text is model output: data to
+    show, never markup."""
+    return proposal_acceptance.list_proposals(db, status=None if all_statuses else status,
+                                              limit=limit, before=before)
+
+
+@app.get("/api/research/proposals/{proposal_id}")
+def get_proposal(proposal_id: str, user: models.User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    """One proposal, with its hypothesis and document."""
+    try:
+        return proposal_acceptance.get(db, proposal_id)
+    except proposal_acceptance.ProposalError as exc:
+        raise _proposal_error(exc) from None
+
+
+@app.post("/api/research/proposals/{proposal_id}/accept")
+def accept_proposal(proposal_id: str, req: schemas.ProposalAcceptRequest,
+                    user: models.User = Depends(get_session_user),
+                    db: Session = Depends(get_db)):
+    """Accept a model's proposal with the caller's choice of everything but
+    its signal, from a browser session only (cookie and CSRF; never a bearer
+    token or an API key). The whole spec is parsed by the DSL: if it accepts
+    it, the version is registered and held by the caller (201, or 200 for the
+    same choices again); if it refuses it, the refusal is recorded and counted
+    as a trial of the family (422 with ``status: refused``). Each new click
+    is a signed audit entry."""
+    try:
+        result = proposal_acceptance.accept(db, user.id, proposal_id, req.model_dump(mode="python"))
+    except proposal_acceptance.ProposalError as exc:
+        db.rollback()
+        raise _proposal_error(exc) from None
+    except strategy_registry.StrategyRegistryError as exc:
+        db.rollback()
+        raise _strategy_error(exc) from None
+    row = result.row
+    acceptance = proposal_acceptance.acceptance_view(row)
+    if result.created:
+        security_service.write_audit_log(
+            db, user.id, "PROPOSAL_ACCEPTED" if row.status == "accepted" else "PROPOSAL_REFUSED",
+            "proposal", proposal_id, {"acceptance_id": acceptance["id"], "family_hash": row.family_hash,
+                                      "candidate_sha256": row.candidate_sha256,
+                                      "strategy_version_id": row.strategy_version_id})
+    else:
+        db.rollback()
+    if acceptance["status"] == "refused":
+        return JSONResponse({"detail": {**acceptance, "counted": True}}, status_code=422)
+    strategy = strategy_registry.view(strategy_registry.held(db, user.id, acceptance["strategy_version_id"]))
+    return JSONResponse({"acceptance": acceptance, "strategy": strategy},
+                        status_code=201 if result.created else 200)
 
 
 @app.post("/api/research/strategy-backtest", status_code=202)

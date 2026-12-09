@@ -328,7 +328,8 @@ def test_a_sweep_registers_charges_queues_and_runs_its_candidates(db, market):
 
     # The family holds the five runs and the refused point: what the sweep was admitted at.
     assert research_sweeps.family_trials(db, user.id, FAMILY) == {
-        "trials": 6, "research_trials": 5, "holdout_queries": 0, "sweep_rejections": 1}
+        "trials": 6, "research_trials": 5, "holdout_queries": 0, "sweep_rejections": 1,
+        "proposal_rejections": 0}
     state = trial_matrix.family_state(db, user.id, FAMILY)
     assert (state["trials"], state["sweep_rejections"], state["evaluated_trials"]) == (6, 1, 5)
     assert state["every_trial_evaluated"] is True

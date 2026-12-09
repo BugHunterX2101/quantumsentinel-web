@@ -561,6 +561,35 @@ class ResearchSweepCandidate(Base):
     queued_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class ProposalAcceptance(Base):
+    """A person's click on a model's strategy proposal
+    (services/proposal_acceptance.py): the signal the model proposed, with
+    the universe, sizing, costs and limits the person chose, either
+    registered as a strategy version or refused as a spec, with the reason.
+
+    Append-only (migration 0023's triggers). A refused spec still counts as a
+    configuration tried in its family (research_sweeps.family_trials), so a
+    row is never removed. One row per user, proposal and candidate spec, so
+    the same click sent twice is recorded once. ``proposal_id`` names a row
+    of the AI tier's ``proposals``, which the trusted tier never references
+    by a foreign key.
+    """
+    __tablename__ = "proposal_acceptances"
+    __table_args__ = (UniqueConstraint("user_id", "proposal_id", "candidate_sha256",
+                                       name="uq_proposal_acceptances_once"),
+                      Index("ix_proposal_acceptances_user_family", "user_id", "family_hash"))
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False)
+    proposal_id = Column(String(36), nullable=False)
+    family_hash = Column(String(64), nullable=False)
+    candidate_sha256 = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False)  # accepted | refused
+    strategy_version_id = Column(String(80), ForeignKey("strategy_versions.version_id"), nullable=True)
+    rejection = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class DatasetVersion(Base):
     """A frozen, content-addressed dataset (services/dataset_registry.py).
 

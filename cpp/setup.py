@@ -73,6 +73,8 @@ setup(
     name="qs-fast",
     version="4.0.0",
     description="QuantumSentinel high-performance C++ kernels",
+    author="Vedit Agrawal",
+    license="AGPL-3.0-only",  # see LICENSE and NOTICE at the repository root
     long_description=__doc__,
     ext_modules=[ext],
     python_requires=">=3.10",

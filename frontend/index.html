@@ -319,6 +319,20 @@
       <div class="section-header"><h2>Quantitative Research Engine</h2></div>
       <p class="hint" data-beginner>Run backtests under realistic transaction-cost assumptions, validate strategies with walk-forward analysis, and apply statistical tests to detect overfitting. All results use out-of-sample evaluation.</p>
 
+      <!-- AI strategy proposals -->
+      <div class="card" id="proposals-card" style="margin-bottom:20px;">
+        <div class="proposals-head">
+          <h3>AI Strategy Proposals</h3>
+          <div class="proposals-controls">
+            <label class="checkbox-item"><input type="checkbox" id="proposals-all"><span class="checkbox-box"></span>Show all statuses</label>
+            <button type="button" class="btn-secondary" id="proposals-refresh">Refresh</button>
+          </div>
+        </div>
+        <p class="hint">Signals a model proposed for hypotheses it extracted from papers. Everything shown here is model output, as text. Accepting one combines its signal with your choice of universe, sizing, costs and risk limits into a new strategy version.</p>
+        <div id="proposals-list" class="proposals-list" aria-live="polite"><div class="empty-state">Loading proposals…</div></div>
+        <button type="button" class="btn-secondary hidden" id="proposals-more">Load older</button>
+      </div>
+
       <div class="trading-grid">
         <!-- Advanced Backtest -->
         <div class="card">

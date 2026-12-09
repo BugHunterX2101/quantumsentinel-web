@@ -379,6 +379,31 @@ def test_the_research_worker_cannot_reach_trading_or_identity(provisioned):
             research_worker.execute(statement)
 
 
+def test_only_the_app_records_a_click_on_a_proposal_and_no_role_changes_one(provisioned):
+    """A refused click counts as a trial (research_sweeps.family_trials), so
+    the app may only add clicks, the research worker only read them to count,
+    and the AI worker, whose proposals they are, cannot see them at all."""
+    assert db_roles.APP_TABLE_PRIVILEGES["proposal_acceptances"] == ("SELECT", "INSERT")
+    assert db_roles.WORKER_TABLE_PRIVILEGES["proposal_acceptances"] == ("SELECT",)
+    assert "proposal_acceptances" not in db_roles.EVALUATOR_TABLE_PRIVILEGES
+    roles = provisioned.roles
+    app, research_worker = provisioned.connect(roles.app), provisioned.connect(roles.research_worker)
+    for connection in (app, research_worker):
+        assert connection.execute("SELECT count(*) FROM proposal_acceptances").fetchone() == (0,)
+    for connection, statements in (
+            (app, ("UPDATE proposal_acceptances SET status = 'accepted'", "DELETE FROM proposal_acceptances",
+                   "TRUNCATE proposal_acceptances")),
+            (research_worker, ("INSERT INTO proposal_acceptances (id) VALUES ('x')",
+                               "UPDATE proposal_acceptances SET status = 'accepted'",
+                               "DELETE FROM proposal_acceptances"))):
+        for statement in statements:
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    ai_worker = provisioned.connect(roles.ai_worker)
+    with pytest.raises(errors.InsufficientPrivilege):
+        ai_worker.execute(f'SELECT 1 FROM "{provisioned.schema}".proposal_acceptances')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

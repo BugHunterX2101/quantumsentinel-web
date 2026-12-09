@@ -198,17 +198,28 @@ def rejections(db: Session, user_id: str, family: str) -> int:
         models.ResearchSweep.user_id == user_id, models.ResearchSweep.family_hash == family)).scalar() or 0)
 
 
+def proposal_rejections(db: Session, user_id: str, family: str) -> int:
+    """The specs the user's clicks on model proposals in the family refused
+    (services/proposal_acceptance.py)."""
+    return int(db.execute(select(func.count()).select_from(models.ProposalAcceptance).where(
+        models.ProposalAcceptance.user_id == user_id, models.ProposalAcceptance.family_hash == family,
+        models.ProposalAcceptance.status == "refused")).scalar() or 0)
+
+
 def family_trials(db: Session, user_id: str, family: str) -> dict:
     """The number of trials every statistic of the family deflates by
     (``trials``) and its parts: the ledger's research trials, the holdout
-    attempts spent in the family and the candidates sweeps refused as specs.
-    The one place N is summed (trial_matrix.family_state, the stat-test)."""
+    attempts spent in the family, the candidates sweeps refused as specs and
+    the specs refused when a person accepted a model's proposal. The one
+    place N is summed (trial_matrix.family_state, the stat-test, sweep
+    admission)."""
     from .holdout_evaluation import holdout_queries
     research = research_trials.count(db, user_id, family)
     holdout = holdout_queries(db, user_id, family)
     rejected = rejections(db, user_id, family)
-    return {"trials": research + holdout + rejected, "research_trials": research,
-            "holdout_queries": holdout, "sweep_rejections": rejected}
+    refused = proposal_rejections(db, user_id, family)
+    return {"trials": research + holdout + rejected + refused, "research_trials": research,
+            "holdout_queries": holdout, "sweep_rejections": rejected, "proposal_rejections": refused}
 
 
 def _pending_configs(db: Session, user_id: str, family: str) -> set[str]:

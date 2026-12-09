@@ -84,6 +84,10 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "order_security_records": DML,
     "paper_accounts": DML,
     "positions": DML,
+    # A person's click on a model's proposal (services/proposal_acceptance.
+    # py). Append-only (migration 0023's triggers): a refused spec counts
+    # toward its family's trials, so no row is changed or removed.
+    "proposal_acceptances": ("SELECT", "INSERT"),
     "refresh_tokens": DML,
     "research_experiments": DML,
     "research_jobs": DML,
@@ -157,7 +161,9 @@ WORKER_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "research_jobs": ("SELECT", "UPDATE", "DELETE"),
     # A family's trials include the candidates its sweeps refused
     # (research_sweeps.family_trials, read by trial matrix jobs); only the
-    # API creates a sweep.
+    # API creates a sweep. Likewise the proposals a person's click refused as
+    # specs; only the API records a click.
+    "proposal_acceptances": ("SELECT",),
     "research_sweeps": ("SELECT",),
     "research_trials": ("SELECT", "INSERT"),
     # A strategy backtest records what its accepted result measured.

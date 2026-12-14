@@ -350,7 +350,7 @@ def test_the_holdout_tables_are_append_only(db, market, monkeypatch):
     assert grade_it(db, validation)["status"] == "succeeded"
     for statement in ("UPDATE holdout_attempts SET holdout_start = holdout_start", "DELETE FROM holdout_attempts",
                       "TRUNCATE holdout_attempts CASCADE", "UPDATE holdout_evaluations SET passed = NOT passed",
-                      "DELETE FROM holdout_evaluations", "TRUNCATE holdout_evaluations"):
+                      "DELETE FROM holdout_evaluations", "TRUNCATE holdout_evaluations CASCADE"):
         with pytest.raises(DBAPIError, match="refused"):
             db.execute(text(statement))
         db.rollback()

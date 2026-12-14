@@ -792,6 +792,16 @@ class FinalEvaluationJob(BaseModel):
         return _trailing_period(value)
 
 
+class StrategyApprovalRequest(BaseModel):
+    """A person's approval of a validated strategy version
+    (services/strategy_approvals.py), named by the holdout evaluation that
+    graded it: the job of a passing grade of the caller's, which names the
+    passing verdict and the version."""
+    model_config = ConfigDict(extra="forbid")
+
+    holdout_evaluation: str = Field(min_length=1, max_length=64)
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: Alpha Research & Factor Modeling Schemas
 # ---------------------------------------------------------------------------

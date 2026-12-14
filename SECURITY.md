@@ -76,7 +76,10 @@
   (`POST /api/research/proposals/{id}/accept`) requires the `qs_access`
   cookie and this session's CSRF header, and refuses a bearer token or an
   API key with 401 even when valid, so a credential held by a script cannot
-  turn AI output into a strategy. This enforces the transport, not a human:
+  turn AI output into a strategy. Approving a validated strategy version
+  and withdrawing an approval (`POST /api/research/strategy-approvals` and
+  `.../{id}/withdraw`) are refused the same way. This enforces the
+  transport, not a human:
   a script driving the user's own logged-in browser passes. Proposal text
   (rationale, hypothesis statement and quote) is model output and is
   returned as data, never markup; a UI must render it as text.
@@ -193,6 +196,11 @@
   result and the audit event, which the research worker can read, carry
   pass or fail only. Each strategy version gets one attempt per holdout
   start, spent before any data is read.
+- A strategy approval (`strategy_approvals`) is append-only and only the
+  API can write it. Foreign keys tie each approval to a passing verdict and
+  a passing holdout grade of the same user and version, with their signed
+  manifests, so even the API's role cannot record an approval its evidence
+  does not support.
 - The AI tier (`backend/ai`), which will handle untrusted input such as
   paper metadata, runs as `qs_ai_worker`: a role with no privilege on the
   application schema, not even `USAGE`, whose tables are in a schema of

@@ -422,6 +422,32 @@ def signature_valid(db: Session, row: models.HoldoutEvaluation) -> bool:
     return validation_manifest.signature_valid(db, row)
 
 
+def matches(row: models.HoldoutEvaluation, attempt: models.HoldoutAttempt, validation_manifest_id: str,
+            manifest: dict) -> bool:
+    """Whether the manifest is this grade's: its id is its hash, and it names
+    the attempt, the verdict and that verdict's manifest, the version, the
+    holdout, the policy, the outcome and the grade (re-hashed from the grade
+    as stored)."""
+    from .validation_manifest import ManifestError
+    try:
+        grade_hash = grade_sha256(row.grade)
+    except (ManifestError, ValueError, TypeError):
+        return False
+    return (row.manifest_id == manifest_id(bytes(row.canonical))
+            and manifest.get("manifest_version") == MANIFEST_VERSION
+            and manifest.get("kind") == MANIFEST_KIND
+            and manifest.get("holdout_job_id") == attempt.job_id == row.job_id
+            and manifest.get("validation_job_id") == attempt.validation_job_id
+            and manifest.get("validation_manifest_id") == validation_manifest_id
+            and manifest.get("strategy_version_id") == attempt.strategy_version_id
+            and manifest.get("dataset_family") == attempt.dataset_family
+            and manifest.get("holdout_start") == attempt.holdout_start.isoformat()
+            and manifest.get("policy_id") == row.policy_id
+            and manifest.get("passed") is row.passed
+            and manifest.get("grade") == {"scheme": GRADE_SCHEME, "sha256": grade_hash}
+            and manifest.get("signing_key_id") == row.signing_key_id)
+
+
 # --------------------------------------------------------------------------
 # Reading
 # --------------------------------------------------------------------------

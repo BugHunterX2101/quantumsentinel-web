@@ -498,7 +498,7 @@ def test_the_schema_refuses_a_manifest_that_does_not_match_its_row(db, stored, c
 
 @pytest.mark.parametrize("statement", [
     "UPDATE validation_manifests SET signature = signature", "DELETE FROM validation_manifests",
-    "TRUNCATE validation_manifests",
+    "TRUNCATE validation_manifests CASCADE",
 ])
 def test_manifests_are_immutable_even_for_the_owner(db, stored, statement):
     with pytest.raises(DBAPIError, match="its rows are immutable"):

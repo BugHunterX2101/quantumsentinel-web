@@ -461,6 +461,30 @@ The holdout is read once per strategy, by the holdout evaluation
   of the strategy's research family, so a strategy picked after a holdout
   grade is deflated for it.
 
+A strategy version that passed both is approved by a person
+([`strategy_approvals.py`](backend/services/strategy_approvals.py), migration
+0024), the last step before it can run in shadow (R7-2 onwards; nothing runs
+a strategy yet). The approval names one holdout grade, and through it the
+verdict that grade was given on:
+
+- **Only on passing evidence.** The grade and the verdict must both have
+  passed, and the grade must be the version's latest on its dataset family,
+  so the pass of an older window cannot be picked over a later grade. Both
+  signed manifests must verify and name these rows, and the caller must
+  still hold the version. Foreign keys and checks in the database refuse an
+  approval whose verdict or grade failed, or that belongs to another user or
+  version.
+- **From a browser session only.** Approving and withdrawing need the
+  `qs_access` cookie with this session's `X-CSRF-Token`; a bearer token or
+  an API key is refused (`401`). No worker role can read or write
+  approvals.
+- **Withdrawal is a new row.** `strategy_approvals` is append-only: the rows
+  of a user's version alternate approved, withdrawn, approved, and the last
+  one is the version's state. Approving again on the same grade returns the
+  approval in force (`200`); approving on another grade while one is in
+  force is refused (`409`, withdraw first). Each new row is a signed audit
+  event (`STRATEGY_APPROVED`, `STRATEGY_APPROVAL_WITHDRAWN`).
+
 ### Research Engine
 
 | Module | Capabilities |
@@ -528,6 +552,7 @@ quantumsentinel-web/
 │       ├── dataset_registry.py          ← Immutable dataset_versions rows · who holds which dataset
 │       ├── dataset_holdouts.py          ← Sealed holdout start per dataset family · only moves later
 │       ├── holdout_evaluation.py        ← One-shot holdout grade of a passing strategy · research evaluator only
+│       ├── strategy_approvals.py        ← A person approves a version on its passing grade · append-only, session only
 │       ├── market_data.py               ← Research prices from frozen datasets · total return · trailing windows
 │       ├── security_service.py          ← server identity · signed audit hash chain · key health
 │       ├── integration_service.py       ← Scoped API keys · SSRF-guarded signed webhooks
@@ -721,6 +746,10 @@ Any request that queues a job may carry two optional headers:
 | `POST` | `/api/research/latency-benchmark` | Per-stage p50/p99 latency profile + C++ vs Python speedup benchmark |
 | `GET`  | `/api/research/cpp-status` | C++ extension load status · kernel names · active mode |
 | `GET`  | `/api/research/holdout-evaluations` | The caller's holdout attempts, newest first, and whether each graded one passed; no figure of the holdout (`?limit=`, up to 100) |
+| `POST` | `/api/research/strategy-approvals` | Browser session only (cookie and CSRF; never a bearer token or API key): approve the version a passing holdout grade names, `{"holdout_evaluation": <its job id>}` (`201`; `200` for the approval in force on the same grade; `409` if the evidence does not allow it or another approval is in force) |
+| `POST` | `/api/research/strategy-approvals/{approval_id}/withdraw` | Browser session only: withdraw an approval, as a new row (`201`; `200` for the same withdrawal again) |
+| `GET`  | `/api/research/strategy-approvals` | The caller's approvals and withdrawals, newest first; an approval is `in_force` until withdrawn (`?limit=`, up to 200) |
+| `GET`  | `/api/research/strategy-approvals/{approval_id}` | One of the caller's approvals or withdrawals |
 | `GET`  | `/api/research/jobs` | The caller's recent research jobs, newest first, without results (`?limit=`, up to 100) |
 | `GET`  | `/api/research/jobs/{job_id}` | One job's status and queue position; its result or error once finished |
 | `POST` | `/api/research/jobs/{job_id}/cancel` | Cancel a queued job, or stop a running one (its process is killed) |

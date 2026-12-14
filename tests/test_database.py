@@ -65,6 +65,9 @@ class TestMigrations:
             conn.execute(text("DROP TABLE dataset_holdouts"))
             # And revision 0010 this column.
             conn.execute(text("ALTER TABLE research_workers DROP COLUMN role"))
+            # Revision 0024's approvals reference the holdout and validation
+            # tables, so they go first.
+            conn.execute(text("DROP TABLE strategy_approvals"))
             # And revision 0011 these; then 0009's; then 0008's; then 0007's; then 0006's.
             conn.execute(text("DROP TABLE holdout_evaluations, holdout_attempts"))
             conn.execute(text("DROP TABLE validation_manifests"))

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — research sweeps: one strategy over a parameter grid.
 
 A sweep is the deterministic generator of a research pipeline (R6-2a). It

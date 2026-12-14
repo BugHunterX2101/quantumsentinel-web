@@ -17,4 +17,6 @@ By opening a pull request, you agree to these terms for everything the pull requ
 
 A pull request whose commits are not signed off, or whose author does not agree to these terms, is not merged.
 
+Each source file starts with the comment `Additional terms under AGPL-3.0 section 7: see NOTICE`, after the `#!` line or the HTML doctype where the file has one: section 7 of the licence asks for that notice in the relevant source files. Start any new source file the same way; `tests/test_licence.py` checks it.
+
 Report security problems privately, as [SECURITY.md](SECURITY.md) explains, not in an issue.

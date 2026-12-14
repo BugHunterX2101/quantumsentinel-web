@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy signals a model proposes for an extracted hypothesis (gate G0).
 
 The AI tier never writes a strategy. For a hypothesis (backend/ai/hypotheses.py)

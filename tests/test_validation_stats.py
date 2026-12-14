@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The statistics behind the validation policy's gates
 (services/validation_stats.py), checked against the worked examples of the
 papers they come from, against independent implementations, and on every

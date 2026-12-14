@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the one-shot holdout evaluation of a validated strategy (R1-5b).
 
 A strategy validation (strategy_validation.py) judges a candidate on data

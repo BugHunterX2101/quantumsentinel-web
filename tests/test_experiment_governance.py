@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research governance: manifest v2, historical-key verification, true replay,
 validation gates and four-eyes approval."""
 import hashlib

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Harvest one arXiv set into the document registry: the arxiv_sync driver.
 
 The AI worker runs this for an ``arxiv_sync`` job (backend/ai/kinds.py)

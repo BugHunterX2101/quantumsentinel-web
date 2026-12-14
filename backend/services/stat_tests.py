@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Statistical Testing Framework.
 
 Proper hypothesis testing for strategy evaluation:

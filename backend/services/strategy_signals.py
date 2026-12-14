@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the one definition of each built-in strategy's signal.
 
 The portfolio backtester, walk-forward validation and the event-driven

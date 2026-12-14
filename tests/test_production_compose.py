@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """docker-compose.production.yml: which service holds which database credential.
 
 The API connects as qs_app, research workers as qs_research_worker, the

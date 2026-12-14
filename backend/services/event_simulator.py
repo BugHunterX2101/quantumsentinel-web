@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Event-Driven Backtester.
 
 A proper event-driven backtesting architecture that processes:

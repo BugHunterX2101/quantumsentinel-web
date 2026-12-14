@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Pipeline Latency Benchmarker.
 
 Measures end-to-end signal generation latency across the full research

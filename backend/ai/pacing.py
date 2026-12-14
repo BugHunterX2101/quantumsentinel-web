@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """What every AI driver that talks to a remote service shares.
 
 * ``own``: inside a transaction, lock the job row or raise Interrupted if

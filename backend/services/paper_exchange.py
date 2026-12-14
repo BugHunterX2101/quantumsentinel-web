@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Event-Driven Paper Exchange (research simulator).
 
 Connects: Market Data → Order Book → Matching Engine → Paper Orders →

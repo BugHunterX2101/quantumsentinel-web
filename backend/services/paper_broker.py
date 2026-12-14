@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — internal paper broker: cash ledger, reservations, fills.
 
 This module is the single authority over paper-account money. Every write

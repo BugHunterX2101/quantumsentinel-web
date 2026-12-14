@@ -1,3 +1,4 @@
+// Additional terms under AGPL-3.0 section 7: see NOTICE
 /**
  * QuantumSentinel — 3D WebGL Background Engine
  * Uses Three.js for GPU-accelerated particle networks on all pages.

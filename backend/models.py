@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — ORM models (mirrors the PRD PostgreSQL schema, simplified)."""
 import uuid
 import datetime as dt

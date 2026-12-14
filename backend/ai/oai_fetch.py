@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Fetch and parse one OAI-PMH ListRecords page: an AI job process's target.
 
 The AI worker's arXiv driver (backend/ai/harvest.py) runs this in a job

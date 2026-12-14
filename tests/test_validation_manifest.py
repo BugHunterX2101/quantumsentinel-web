@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy validation manifests (manifest v3, R3-4c): the signed manifest
 the worker records with each verdict (services/validation_manifest.py,
 migration 0009), and the endpoint that serves it.

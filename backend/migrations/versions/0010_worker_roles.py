@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research worker roles: which process role each live worker runs as.
 
 A worker claims only the job kinds its QS_PROCESS_ROLE allows

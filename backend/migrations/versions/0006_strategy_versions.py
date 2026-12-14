@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy versions: immutable, content-addressed strategy specs and who holds them.
 
 ``strategy_versions`` stores one strategy spec (services/strategy_spec.py) as

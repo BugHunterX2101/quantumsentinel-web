@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI worker: ``python -m backend.ai.worker`` with QS_PROCESS_ROLE=ai-worker.
 
 It connects as qs_ai_worker (AI_DATABASE_URL) and runs AI jobs one at a

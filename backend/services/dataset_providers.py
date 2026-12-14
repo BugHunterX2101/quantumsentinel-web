@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — market-data providers that produce frozen datasets.
 
 A provider turns a request (symbols and a date range) into datasets

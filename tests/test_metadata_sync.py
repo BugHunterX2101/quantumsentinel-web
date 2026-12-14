@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The metadata sync (backend/ai/enrich.py, backend/ai/metadata_fetch.py, migration 0015).
 
 The suite runs the sync against a fake OpenAlex and Crossref on 127.0.0.1

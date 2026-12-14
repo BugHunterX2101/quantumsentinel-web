@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """deploy/backup.sh, run by the `backup` and `restore-datasets` services.
 
 Each pass dumps the database, then copies the dataset blobs the backup lacks;

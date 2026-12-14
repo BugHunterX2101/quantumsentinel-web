@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The arXiv sync (backend/ai/harvest.py, backend/ai/oai_fetch.py, migration 0014).
 
 The suite runs the sync against a fake OAI-PMH server on 127.0.0.1 that

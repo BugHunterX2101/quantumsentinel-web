@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — strategy specs (DSL v1), their ids and their compiler.
 
 A strategy that research produces, by hand now and by a model later, is data,

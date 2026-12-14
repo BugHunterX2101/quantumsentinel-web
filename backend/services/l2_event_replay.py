@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — L2 Event Replay Engine.
 
 Replays time-stamped Level-2 events through one incrementally maintained

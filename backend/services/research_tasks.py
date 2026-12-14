@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — research computations run by the job worker.
 
 Each task takes the validated request parameters and returns a

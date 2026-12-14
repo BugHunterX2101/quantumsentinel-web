@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Regression tests for GET /api/signals/latest (backend/main.py:latest_signals).
 
 Two bugs found via live browser testing (Playwright), neither with prior

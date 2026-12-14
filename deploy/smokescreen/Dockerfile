@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 # smokescreen (github.com/stripe/smokescreen), the egress proxy the AI worker
 # reaches the internet through (docker-compose.production.yml). Built from a
 # pinned release: the clone must be exactly the commit the tag named when it

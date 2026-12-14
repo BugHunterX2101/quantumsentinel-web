@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI tier's daily token budget (table ``token_reservations``, migration 0016).
 
 A model request costs tokens before anyone knows how many, so the budget is

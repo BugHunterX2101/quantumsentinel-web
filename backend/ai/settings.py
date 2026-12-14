@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI tier's settings, read from the environment.
 
 This replaces backend.config for the AI tier, which must never import it:

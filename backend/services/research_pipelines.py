@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — research pipelines: bounded runs of research jobs.
 
 A pipeline is a budget. Its owner names how many jobs it may queue

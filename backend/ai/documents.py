@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The document registry (table ``documents`` in the AI schema).
 
 The AI worker records here the papers it harvests. A job process fetches and

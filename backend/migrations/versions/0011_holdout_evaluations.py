@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Holdout evaluations: the one-shot grade of a validated strategy on its sealed holdout.
 
 ``holdout_attempts`` is the ledger of attempts. The research evaluator writes

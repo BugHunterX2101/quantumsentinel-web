@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research tasks read prices only from frozen datasets (services/market_data.py):
 yf.download's layout and total-return adjustment rebuilt from split-adjusted
 bars and dividends, a trailing window that a rerun on the same dataset ids

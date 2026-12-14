@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The trial matrix of a strategy evaluation's family (R3-2).
 
 POST /api/research/validation-matrix queues the ``validation_matrix`` job:

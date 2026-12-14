@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — content-addressed storage for dataset blobs.
 
 A dataset blob lives at ``<root>/qs-ds-sha256-v1/<first 2 hex>/<hex>``, named

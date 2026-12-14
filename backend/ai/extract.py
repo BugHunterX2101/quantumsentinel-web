@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Read hypotheses out of the registry's papers: the extract driver.
 
 The AI worker runs this for an ``extract`` job (backend/ai/kinds.py) with

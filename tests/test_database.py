@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """PostgreSQL layer: migrations, session settings, and database-level races.
 
 Each test below pins a defect that was reproduced against a live PostgreSQL

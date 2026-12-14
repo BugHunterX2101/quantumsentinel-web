@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy validations (R3-4): the validation policy's statistical gates
 (services/validation_policy.py) and the ``strategy_validation`` job that
 records their verdict (services/strategy_validation.py, migration 0008).

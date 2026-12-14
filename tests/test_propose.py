@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy-signal proposals end to end (backend/ai/propose.py, backend/ai/proposals.py, migration 0020).
 
 The worker runs each propose job as it does in production: the driver in

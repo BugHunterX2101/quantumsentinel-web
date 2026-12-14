@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The yfinance provider: families, session dates, adjustment identity and
 licence, from Yahoo-shaped frames (tests/dataset_helpers.py), no network."""
 import datetime as dt

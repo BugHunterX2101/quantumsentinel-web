@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The Research view's proposal accept form (frontend/app.js) offers the
 choices the strategy DSL knows. They are written out in the script, since the
 page has no build step; these tests keep them equal to the backend's."""

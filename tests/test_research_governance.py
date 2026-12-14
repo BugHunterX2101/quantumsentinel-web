@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Regression coverage for reproducibility and implementation-cost controls."""
 import numpy as np
 import pytest

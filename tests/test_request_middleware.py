@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The outermost request middleware: security headers, per-principal rate
 limiting and request metrics, on every kind of HTTP response."""
 import asyncio

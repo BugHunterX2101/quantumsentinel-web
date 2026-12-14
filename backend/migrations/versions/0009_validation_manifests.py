@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Validation manifests: the signed manifest (v3) of each strategy validation's verdict.
 
 The worker builds and signs a manifest of every verdict it records

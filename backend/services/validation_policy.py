@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the validation policy (R3).
 
 A strategy version earns a place in paper trading only by passing every gate

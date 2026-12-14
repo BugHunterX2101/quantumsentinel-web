@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Scoped SDK API keys with HMAC-signed requests and signed webhook delivery.
 
 Item 7 enhancements:

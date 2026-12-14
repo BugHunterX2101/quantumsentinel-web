@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The research model: what answers the hypothesis prompt (backend/ai/hypotheses.py).
 
 The extract driver (backend/ai/extract.py) never calls a model itself. For

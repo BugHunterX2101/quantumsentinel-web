@@ -1,4 +1,5 @@
 #!/bin/sh
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 # Backups for docker-compose.production.yml. POSIX sh: it runs under busybox
 # ash in the `backup` service (postgres:16-alpine) and under dash in the
 # `restore-datasets` service (the application image).

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The qualification gate (backend/ai/qualifications.py, backend/ai/qualify.py, migration 0022).
 
 The gates are checked against reports built here; the driver runs as it

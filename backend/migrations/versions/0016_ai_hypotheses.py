@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Hypotheses extracted from the registry's papers, and the AI tier's token budget.
 
 * ``extractions``: one row per finished model answer for a document

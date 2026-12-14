@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the registry of frozen datasets.
 
 A dataset is registered only after its blob has been read back from the

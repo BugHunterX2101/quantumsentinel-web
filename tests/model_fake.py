@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The adversarial model, for tests only: an OpenAI-compatible chat
 completions API on 127.0.0.1 (FakeOpenAI), which the worker reaches as it
 reaches any provider, through backend/ai/models.py's ``openai`` provider.

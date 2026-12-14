@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The repository's licence: AGPL-3.0-only, copyright Vedit Agrawal.
 
 LICENSE must stay the verbatim GNU AGPL version 3 text, byte for byte as
@@ -147,3 +148,30 @@ def test_contributor_terms_keep_the_copyright_with_its_holder():
     assert "[CONTRIBUTING.md](CONTRIBUTING.md)" in readme.split("\n## Contributing", 1)[1]
     section = readme.split("\n## License", 1)[1].split("\n---", 1)[0]
     assert f'"{ATTRIBUTION}"' in section and "section 7" in section
+
+
+POINTER = "Additional terms under AGPL-3.0 section 7: see NOTICE"
+# The program's code and the files that build, test and deploy it. Left out:
+# third-party code (frontend/vendor/three.module.min.js), data and recorded
+# fixtures, docs, and requirements.txt, whose bytes go into every
+# experiment's environment hash (backend/services/experiment_registry.py).
+SOURCE_GLOBS = (
+    "backend/**/*.py", "backend/**/*.mako", "tests/**/*.py", "cpp/*.py", "cpp/*.cpp", "cpp/pyproject.toml",
+    ".github/scripts/*", ".github/workflows/*.yml", "deploy/**/*.sh", "deploy/**/*.conf", "deploy/**/*.yaml",
+    "deploy/**/Dockerfile", "frontend/*.js", "frontend/*.html", "frontend/*.css",
+    "frontend/vendor/three-global.js", "Dockerfile", "docker-compose*.yml",
+)
+
+
+def test_every_source_file_points_to_the_section_7_terms():
+    # Section 7 asks for the added terms, or a notice saying where to find
+    # them, in the relevant source files. The line comes first, or second
+    # after a "#!" line or the HTML doctype.
+    files = {path for pattern in SOURCE_GLOBS for path in ROOT.glob(pattern)
+             if path.is_file() and "__pycache__" not in path.parts}
+    names = {path.relative_to(ROOT).as_posix() for path in files}
+    assert {"backend/main.py", "backend/migrations/script.py.mako", "frontend/index.html", "Dockerfile",
+            "deploy/backup.sh", "deploy/smokescreen/Dockerfile", ".github/workflows/ci.yml"} <= names
+    missing = sorted(path.relative_to(ROOT).as_posix() for path in files
+                     if POINTER not in "\n".join(path.read_text(encoding="utf-8").splitlines()[:2]))
+    assert not missing, f"start these files with the line {POINTER!r}: {missing}"

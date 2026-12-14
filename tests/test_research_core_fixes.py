@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research-core correctness: date alignment, one shared strategy definition
 with a one-bar decision delay, multi-asset walk-forward, a calibrated
 Deflated Sharpe test with server-counted trials, a race-free audit chain, and

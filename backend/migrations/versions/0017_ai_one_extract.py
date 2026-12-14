@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """At most one hypothesis extraction job at a time.
 
 ``jobs_one_extract``: an ``extract`` job (backend/ai/extract.py) asks the

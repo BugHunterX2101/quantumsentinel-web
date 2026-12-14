@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Regression test for backend/services/research_tasks.py:fetch_single_asset.
 
 Found via live testing (Playwright + direct API smoke test) of

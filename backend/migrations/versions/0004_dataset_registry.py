@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Dataset registry: frozen dataset versions and who holds them.
 
 ``dataset_versions`` describes one content-addressed dataset blob

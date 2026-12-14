@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Parse an OAI-PMH ListRecords response in arXiv's ``arXiv`` metadata format.
 
 This runs in an AI job process (backend/ai/child.py), never in the AI worker

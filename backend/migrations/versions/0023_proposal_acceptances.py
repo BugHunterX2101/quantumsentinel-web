@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """A person's acceptance of a model's strategy proposal (gate G0).
 
 ``proposal_acceptances``: one row per user, proposal and candidate spec

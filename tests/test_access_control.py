@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Regression tests for two access-control defects found by live exploitation.
 
 Both were proven against a running server before being fixed here:

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """
 setup.py — Build the _qs_fast C++ extension for QuantumSentinel.
 

@@ -346,6 +346,9 @@ class StrategyValidation(Base):
     TRUNCATE, and CHECKs that hold the policy id to its JSON and the
     verdict's passed, policy and candidate to the columns."""
     __tablename__ = "strategy_validations"
+    # The key with the columns an approval names (migration 0024).
+    __table_args__ = (UniqueConstraint("job_id", "user_id", "strategy_version_id", "passed",
+                                       name="uq_strategy_validations_approval"),)
 
     job_id = Column(String, primary_key=True)
     user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
@@ -373,6 +376,7 @@ class ValidationManifest(Base):
     key to the row's, and the signature to its form (PostgreSQL SQL, so they
     live in the migration only)."""
     __tablename__ = "validation_manifests"
+    __table_args__ = (UniqueConstraint("job_id", "manifest_id", name="uq_validation_manifests_approval"),)
 
     manifest_id = Column(String(96), primary_key=True)
     job_id = Column(String, ForeignKey("strategy_validations.job_id"), nullable=False, unique=True)
@@ -397,6 +401,8 @@ class HoldoutAttempt(Base):
         UniqueConstraint("user_id", "strategy_version_id", "dataset_family", "holdout_start",
                          name="uq_holdout_attempts_once_per_holdout"),
         Index("ix_holdout_attempts_family", "user_id", "family_hash"),
+        UniqueConstraint("job_id", "user_id", "validation_job_id", "strategy_version_id",
+                         name="uq_holdout_attempts_approval"),
     )
 
     job_id = Column(String, primary_key=True)
@@ -420,6 +426,7 @@ class HoldoutEvaluation(Base):
     hashes, ``passed`` to the grade and the manifest, and the manifest to its
     row (PostgreSQL SQL, so they live in the migration only)."""
     __tablename__ = "holdout_evaluations"
+    __table_args__ = (UniqueConstraint("job_id", "manifest_id", "passed", name="uq_holdout_evaluations_approval"),)
 
     job_id = Column(String, ForeignKey("holdout_attempts.job_id"), primary_key=True)
     policy_id = Column(String(96), nullable=False)
@@ -430,6 +437,63 @@ class HoldoutEvaluation(Base):
     canonical = Column(LargeBinary, nullable=False)
     signature = Column(Text, nullable=False)
     signing_key_id = Column(String, ForeignKey("server_signing_keys.key_id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+class StrategyApproval(Base):
+    """A person's approval of a strategy version they hold, or the
+    withdrawal of one (services/strategy_approvals.py, gate G2).
+
+    The rows of one user and version are numbered from 1 with no gap: odd
+    rows approve, each even row withdraws the approval before it
+    (``follows``), so the last row is the version's state. An approval names
+    its evidence: a passing verdict and its signed manifest, and the passing
+    grade of a holdout attempt of that verdict, with its manifest. Foreign
+    keys tie them to this user and version, and to ``passed`` (the
+    ``*_passed`` columns are always true); a withdrawal names none.
+
+    Append-only (migration 0024's triggers). The CHECKs on the numbering
+    and the evidence live in the migration only.
+    """
+    __tablename__ = "strategy_approvals"
+    __table_args__ = (
+        UniqueConstraint("user_id", "strategy_version_id", "seq", name="uq_strategy_approvals_seq"),
+        ForeignKeyConstraint(["user_id", "strategy_version_id"],
+                             ["user_strategy_versions.user_id", "user_strategy_versions.version_id"],
+                             name="fk_strategy_approvals_held_version"),
+        ForeignKeyConstraint(["user_id", "strategy_version_id", "follows"],
+                             ["strategy_approvals.user_id", "strategy_approvals.strategy_version_id",
+                              "strategy_approvals.seq"],
+                             name="fk_strategy_approvals_follows"),
+        ForeignKeyConstraint(["validation_job_id", "user_id", "strategy_version_id", "validation_passed"],
+                             ["strategy_validations.job_id", "strategy_validations.user_id",
+                              "strategy_validations.strategy_version_id", "strategy_validations.passed"],
+                             name="fk_strategy_approvals_validation"),
+        ForeignKeyConstraint(["validation_job_id", "validation_manifest_id"],
+                             ["validation_manifests.job_id", "validation_manifests.manifest_id"],
+                             name="fk_strategy_approvals_validation_manifest"),
+        ForeignKeyConstraint(["holdout_job_id", "user_id", "validation_job_id", "strategy_version_id"],
+                             ["holdout_attempts.job_id", "holdout_attempts.user_id",
+                              "holdout_attempts.validation_job_id", "holdout_attempts.strategy_version_id"],
+                             name="fk_strategy_approvals_holdout_attempt"),
+        ForeignKeyConstraint(["holdout_job_id", "holdout_manifest_id", "holdout_passed"],
+                             ["holdout_evaluations.job_id", "holdout_evaluations.manifest_id",
+                              "holdout_evaluations.passed"],
+                             name="fk_strategy_approvals_holdout_grade"),
+        Index("ix_strategy_approvals_user_id", "user_id"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(String, nullable=False)
+    strategy_version_id = Column(String(80), nullable=False)
+    seq = Column(Integer, nullable=False)
+    follows = Column(Integer, nullable=True)
+    action = Column(String(16), nullable=False)  # approved | withdrawn
+    validation_job_id = Column(String, nullable=True)
+    validation_manifest_id = Column(String(96), nullable=True)
+    validation_passed = Column(Boolean, nullable=True)
+    holdout_job_id = Column(String, nullable=True)
+    holdout_manifest_id = Column(String(96), nullable=True)
+    holdout_passed = Column(Boolean, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

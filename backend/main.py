@@ -63,8 +63,8 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
 from .crypto import pqc
 from .services import auth_service, signal_engine, trading_service, portfolio_service, security_service, integration_service, order_security
 from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
-                       research_sweeps, research_trials, strategy_registry, strategy_validation, trial_matrix,
-                       validation_manifest)
+                       research_sweeps, research_trials, strategy_approvals, strategy_registry,
+                       strategy_validation, trial_matrix, validation_manifest)
 from .services import walk_forward as walk_forward_service
 from .services import stat_tests as stat_tests_service
 from .services import redis_store
@@ -2353,6 +2353,80 @@ def list_holdout_evaluations(limit: int = Query(20, ge=1, le=100),
     the holdout is shown."""
     from .services import holdout_evaluation
     return holdout_evaluation.owner_view(db, user.id, limit)
+
+
+def _approval_error(exc: strategy_approvals.ApprovalError) -> HTTPException:
+    return HTTPException(404 if isinstance(exc, strategy_approvals.NotFound) else 409, str(exc))
+
+
+@app.post("/api/research/strategy-approvals")
+def approve_strategy(req: schemas.StrategyApprovalRequest,
+                     user: models.User = Depends(get_session_user),
+                     db: Session = Depends(get_db)):
+    """Approve one of the caller's strategy versions (gate G2), from a
+    browser session only (cookie and CSRF; never a bearer token or an API
+    key), on the passing holdout grade that names it: the latest grade of the
+    version on its dataset family, of a passing verdict, with both signed
+    manifests verifying (services/strategy_approvals.py). 201 for a new
+    approval, which is a signed audit entry; 200 for the same approval
+    again; 409 if the evidence does not allow it or the version is already
+    approved on other evidence."""
+    try:
+        result = strategy_approvals.approve(db, user.id, req.holdout_evaluation)
+    except strategy_approvals.ApprovalError as exc:
+        db.rollback()
+        raise _approval_error(exc) from None
+    row = result.row
+    if result.created:
+        security_service.write_audit_log(
+            db, user.id, strategy_approvals.AUDIT_APPROVED, "strategy_version", row.strategy_version_id,
+            {"approval_id": row.id, "seq": row.seq, "validation": row.validation_job_id,
+             "validation_manifest_id": row.validation_manifest_id, "holdout_evaluation": row.holdout_job_id,
+             "holdout_manifest_id": row.holdout_manifest_id})
+    else:
+        db.rollback()
+    return JSONResponse(strategy_approvals.view(db, row), status_code=201 if result.created else 200)
+
+
+@app.post("/api/research/strategy-approvals/{approval_id}/withdraw")
+def withdraw_strategy_approval(approval_id: str,
+                               user: models.User = Depends(get_session_user),
+                               db: Session = Depends(get_db)):
+    """Withdraw one of the caller's approvals, from a browser session only.
+    The withdrawal is a new row and a signed audit entry (201); withdrawing
+    the same approval again returns it (200)."""
+    try:
+        result = strategy_approvals.withdraw(db, user.id, approval_id)
+    except strategy_approvals.ApprovalError as exc:
+        db.rollback()
+        raise _approval_error(exc) from None
+    row = result.row
+    if result.created:
+        security_service.write_audit_log(
+            db, user.id, strategy_approvals.AUDIT_WITHDRAWN, "strategy_version", row.strategy_version_id,
+            {"approval_id": approval_id, "withdrawal_id": row.id, "seq": row.seq})
+    else:
+        db.rollback()
+    return JSONResponse(strategy_approvals.view(db, row), status_code=201 if result.created else 200)
+
+
+@app.get("/api/research/strategy-approvals")
+def list_strategy_approvals(limit: int = Query(50, ge=1, le=200),
+                            user: models.User = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    """The caller's approvals and withdrawals, newest first; an approval is
+    ``in_force`` until it is withdrawn."""
+    return strategy_approvals.list_for_user(db, user.id, limit)
+
+
+@app.get("/api/research/strategy-approvals/{approval_id}")
+def get_strategy_approval(approval_id: str, user: models.User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    """One of the caller's approvals or withdrawals."""
+    row = strategy_approvals.get_for_user(db, user.id, approval_id)
+    if row is None:
+        raise HTTPException(404, "Approval not found")
+    return strategy_approvals.view(db, row)
 
 @app.get("/api/research/jobs")
 def list_research_jobs(limit: int = Query(20, ge=1, le=100),

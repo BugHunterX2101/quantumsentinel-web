@@ -405,6 +405,30 @@ def test_only_the_app_records_a_click_on_a_proposal_and_no_role_changes_one(prov
         ai_worker.execute(f'SELECT 1 FROM "{provisioned.schema}".proposal_acceptances')
 
 
+def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
+    """A person approves a strategy version through the API only: the app may
+    add approvals and withdrawals, and no worker (research, evaluator or AI)
+    can read or write them."""
+    assert db_roles.APP_TABLE_PRIVILEGES["strategy_approvals"] == ("SELECT", "INSERT")
+    for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
+                       db_roles.AI_WORKER_TABLE_PRIVILEGES):
+        assert "strategy_approvals" not in allow_list
+    roles = provisioned.roles
+    app = provisioned.connect(roles.app)
+    assert app.execute("SELECT count(*) FROM strategy_approvals").fetchone() == (0,)
+    for statement in ("UPDATE strategy_approvals SET action = 'approved'", "DELETE FROM strategy_approvals",
+                      "TRUNCATE strategy_approvals"):
+        with pytest.raises(errors.InsufficientPrivilege):
+            app.execute(statement)
+    for role in (roles.research_worker, roles.evaluator):
+        connection = provisioned.connect(role)
+        for statement in ("SELECT 1 FROM strategy_approvals", "INSERT INTO strategy_approvals (id) VALUES ('x')"):
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    with pytest.raises(errors.InsufficientPrivilege):
+        provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_approvals')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

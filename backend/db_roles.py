@@ -114,6 +114,11 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "server_signing_keys": DML,
     "signals": DML,
     "strategies": DML,
+    # A person's approvals of strategy versions and their withdrawals
+    # (services/strategy_approvals.py), from a browser session only.
+    # Append-only (migration 0024's triggers): a withdrawal is a new row. No
+    # other role has any privilege on it.
+    "strategy_approvals": ("SELECT", "INSERT"),
     # Append-only (migration 0008's triggers): the validation policy's
     # verdicts and the matrices they judged, written by the (embedded) worker.
     "strategy_validations": ("SELECT", "INSERT"),

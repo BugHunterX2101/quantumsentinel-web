@@ -141,7 +141,9 @@ def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit
     families have now (dataset_holdouts): the worker read the starts before
     the task ran, so a difference means one was set while it ran, and the
     result, computed on data now held out, is refused. The result and the
-    audit event name the datasets and the starts. Returns (result, audit).
+    audit event name the datasets and the starts, and the result keeps what
+    the bar checks found in the bars used (market_data.bar_report). Returns
+    (result, audit).
     """
     from . import dataset_holdouts
     from .research_tasks import TaskError
@@ -166,7 +168,7 @@ def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit
         log.warning("research job %s: holdouts applied %s, now %s", job.id, reported, expected)
         raise TaskError(409, "A dataset holdout was set while the research job ran; run it again")
     market = {"source": report.get("source"), "datasets": used, "unavailable": report.get("unavailable", {}),
-              "holdouts": expected}
+              "holdouts": expected, "bar_checks": report.get("bar_checks")}
     return {**result, "market_data": market}, {**audit, "datasets": used, "holdouts": expected}
 
 

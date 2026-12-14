@@ -42,6 +42,14 @@ capital_gain actions are not used. For London listings quoted in pence (GBp)
 Yahoo's Adj Close divides the dividend by 100 times the close, so it adds
 back a hundredth of each dividend; this factor does not (VOD.L's 3.86p
 half-year dividend on a 78.48p close is 4.9%, as Vodafone paid, not 0.05%).
+
+Bar checks. A dataset snapshotted since the provider's bar checks
+(bar_checks) records, per symbol, the sessions with no bar, the bars on
+closed days and the bars no calendar could check. The result says what those
+findings are for the bars it used (``bar_report``), between each ticker's
+first and last bar used, so nothing from a holdout start on shows. A ticker
+whose bars came from a dataset without checks (stored before them, or on an
+exchange no calendar here covers) is reported unchecked, never clean.
 """
 from __future__ import annotations
 
@@ -51,12 +59,13 @@ import contextvars
 import datetime as dt
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 import numpy as np
 import pandas as pd
 
+from . import bar_checks
 from .dataset_format import Dataset, DatasetError, DatasetIntegrityError
 from .dataset_providers import MAX_SYMBOLS, SYMBOL, ProviderError, SnapshotRequest, YahooProvider
 from .dataset_store import DatasetStore
@@ -227,6 +236,94 @@ def frame_from(datasets: Iterable[tuple[str, Dataset]], tickers: list[str], peri
     return frame, sorted(used), missing
 
 
+@dataclass
+class TickerChecks:
+    """What the bar checks say about the bars a frame used of one ticker
+    (``bar_report``). Days are datetime.date."""
+    checked: bool = True
+    gaps: set = field(default_factory=set)
+    closed_day_bars: set = field(default_factory=set)
+    unknown_day_bars: set = field(default_factory=set)
+    rules: set = field(default_factory=set)
+
+    def add(self, other: "TickerChecks") -> None:
+        self.checked = self.checked and other.checked
+        self.gaps |= other.gaps
+        self.closed_day_bars |= other.closed_day_bars
+        self.unknown_day_bars |= other.unknown_day_bars
+        self.rules |= other.rules
+
+
+def bar_report(datasets: Iterable[tuple[str, Dataset]], frame: pd.DataFrame) -> dict[str, TickerChecks]:
+    """For each ticker of ``frame`` (frame_from's, built from ``datasets``),
+    what the bar checks of the datasets that supplied its bars say about the
+    bars it used, from its first used session to its last:
+
+    * ``gaps``: sessions with no bar in any of those datasets;
+    * ``closed_day_bars``: bars used on days the market was closed;
+    * ``unknown_day_bars``: bars used on days no calendar could check;
+    * ``checked``: False if one of those datasets was not checked (stored
+      before the checks, or its exchange has no calendar here), or if two
+      consecutive bars used are further apart than any one checked dataset
+      covers, so that no check saw the days between them.
+
+    Only findings inside that window are read, so nothing dated from a
+    holdout start on shows. A bar one dataset dropped as a phantom while
+    another supplied it is refused: the datasets disagree on the ticker's
+    bars."""
+    datasets = list(datasets)
+    report = {}
+    for ticker in dict.fromkeys(frame.columns.get_level_values("Ticker")):
+        close = frame[("Close", ticker)]
+        have = close.index[close.notna()].to_numpy().astype("datetime64[D]")
+        if not len(have):
+            continue
+        first, last, used = have[0], have[-1], set(have.tolist())
+        checks, spans = TickerChecks(), []
+        for _, dataset in datasets:
+            bars = dataset.table("bars").columns
+            mine = bars["session_date"][bars["symbol"] == ticker]
+            if not ((mine >= first) & (mine <= last)).any():
+                continue
+            try:
+                rows, findings = dataset.table("bar_checks").columns, dataset.table("bar_findings").columns
+            except KeyError:  # stored before the checks
+                checks.checked = False
+                continue
+            row = np.flatnonzero(rows["symbol"] == ticker)
+            if not len(row) or rows["market"][row[0]] is None:
+                checks.checked = False
+                continue
+            checks.rules.add(rows["rules"][row[0]])
+            spans.append((mine.min(), mine.max()))
+            inside = (findings["symbol"] == ticker) & (findings["session_date"] >= first) \
+                & (findings["session_date"] <= last)
+            for day, finding in zip(findings["session_date"][inside].tolist(),
+                                    findings["finding"][inside].tolist()):
+                if finding == bar_checks.MISSING_SESSION and day not in used:
+                    checks.gaps.add(day)
+                elif finding == bar_checks.CLOSED_DAY_BAR and day in used:
+                    checks.closed_day_bars.add(day)
+                elif finding == bar_checks.UNKNOWN_DAY_BAR and day in used:
+                    checks.unknown_day_bars.add(day)
+                elif finding == bar_checks.PHANTOM_BAR_DROPPED and day in used:
+                    raise MarketDataError(f"the datasets disagree on {ticker}'s bars")
+        if checks.checked and not _spanned(have, spans):
+            checks.checked = False
+        report[ticker] = checks
+    return report
+
+
+def _spanned(have: np.ndarray, spans: list) -> bool:
+    """Whether each two consecutive days of ``have`` with days between them
+    lie within one of ``spans`` (first and last bar of a checked dataset)."""
+    before, after = have[:-1], have[1:]
+    covered = (after - before) <= np.timedelta64(1, "D")
+    for low, high in spans:
+        covered |= (low <= before) & (after <= high)
+    return bool(covered.all())
+
+
 def _checked_holdouts(holdouts) -> dict[str, dt.date]:
     """``holdouts`` as {family: date}; anything else is refused, since a
     boundary that silently fails to apply would unseal the holdout."""
@@ -258,6 +355,7 @@ class MarketData:
         self.snapshots: list[dict] = []
         self.used: set[str] = set()
         self.unavailable: dict[str, str] = {}
+        self.checks: dict[str, TickerChecks] = {}  # ticker -> its bar checks, over every download
 
     def download(self, tickers: list[str] | str, period: str) -> pd.DataFrame:
         if isinstance(tickers, str):
@@ -270,6 +368,8 @@ class MarketData:
         for dataset_id, dataset in sources:
             self._families[dataset_id] = dataset.identity.family
         frame, used, missing = frame_from(sources, symbols, period, self.holdouts)
+        for ticker, checks in bar_report(sources, frame).items():
+            self.checks.setdefault(ticker, TickerChecks()).add(checks)
         self.used.update(used)
         for symbol, why in missing.items():
             self.unavailable.setdefault(symbol, why)
@@ -320,13 +420,29 @@ class MarketData:
     def record(self) -> dict:
         """What the task's result says about its data, before the worker
         registers ``snapshots`` (dataset_registry.record_market_data).
-        ``holdouts`` names the start of each holdout that cut a dataset used."""
+        ``holdouts`` names the start of each holdout that cut a dataset used;
+        ``bar_checks`` what the bar checks found in the bars used
+        (``bar_report``), days in ISO format and every list sorted."""
         families = {self._families[dataset_id] for dataset_id in self.used}
         return {"source": "datasets" if self.dataset_ids is not None else "snapshot",
                 "datasets": sorted(self.used), "unavailable": dict(sorted(self.unavailable.items())),
                 "snapshots": self.snapshots,
                 "holdouts": {family: start.isoformat() for family, start in sorted(self.holdouts.items())
-                             if family in families}}
+                             if family in families},
+                "bar_checks": self._bar_checks()}
+
+    def _bar_checks(self) -> dict:
+        checks = sorted(self.checks.items())
+
+        def days(values: set) -> list[str]:
+            return [day.isoformat() for day in sorted(values)]
+
+        return {"rules": sorted(set().union(*(c.rules for _, c in checks))),
+                "unchecked": [ticker for ticker, c in checks if not c.checked],
+                "gaps": {ticker: days(c.gaps) for ticker, c in checks if c.gaps},
+                "closed_day_bars": {ticker: days(c.closed_day_bars) for ticker, c in checks if c.closed_day_bars},
+                "unknown_day_bars": {ticker: len(c.unknown_day_bars) for ticker, c in checks
+                                     if c.unknown_day_bars}}
 
 
 _active: contextvars.ContextVar[MarketData | None] = contextvars.ContextVar("qs_market_data", default=None)

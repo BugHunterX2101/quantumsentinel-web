@@ -357,9 +357,12 @@ class MarketCalendar:
         the next session, the fill session. None if ``as_of`` is not a
         session or the next session is not known.
 
-        FX: provisional. A completed Yahoo FX bar's close is the price at
-        00:00 London that day, that is the previous day's close. R7-0b
-        decides how FX bars are dated, and this window follows it."""
+        FX: provisional. How Yahoo dates an FX bar is not settled. Measured
+        on 2026-12-14, a bar dated D opens near its close and both are near
+        00:00 London on D, while its high and low span the whole of D. That
+        does not decide whether the close is D's or the day before's. The bar
+        checks (bar_checks) do not depend on it; this window does, and is
+        settled before the runtime trades FX (an R7 follow-up)."""
         if self.status(as_of) is not Status.SESSION:
             return None
         fill = self.next_session(as_of)

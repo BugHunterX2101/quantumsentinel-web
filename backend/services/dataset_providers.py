@@ -31,6 +31,13 @@ What Yahoo serves, measured with yfinance 1.5.2 (2026-10-11):
   cross-venue composite (Yahoo's exchange code CCC), not one venue's.
 * Continuous futures (GC=F) roll between contracts by Yahoo's own,
   unpublished rule, so their family says CONTINUOUS.
+
+Each symbol's bars are checked against its market's calendar when the
+snapshot is taken (bar_checks): a phantom bar on a closed day is dropped,
+and the dataset records what was dropped, the bars on closed days that were
+kept, the bars no calendar could check and the sessions with no bar.
+Corporate actions are read from every row Yahoo served, dropped bars
+included.
 """
 from __future__ import annotations
 
@@ -44,8 +51,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 
-from .dataset_format import (BARS_V1, CORPORATE_ACTIONS_V1, INSTRUMENTS_V1, Dataset, DatasetError,
-                             DatasetIdentity, Table)
+from . import bar_checks
+from .dataset_format import (BAR_CHECKS_V1, BAR_FINDINGS_V1, BARS_V1, CORPORATE_ACTIONS_V1, INSTRUMENTS_V1,
+                             Dataset, DatasetError, DatasetIdentity, Table)
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +182,8 @@ class _Symbol:
     instrument: dict
     bars: dict
     actions: dict
+    checks: dict
+    findings: dict
 
 
 class YahooProvider:
@@ -220,7 +230,8 @@ class YahooProvider:
             return Table.build(schema, data)
 
         return Dataset(identity, (merged("bars", BARS_V1), merged("actions", CORPORATE_ACTIONS_V1),
-                                  merged("instrument", INSTRUMENTS_V1)))
+                                  merged("instrument", INSTRUMENTS_V1), merged("checks", BAR_CHECKS_V1),
+                                  merged("findings", BAR_FINDINGS_V1)))
 
 
 def _parse_yahoo(symbol: str, frame, metadata: Mapping, retrieved_at: dt.datetime) -> _Symbol:
@@ -287,12 +298,25 @@ def _parse_yahoo(symbol: str, frame, metadata: Mapping, retrieved_at: dt.datetim
     instrument = {"symbol": [symbol], "instrument_type": [instrument_type], "exchange": [exchange],
                   "timezone": [timezone], "currency": [currency]}
     try:  # validate this symbol alone, so one bad symbol fails only itself
-        Table.build(BARS_V1, bars)
+        Table.build(BARS_V1, bars)  # first: the checks need each session once
+        checked = bar_checks.check(symbol, instrument_type, exchange, sessions, bars, retrieved_at.date())
+        bars = _kept(bars, checked.keep)
         Table.build(CORPORATE_ACTIONS_V1, actions)
         Table.build(INSTRUMENTS_V1, instrument)
+        Table.build(BAR_CHECKS_V1, checked.checks)
+        Table.build(BAR_FINDINGS_V1, checked.findings)
     except DatasetError as exc:
         raise ProviderError(f"unusable data: {exc}") from exc
-    return _Symbol(symbol, family, boundary, instrument, bars, actions)
+    return _Symbol(symbol, family, boundary, instrument, bars, actions, checked.checks, checked.findings)
+
+
+def _kept(bars: dict, keep: np.ndarray) -> dict:
+    """The rows of ``bars`` (columns) that ``keep`` marks."""
+    if keep.all():
+        return bars
+    return {name: values[keep] if isinstance(values, np.ndarray)
+            else [value for value, kept in zip(values, keep) if kept]
+            for name, values in bars.items()}
 
 
 def _column(frame, name: str) -> np.ndarray:

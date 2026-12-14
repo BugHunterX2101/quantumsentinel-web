@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Market calendars: which days each market trades, and when a session closes.
 
 The strategy runtime (R7) uses this to know which sessions to expect, when a

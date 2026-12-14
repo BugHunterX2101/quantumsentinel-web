@@ -106,8 +106,9 @@ def test_the_view_reports_identity_licence_coverage_and_blob(db, stored):
     assert view["identity"]["adjustment"] == "split" and view["identity"]["provider"] == "yahoo"
     assert view["licence"] == {"personal_use_only": True, "redistribution_allowed": False}
     assert view["coverage"] == {"start": "2024-01-02", "end": "2024-01-09"}
+    # The bar checks: a row per symbol, and VOD.L's 2024-01-04, which has no close.
     assert view["tables"] == {"bars": {"rows": 11}, "corporate_actions": {"rows": 2},
-                              "instruments": {"rows": 2}}
+                              "instruments": {"rows": 2}, "bar_checks": {"rows": 2}, "bar_findings": {"rows": 1}}
     assert view["blob"]["sha256"] == stored[1].sha256
     assert view["retrieved_at"] == "2024-01-10T15:00:00+00:00"
 

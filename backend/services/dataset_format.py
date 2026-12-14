@@ -7,7 +7,8 @@ named by its content. This module defines both:
 * A ``Table`` is typed, column-oriented data sorted by its primary key.
   ``BARS_V1`` (daily OHLCV keyed by symbol and session date),
   ``CORPORATE_ACTIONS_V1`` and ``INSTRUMENTS_V1`` are the canonical
-  market-data schemas.
+  market-data schemas; ``BAR_CHECKS_V1`` and ``BAR_FINDINGS_V1`` record
+  what the provider's bar checks (bar_checks) found.
 * ``qs-col-sha256-v1`` hashes a table from its values, never from a file, so
   the same data written by another library version, or later by the Rust
   core, keeps its name. tests/fixtures/qs_col_sha256_v1.json holds golden
@@ -187,6 +188,32 @@ INSTRUMENTS_V1 = TableSchema("instruments", (
     Column("timezone", "utf8"),
     Column("currency", "utf8"),
 ), key=("symbol",))
+
+# One row per symbol the provider's bar checks (bar_checks) looked at: the
+# market whose calendar its bars were checked against, that calendar's
+# source, and the version of the rules applied. A symbol whose exchange no
+# calendar here covers has no market and no calendar: nothing was checked.
+BAR_CHECKS_V1 = TableSchema("bar_checks", (
+    Column("symbol", "utf8"),
+    Column("market", "utf8", nullable=True),
+    Column("calendar", "utf8", nullable=True),
+    Column("rules", "utf8"),
+), key=("symbol",))
+
+# Each day on which a symbol's bars disagreed with its market's calendar, or
+# that the calendar could not judge (bar_checks.FINDINGS). open, high, low,
+# close and volume are the values the provider served for a bar the checks
+# dropped, and null for every other finding.
+BAR_FINDINGS_V1 = TableSchema("bar_findings", (
+    Column("symbol", "utf8"),
+    Column("session_date", "date32"),
+    Column("finding", "utf8"),
+    Column("open", "float64", nullable=True),
+    Column("high", "float64", nullable=True),
+    Column("low", "float64", nullable=True),
+    Column("close", "float64", nullable=True),
+    Column("volume", "float64", nullable=True),
+), key=("symbol", "session_date"))
 
 
 # --------------------------------------------------------------------------

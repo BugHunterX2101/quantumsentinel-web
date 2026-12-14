@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from backend import config, main, models, schemas
-from backend.services import market_data, research_jobs, research_tasks
+from backend.services import bar_checks, market_calendars, market_data, research_jobs, research_tasks
 from backend.services.dataset_format import DatasetIdentity
 from backend.services.dataset_providers import SnapshotRequest
 from backend.services.market_data import MarketDataError, frame_from, period_start, total_return_factor
@@ -166,8 +166,14 @@ def test_a_rerun_on_the_snapshots_datasets_sees_the_same_frame(monkeypatch, tmp_
         rerun = market_data.download(["AAPL"], "1y")
     pd.testing.assert_frame_equal(rerun, original)
     assert len(yahoo.calls) == calls                       # read from the store, not fetched
+    # The business days include NYSE holidays: bars on closed days, kept and named.
+    us = market_calendars.calendar("US", dt.date(2024, 3, 31))
+    holidays = [d.date().isoformat() for d in original.index if us.status(d.date()) is market_calendars.Status.CLOSED]
+    assert len(holidays) == 11
+    assert record["bar_checks"] == {"rules": [bar_checks.RULES], "unchecked": [], "gaps": {},
+                                    "closed_day_bars": {"AAPL": holidays}, "unknown_day_bars": {}}
     assert again.record() == {"source": "datasets", "datasets": record["datasets"], "unavailable": {},
-                              "snapshots": [], "holdouts": {}}
+                              "snapshots": [], "holdouts": {}, "bar_checks": record["bar_checks"]}
 
 
 def test_a_dataset_missing_from_the_store_is_an_error(tmp_path, monkeypatch):
@@ -253,6 +259,25 @@ def test_a_rerun_on_the_dataset_ids_reproduces_the_result_without_fetching(db, m
     assert rerun["market_data"] == {**first["market_data"], "source": "datasets"}
     assert {k: v for k, v in rerun.items() if k != "market_data"} == \
         {k: v for k, v in first.items() if k != "market_data"}
+
+
+def test_a_result_keeps_what_the_bar_checks_found_in_the_bars_it_used(db, monkeypatch, tmp_path):
+    days = pd.bdate_range("2023-01-02", periods=300)
+    rng = np.random.default_rng(7)
+    data = {}
+    for i, t in enumerate(ASSETS):
+        data[("Close", t)] = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(days))))
+        data[("Volume", t)] = 1e6 + i
+    data = pd.DataFrame(data, index=days)
+    data.loc[pd.Timestamp("2024-01-03"), ("Close", "BBB")] = np.nan  # a session BBB has no bar for
+    fake_market(monkeypatch, tmp_path, data)
+    view = correlation(db, make_user(db))
+    assert view["status"] == "succeeded", view
+    checks = view["result"]["market_data"]["bar_checks"]
+    assert checks["gaps"] == {"BBB": ["2024-01-03"]}
+    assert checks["rules"] == [bar_checks.RULES] and checks["unchecked"] == [] and checks["unknown_day_bars"] == {}
+    # Business days on NYSE holidays (2024-01-15 among them) are bars on closed days.
+    assert sorted(checks["closed_day_bars"]) == ASSETS and "2024-01-15" in checks["closed_day_bars"]["AAA"]
 
 
 def test_a_request_can_name_only_datasets_its_user_holds(db, market):

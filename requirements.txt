@@ -11,6 +11,7 @@ cryptography>=48  # native ML-DSA on its bundled OpenSSL (>= 3.5); see backend/c
 kyber-py>=1.2.0
 dilithium-py>=1.4.0
 yfinance>=0.2.40
+exchange_calendars>=4.13.4,<5  # market calendars for the strategy runtime (backend/services/market_calendars.py)
 numpy>=1.26
 requests>=2.31
 python-multipart>=0.0.9

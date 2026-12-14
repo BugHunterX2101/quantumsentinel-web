@@ -374,7 +374,9 @@ def test_an_approval_that_loses_the_race_for_its_number_returns_the_winner(db, m
 @pytest.mark.parametrize("statement", [
     "UPDATE strategy_approvals SET action = 'withdrawn'",
     "DELETE FROM strategy_approvals",
-    "TRUNCATE strategy_approvals",
+    # CASCADE: strategy_deployments' foreign key (migration 0025) would
+    # refuse a plain TRUNCATE before the trigger sees it.
+    "TRUNCATE strategy_approvals CASCADE",
 ])
 def test_approvals_cannot_be_changed_even_by_the_owner(client, db, market, monkeypatch, statement):
     user, _, _, _, holdout = graded(db, monkeypatch)

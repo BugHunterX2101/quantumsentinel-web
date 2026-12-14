@@ -63,8 +63,8 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
 from .crypto import pqc
 from .services import auth_service, signal_engine, trading_service, portfolio_service, security_service, integration_service, order_security
 from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
-                       research_sweeps, research_trials, strategy_approvals, strategy_registry,
-                       strategy_validation, trial_matrix, validation_manifest)
+                       research_sweeps, research_trials, strategy_approvals, strategy_deployments,
+                       strategy_registry, strategy_validation, trial_matrix, validation_manifest)
 from .services import walk_forward as walk_forward_service
 from .services import stat_tests as stat_tests_service
 from .services import redis_store
@@ -2405,6 +2405,8 @@ def withdraw_strategy_approval(approval_id: str,
         security_service.write_audit_log(
             db, user.id, strategy_approvals.AUDIT_WITHDRAWN, "strategy_version", row.strategy_version_id,
             {"approval_id": approval_id, "withdrawal_id": row.id, "seq": row.seq})
+        if result.stopped is not None:
+            _audit_deployment_stop(db, user.id, result.stopped)
     else:
         db.rollback()
     return JSONResponse(strategy_approvals.view(db, row), status_code=201 if result.created else 200)
@@ -2427,6 +2429,85 @@ def get_strategy_approval(approval_id: str, user: models.User = Depends(get_curr
     if row is None:
         raise HTTPException(404, "Approval not found")
     return strategy_approvals.view(db, row)
+
+
+def _deployment_error(exc: strategy_deployments.DeploymentError) -> HTTPException:
+    return HTTPException(404 if isinstance(exc, strategy_deployments.NotFound) else 409, str(exc))
+
+
+def _audit_deployment_stop(db: Session, user_id: str, row: models.StrategyDeployment) -> None:
+    security_service.write_audit_log(
+        db, user_id, strategy_deployments.AUDIT_STOPPED, "strategy_version", row.strategy_version_id,
+        {"stop_id": row.id, "seq": row.seq, "stop_reason": row.stop_reason})
+
+
+@app.post("/api/research/strategy-deployments")
+def start_strategy_deployment(req: schemas.StrategyDeploymentRequest,
+                              user: models.User = Depends(get_session_user),
+                              db: Session = Depends(get_db)):
+    """Start one of the caller's approved strategy versions in shadow (gate
+    G3), from a browser session only (cookie and CSRF; never a bearer token
+    or an API key), under the approval in force for it
+    (services/strategy_deployments.py). Shadow places no orders. 201 for a
+    new start, which is a signed audit entry naming the approval, both
+    manifests and whether a canary could run the version unchanged; 200 for
+    the same start again; 409 if the approval is not in force or another
+    deployment of the version runs."""
+    try:
+        result = strategy_deployments.start(db, user.id, req.approval_id)
+    except strategy_deployments.DeploymentError as exc:
+        db.rollback()
+        raise _deployment_error(exc) from None
+    row = result.row
+    if result.created:
+        approval = db.get(models.StrategyApproval, row.approval_id)
+        security_service.write_audit_log(
+            db, user.id, strategy_deployments.AUDIT_STARTED, "strategy_version", row.strategy_version_id,
+            {"deployment_id": row.id, "seq": row.seq, "mode": row.mode, "approval_id": row.approval_id,
+             "validation_manifest_id": approval.validation_manifest_id,
+             "holdout_manifest_id": approval.holdout_manifest_id,
+             "canary_eligible": row.canary_eligible, "canary_reasons": row.canary_reasons})
+    else:
+        db.rollback()
+    return JSONResponse(strategy_deployments.view(db, row), status_code=201 if result.created else 200)
+
+
+@app.post("/api/research/strategy-deployments/{deployment_id}/stop")
+def stop_strategy_deployment(deployment_id: str,
+                             user: models.User = Depends(get_session_user),
+                             db: Session = Depends(get_db)):
+    """Stop one of the caller's deployments, from a browser session only.
+    The stop is a new row and a signed audit entry (201); stopping the same
+    deployment again returns it (200)."""
+    try:
+        result = strategy_deployments.stop(db, user.id, deployment_id)
+    except strategy_deployments.DeploymentError as exc:
+        db.rollback()
+        raise _deployment_error(exc) from None
+    if result.created:
+        _audit_deployment_stop(db, user.id, result.row)
+    else:
+        db.rollback()
+    return JSONResponse(strategy_deployments.view(db, result.row), status_code=201 if result.created else 200)
+
+
+@app.get("/api/research/strategy-deployments")
+def list_strategy_deployments(limit: int = Query(50, ge=1, le=200),
+                              user: models.User = Depends(get_current_user),
+                              db: Session = Depends(get_db)):
+    """The caller's deployment starts and stops, newest first; a start is
+    ``running`` until it is stopped."""
+    return strategy_deployments.list_for_user(db, user.id, limit)
+
+
+@app.get("/api/research/strategy-deployments/{deployment_id}")
+def get_strategy_deployment(deployment_id: str, user: models.User = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    """One of the caller's deployment starts or stops."""
+    row = strategy_deployments.get_for_user(db, user.id, deployment_id)
+    if row is None:
+        raise HTTPException(404, "Deployment not found")
+    return strategy_deployments.view(db, row)
 
 @app.get("/api/research/jobs")
 def list_research_jobs(limit: int = Query(20, ge=1, le=100),

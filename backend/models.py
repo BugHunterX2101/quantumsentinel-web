@@ -480,6 +480,8 @@ class StrategyApproval(Base):
                               "holdout_evaluations.passed"],
                              name="fk_strategy_approvals_holdout_grade"),
         Index("ix_strategy_approvals_user_id", "user_id"),
+        # Reached by strategy_deployments' foreign key (migration 0025).
+        UniqueConstraint("id", "user_id", "strategy_version_id", "action", name="uq_strategy_approvals_deployment"),
     )
 
     id = Column(String, primary_key=True, default=gen_uuid)
@@ -494,6 +496,53 @@ class StrategyApproval(Base):
     holdout_job_id = Column(String, nullable=True)
     holdout_manifest_id = Column(String(96), nullable=True)
     holdout_passed = Column(Boolean, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class StrategyDeployment(Base):
+    """A person's start of an approved strategy version in shadow, or the
+    stop of one (services/strategy_deployments.py, gate G3).
+
+    The rows of one user and version are numbered from 1 with no gap: odd
+    rows start, each even row stops the start before it (``follows``), so
+    the last row is the version's stop flag. A start names the approval it
+    runs under (a foreign key holds it to an approval row of this user and
+    version; ``approval_action`` is always 'approved'), its mode, and
+    whether a canary could run the version unchanged, with the reasons it
+    could not. A stop names why it stopped.
+
+    Append-only (migration 0025's triggers). The CHECKs on the numbering and
+    the fields live in the migration only.
+    """
+    __tablename__ = "strategy_deployments"
+    __table_args__ = (
+        UniqueConstraint("user_id", "strategy_version_id", "seq", name="uq_strategy_deployments_seq"),
+        ForeignKeyConstraint(["user_id", "strategy_version_id"],
+                             ["user_strategy_versions.user_id", "user_strategy_versions.version_id"],
+                             name="fk_strategy_deployments_held_version"),
+        ForeignKeyConstraint(["user_id", "strategy_version_id", "follows"],
+                             ["strategy_deployments.user_id", "strategy_deployments.strategy_version_id",
+                              "strategy_deployments.seq"],
+                             name="fk_strategy_deployments_follows"),
+        ForeignKeyConstraint(["approval_id", "user_id", "strategy_version_id", "approval_action"],
+                             ["strategy_approvals.id", "strategy_approvals.user_id",
+                              "strategy_approvals.strategy_version_id", "strategy_approvals.action"],
+                             name="fk_strategy_deployments_approval"),
+        Index("ix_strategy_deployments_user_id", "user_id"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    user_id = Column(String, nullable=False)
+    strategy_version_id = Column(String(80), nullable=False)
+    seq = Column(Integer, nullable=False)
+    follows = Column(Integer, nullable=True)
+    action = Column(String(16), nullable=False)  # started | stopped
+    mode = Column(String(16), nullable=True)  # shadow (starts only)
+    approval_id = Column(String, nullable=True)
+    approval_action = Column(String(16), nullable=True)
+    canary_eligible = Column(Boolean, nullable=True)
+    canary_reasons = Column(JSON, nullable=True)
+    stop_reason = Column(String(32), nullable=True)  # owner_stopped | approval_withdrawn (stops only)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

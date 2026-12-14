@@ -802,6 +802,16 @@ class StrategyApprovalRequest(BaseModel):
     holdout_evaluation: str = Field(min_length=1, max_length=64)
 
 
+class StrategyDeploymentRequest(BaseModel):
+    """A person's start of an approved strategy version
+    (services/strategy_deployments.py), named by the approval in force for
+    it. Shadow is the only mode until canary (phase B)."""
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str = Field(min_length=1, max_length=64)
+    mode: Literal["shadow"] = "shadow"
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: Alpha Research & Factor Modeling Schemas
 # ---------------------------------------------------------------------------

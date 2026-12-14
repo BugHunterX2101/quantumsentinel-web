@@ -26,7 +26,9 @@ alternate per user and version: approved, withdrawn, approved... A version
 is approved while its last row approves. Approving it again on the same
 attempt returns that row; approving it on other evidence while it is
 approved is refused (withdraw first). Withdrawing an approval twice returns
-the first withdrawal. Changes for one user and version are serialised by a
+the first withdrawal, and withdrawing it stops the shadow deployment running
+under it (strategy_deployments.py). Changes for one user and version are
+serialised by a
 transaction-scoped advisory lock, and the unique row number settles any race
 the lock does not see.
 
@@ -70,9 +72,14 @@ class NotApprovable(ApprovalError):
 class Change:
     row: models.StrategyApproval
     created: bool
+    # A withdrawal's stop of the deployment that ran under the approval
+    # (strategy_deployments.stop_under), if it made one.
+    stopped: models.StrategyDeployment | None = None
 
 
-def _lock(db: Session, user_id: str, version_id: str) -> None:
+def lock(db: Session, user_id: str, version_id: str) -> None:
+    """Serialise, until the transaction ends, every change to the user's
+    version: approvals, withdrawals, and its deployments' starts and stops."""
     db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                {"key": f"qs_strategy_approvals:{user_id}:{version_id}"})
 
@@ -159,7 +166,7 @@ def approve(db: Session, user_id: str, holdout_job_id: str) -> Change:
     if attempt is None or attempt.user_id != user_id:
         raise NotFound("Holdout evaluation not found")
     version_id = attempt.strategy_version_id
-    _lock(db, user_id, version_id)
+    lock(db, user_id, version_id)
     evidence = _evidence(db, user_id, attempt)
     last = latest(db, user_id, version_id)
     if last is not None and last.action == APPROVED:
@@ -191,13 +198,16 @@ def _withdrawal_of(db: Session, approval: models.StrategyApproval) -> models.Str
 
 
 def withdraw(db: Session, user_id: str, approval_id: str) -> Change:
-    """Withdraw one of ``user_id``'s approvals, in the caller's transaction.
-    The row after an approval can only be its withdrawal, so withdrawing it
-    again returns that row. Raises NotFound."""
+    """Withdraw one of ``user_id``'s approvals, in the caller's transaction,
+    and stop the version's running deployment, if any. The row after an
+    approval can only be its withdrawal, so withdrawing it again returns
+    that row. Raises NotFound."""
+    from . import strategy_deployments  # it imports this module
+
     approval = get_for_user(db, user_id, approval_id)
     if approval is None or approval.action != APPROVED:
         raise NotFound("Approval not found")
-    _lock(db, user_id, approval.strategy_version_id)
+    lock(db, user_id, approval.strategy_version_id)
     found = _withdrawal_of(db, approval)
     if found is not None:
         return Change(found, created=False)
@@ -205,7 +215,7 @@ def withdraw(db: Session, user_id: str, approval_id: str) -> Change:
                                   seq=approval.seq + 1, follows=approval.seq, action=WITHDRAWN,
                                   created_at=dt.datetime.now(dt.timezone.utc))
     if _insert(db, row):
-        return Change(row, created=True)
+        return Change(row, created=True, stopped=strategy_deployments.stop_under(db, approval))
     return Change(_withdrawal_of(db, approval), created=False)
 
 

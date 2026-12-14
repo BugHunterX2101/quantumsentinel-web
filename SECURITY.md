@@ -78,8 +78,9 @@
   API key with 401 even when valid, so a credential held by a script cannot
   turn AI output into a strategy. Approving a validated strategy version
   and withdrawing an approval (`POST /api/research/strategy-approvals` and
-  `.../{id}/withdraw`) are refused the same way. This enforces the
-  transport, not a human:
+  `.../{id}/withdraw`) are refused the same way, and so are starting and
+  stopping a shadow deployment (`POST /api/research/strategy-deployments`
+  and `.../{id}/stop`). This enforces the transport, not a human:
   a script driving the user's own logged-in browser passes. Proposal text
   (rationale, hypothesis statement and quote) is model output and is
   returned as data, never markup; a UI must render it as text.
@@ -201,6 +202,10 @@
   a passing holdout grade of the same user and version, with their signed
   manifests, so even the API's role cannot record an approval its evidence
   does not support.
+- A strategy deployment (`strategy_deployments`) is append-only and only
+  the API can write it; no worker role can read it. A foreign key ties each
+  start to an approval row of the same user and version, and the last row
+  of a version is its stop flag.
 - The AI tier (`backend/ai`), which will handle untrusted input such as
   paper metadata, runs as `qs_ai_worker`: a role with no privilege on the
   application schema, not even `USAGE`, whose tables are in a schema of

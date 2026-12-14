@@ -58,6 +58,26 @@ WORKER_ONLINE_SECONDS = 30
 _UNSYNCED = {"synchronize_session": False}
 
 
+# The worker tiers, and the process roles (config.PROCESS_ROLE) whose workers
+# make up each. A job kind names the one tier that claims it:
+# * RESEARCH: the API (its embedded worker inherits the API's environment)
+#   and the research-worker service. They never see the holdout.
+# * EVALUATOR: the research evaluator, which grades strategies on the holdout
+#   the research tier never may see (R1-5b).
+# * RUNTIME: the strategy runtime, which runs approved strategy versions on
+#   new sessions (R7-3). The holdout seal would blind a research job to
+#   every new bar, so these run in a tier of their own.
+RESEARCH, EVALUATOR, RUNTIME = "research", "evaluator", "strategy-runtime"
+RESEARCH_ROLES = ("api", "research-worker")
+EVALUATOR_ROLE = "research-evaluator"
+RUNTIME_ROLE = "strategy-runtime"
+TIER_ROLES: dict[str, tuple[str, ...]] = {
+    RESEARCH: RESEARCH_ROLES,
+    EVALUATOR: (EVALUATOR_ROLE,),
+    RUNTIME: (RUNTIME_ROLE,),
+}
+
+
 @dataclass(frozen=True)
 class JobKind:
     schema: type
@@ -77,10 +97,15 @@ class JobKind:
     # (the job process has none) and returns it, a dict the task takes as its
     # second argument. A TaskError fails the job before it runs.
     prepare: str | None = None
-    # The kind grades a strategy on its holdout (R1-5b): only the research
-    # evaluator claims it, and the evaluator claims nothing else
-    # (claimable_kinds).
-    evaluator: bool = False
+    # The worker tier that claims it (TIER_ROLES): RESEARCH, EVALUATOR for a
+    # kind that grades a strategy on its holdout (R1-5b), or RUNTIME for one
+    # that runs an approved strategy (R7-3). Each tier claims only its own
+    # kinds (claimable_kinds).
+    tier: str = RESEARCH
+    # The job spends its attempt as it starts (holdout_evaluation.inputs), so
+    # a worker shutting down fails it instead of handing it back, which would
+    # run it again.
+    attempt_spent_at_start: bool = False
     # Attempts a job of the kind gets, or None for RESEARCH_JOB_MAX_ATTEMPTS.
     # A holdout evaluation gets one: its attempt is spent once it starts.
     max_attempts: int | None = None
@@ -140,36 +165,26 @@ KINDS: dict[str, JobKind] = {
     # Not market_data: it reads only the evaluation's stored datasets, sets
     # its own cut, and the worker hands it no holdout starts.
     "final_evaluation": JobKind(schemas.FinalEvaluationJob, f"{_TASKS}:final_evaluation", "HOLDOUT_EVALUATION",
-                                f"{_HOLDOUT}:finalize_job", prepare=f"{_HOLDOUT}:inputs", evaluator=True,
-                                max_attempts=1),
+                                f"{_HOLDOUT}:finalize_job", prepare=f"{_HOLDOUT}:inputs", tier=EVALUATOR,
+                                attempt_spent_at_start=True, max_attempts=1),
 }
 
 
-# The process roles (config.PROCESS_ROLE) whose workers run research. The API
-# runs one (its embedded worker inherits the API's environment) and so does
-# the research-worker service; the research evaluator runs the evaluator
-# kinds, which see the holdout the others never may.
-EVALUATOR_ROLE = "research-evaluator"
-_RESEARCH_ROLES = ("api", "research-worker")
-
-
 def claimable_kinds(role: str) -> tuple[str, ...]:
-    """The job kinds a worker running as ``role`` may claim.
+    """The job kinds a worker running as ``role`` may claim: its tier's.
 
-    Fail-closed: a role not named here claims nothing, and no role claims a
-    kind this code does not know (a newer release's job stays queued for a
-    worker that knows it, instead of being failed by one that does not).
+    Fail-closed: a role in no tier claims nothing, a kind naming no tier is
+    claimed by no one, and no role claims a kind this code does not know (a
+    newer release's job stays queued for a worker that knows it, instead of
+    being failed by one that does not).
     """
-    if role == EVALUATOR_ROLE:
-        return tuple(sorted(name for name, kind in KINDS.items() if kind.evaluator))
-    if role in _RESEARCH_ROLES:
-        return tuple(sorted(name for name, kind in KINDS.items() if not kind.evaluator))
-    return ()
+    return tuple(sorted(name for name, kind in KINDS.items() if role in TIER_ROLES.get(kind.tier, ())))
 
 
 def claiming_roles(kind_name: str) -> tuple[str, ...]:
     """The worker roles that claim jobs of this kind (none for an unknown kind)."""
-    return tuple(role for role in (*_RESEARCH_ROLES, EVALUATOR_ROLE) if kind_name in claimable_kinds(role))
+    kind = KINDS.get(kind_name)
+    return TIER_ROLES.get(kind.tier, ()) if kind is not None else ()
 
 
 def _pool(kind_name: str) -> tuple[str, ...]:
@@ -177,7 +192,7 @@ def _pool(kind_name: str) -> tuple[str, ...]:
     kind = KINDS.get(kind_name)
     if kind is None:
         return (kind_name,)
-    return claimable_kinds(EVALUATOR_ROLE if kind.evaluator else "research-worker")
+    return tuple(sorted(name for name, other in KINDS.items() if other.tier == kind.tier))
 
 
 class QueueFull(Exception):
@@ -487,8 +502,9 @@ def view(db: Session, job: models.ResearchJob, include_result: bool = True) -> d
     if job.pipeline_id is not None:
         out["pipeline_id"], out["stage"] = job.pipeline_id, job.stage
     if job.status in ACTIVE:
-        # Only the workers that may claim it: no evaluator runs an ordinary
-        # job, and nothing runs a kind this build does not know.
+        # Only the workers that may claim it, its kind's tier: no evaluator
+        # or runtime runs a research job, and nothing runs a kind this build
+        # does not know.
         out["workers_online"] = workers_online(db, claiming_roles(job.kind))
     if job.status == QUEUED:
         # Only jobs the same workers claim are ahead of this one.
@@ -518,8 +534,9 @@ def queue_stats(db: Session) -> dict:
         "queued": int(counts.get(QUEUED, 0)),
         "running": int(counts.get(RUNNING, 0)),
         "oldest_queued_seconds": round((utcnow() - oldest).total_seconds(), 1) if oldest else None,
-        "workers_online": workers_online(db, _RESEARCH_ROLES),
-        "evaluators_online": workers_online(db, (EVALUATOR_ROLE,)),
+        "workers_online": workers_online(db, TIER_ROLES[RESEARCH]),
+        "evaluators_online": workers_online(db, TIER_ROLES[EVALUATOR]),
+        "runtimes_online": workers_online(db, TIER_ROLES[RUNTIME]),
     }
 
 

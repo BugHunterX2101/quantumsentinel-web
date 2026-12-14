@@ -283,9 +283,10 @@ class Worker:
         db = self.session_factory()
         try:
             self._heartbeat(db, None)
-            if self.role != research_jobs.EVALUATOR_ROLE:
-                # Reaping and purging act on every kind's jobs; the evaluator
-                # touches only the jobs it claims.
+            if self.role in research_jobs.RESEARCH_ROLES:
+                # Reaping and purging act on every kind's jobs, so only the
+                # research tier does them; the evaluator and the strategy
+                # runtime touch only the jobs they claim.
                 self._housekeeping(db)
             job = research_jobs.claim_next(db, self.id, self.lease_seconds, self.role)
             if job is None:
@@ -371,7 +372,7 @@ class Worker:
         elif status == "cancelled":
             research_jobs.mark_cancelled(db, job, self.id, attempt)
         elif status == "shutdown":
-            if kind.evaluator:
+            if kind.attempt_spent_at_start:
                 # Its attempt was spent before it read any data (holdout_
                 # evaluation.inputs); handing the job back would run it again.
                 from .services.holdout_evaluation import SHUTDOWN_DETAIL

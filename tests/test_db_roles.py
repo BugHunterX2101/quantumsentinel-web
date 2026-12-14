@@ -429,6 +429,30 @@ def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
         provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_approvals')
 
 
+def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
+    """A person starts and stops a shadow deployment through the API only:
+    the app may add starts and stops, and no worker (research, evaluator or
+    AI) can read or write them. The runtime tier's role comes with R7-3a."""
+    assert db_roles.APP_TABLE_PRIVILEGES["strategy_deployments"] == ("SELECT", "INSERT")
+    for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
+                       db_roles.AI_WORKER_TABLE_PRIVILEGES):
+        assert "strategy_deployments" not in allow_list
+    roles = provisioned.roles
+    app = provisioned.connect(roles.app)
+    assert app.execute("SELECT count(*) FROM strategy_deployments").fetchone() == (0,)
+    for statement in ("UPDATE strategy_deployments SET action = 'stopped'", "DELETE FROM strategy_deployments",
+                      "TRUNCATE strategy_deployments"):
+        with pytest.raises(errors.InsufficientPrivilege):
+            app.execute(statement)
+    for role in (roles.research_worker, roles.evaluator):
+        connection = provisioned.connect(role)
+        for statement in ("SELECT 1 FROM strategy_deployments", "INSERT INTO strategy_deployments (id) VALUES ('x')"):
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    with pytest.raises(errors.InsufficientPrivilege):
+        provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_deployments')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

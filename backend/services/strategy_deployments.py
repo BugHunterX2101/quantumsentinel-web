@@ -1,0 +1,278 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
+"""QuantumSentinel — a person deploys an approved strategy version in shadow
+(gate G3).
+
+Shadow runs an approved version's frozen spec on each new session and
+records the orders it would have placed, without placing any (R7-3). This
+module records only the person's decision to start or stop it, from a
+browser session (the endpoints refuse bearer tokens and API keys). Nothing
+here runs a strategy.
+
+A deployment starts under the approval in force for the version
+(strategy_approvals.py), and only under it:
+
+* starting it again under the same approval returns the running deployment;
+* withdrawing the approval stops the version's deployment in the same
+  transaction (``stop_under``), so nothing runs on a withdrawn approval;
+* stopping it twice returns the first stop.
+
+The rows of ``strategy_deployments`` (migration 0025) are append-only and
+alternate per user and version: started, stopped, started... The last row is
+the version's stop flag: a deployment runs while it is the last row. Changes
+for one user and version take the approvals' advisory lock
+(strategy_approvals.lock), so a start, a stop, an approval and a withdrawal
+of the same version never interleave; the unique row number settles any
+race the lock does not see. The runtime (R7-3) checks ``is_running`` under
+the same lock in the transaction of each write.
+
+Each start records whether a canary (phase B) could run the version exactly
+as validated, and if not, why (design review decision 4). What the database
+holds decides each reason:
+
+* ``shorting``, ``position_over_5pct`` and ``gross_over_1x``, from the
+  spec's declared limits (validation's gates held the backtest to them);
+* ``validated_before_bar_checks``, when a dataset the validation manifest
+  names (the holdout grade read the same ones) was stored without R7-0b's
+  bar checks;
+* ``instruments_not_determined``, always for now: currency and instrument
+  type (index, fund, continuous future) live in the dataset blobs, which the
+  API cannot read in production, so the non-USD, mixed-currency and
+  instrument reasons cannot be decided here. They fail closed, and a start
+  is never canary-eligible until the runtime tier can decide them.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from dataclasses import dataclass
+
+from sqlalchemy import and_, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, aliased
+
+from .. import models
+from . import strategy_approvals, strategy_registry
+
+STARTED = "started"
+STOPPED = "stopped"
+SHADOW = "shadow"
+OWNER_STOPPED = "owner_stopped"
+APPROVAL_WITHDRAWN = "approval_withdrawn"
+AUDIT_STARTED = "STRATEGY_DEPLOYMENT_STARTED"
+AUDIT_STOPPED = "STRATEGY_DEPLOYMENT_STOPPED"
+
+# Decision 4's limits for a canary the broker can run unchanged.
+CANARY_MAX_POSITION_BPS = 500
+CANARY_MAX_GROSS_BPS = 10_000
+BAR_CHECKS_TABLE = "bar_checks"
+
+
+class DeploymentError(ValueError):
+    """A deployment request that cannot be honoured; the message is safe to show."""
+
+
+class NotFound(DeploymentError):
+    """No approval or deployment of the caller's by that id."""
+
+
+class NotDeployable(DeploymentError):
+    """The request conflicts with the version's approval or deployment state."""
+
+
+@dataclass(frozen=True)
+class Change:
+    row: models.StrategyDeployment
+    created: bool
+
+
+def latest(db: Session, user_id: str, version_id: str) -> models.StrategyDeployment | None:
+    """The version's last row for the user: its stop flag (None: never started)."""
+    return db.execute(select(models.StrategyDeployment)
+                      .where(models.StrategyDeployment.user_id == user_id,
+                             models.StrategyDeployment.strategy_version_id == version_id)
+                      .order_by(models.StrategyDeployment.seq.desc()).limit(1)).scalar_one_or_none()
+
+
+def running(db: Session, user_id: str, version_id: str) -> models.StrategyDeployment | None:
+    """The deployment running for the user's version, if any."""
+    row = latest(db, user_id, version_id)
+    return row if row is not None and row.action == STARTED else None
+
+
+def is_running(db: Session, deployment: models.StrategyDeployment) -> bool:
+    """Whether ``deployment`` still runs, read under the version's lock so that
+    a stop cannot land between this check and the caller's write in the
+    same transaction."""
+    strategy_approvals.lock(db, deployment.user_id, deployment.strategy_version_id)
+    row = running(db, deployment.user_id, deployment.strategy_version_id)
+    return row is not None and row.id == deployment.id
+
+
+def _dataset_ids(manifest_canonical: bytes) -> set[str]:
+    return set(json.loads(bytes(manifest_canonical))["evaluation"]["dataset_ids"])
+
+
+def canary_reasons(db: Session, approval: models.StrategyApproval) -> list[str]:
+    """Why a canary could not run the approved version exactly as validated
+    (sorted; empty: it could)."""
+    spec = strategy_registry.spec_of(db.get(models.StrategyVersion, approval.strategy_version_id))
+    reasons = {"instruments_not_determined"}
+    if spec.allow_short:
+        reasons.add("shorting")
+    if spec.risk_limits.max_position_bps > CANARY_MAX_POSITION_BPS:
+        reasons.add("position_over_5pct")
+    if spec.leverage_limit_bps > CANARY_MAX_GROSS_BPS:
+        reasons.add("gross_over_1x")
+    # The holdout grade is of the validation's own trial evaluation and
+    # checks that it read exactly that evaluation's datasets, so the verdict
+    # manifest names every dataset either step used.
+    verdict_manifest = db.get(models.ValidationManifest, approval.validation_manifest_id)
+    dataset_ids = _dataset_ids(verdict_manifest.canonical)
+    tables = dict(db.execute(select(models.DatasetVersion.dataset_id, models.DatasetVersion.tables_json)
+                             .where(models.DatasetVersion.dataset_id.in_(sorted(dataset_ids)))).all())
+    if any(BAR_CHECKS_TABLE not in (tables.get(d) or {}) for d in dataset_ids):
+        reasons.add("validated_before_bar_checks")
+    return sorted(reasons)
+
+
+def _insert(db: Session, row: models.StrategyDeployment) -> bool:
+    """Add the row in a savepoint; False if another took its number first."""
+    savepoint = db.begin_nested()
+    try:
+        db.add(row)
+        db.flush()
+        savepoint.commit()
+    except IntegrityError:
+        savepoint.rollback()
+        if db.execute(select(func.count()).select_from(models.StrategyDeployment).where(
+                models.StrategyDeployment.user_id == row.user_id,
+                models.StrategyDeployment.strategy_version_id == row.strategy_version_id,
+                models.StrategyDeployment.seq == row.seq)).scalar_one() == 0:
+            raise
+        return False
+    return True
+
+
+def start(db: Session, user_id: str, approval_id: str) -> Change:
+    """Start, for ``user_id``, the approved version in shadow under the
+    approval in force, in the caller's transaction. Raises NotFound or
+    NotDeployable."""
+    approval = strategy_approvals.get_for_user(db, user_id, approval_id)
+    if approval is None or approval.action != strategy_approvals.APPROVED:
+        raise NotFound("Approval not found")
+    version_id = approval.strategy_version_id
+    strategy_approvals.lock(db, user_id, version_id)
+    in_force = strategy_approvals.current(db, user_id, version_id)
+    if in_force is None or in_force.id != approval.id:
+        raise NotDeployable(f"This approval of {version_id} is no longer in force")
+    last = latest(db, user_id, version_id)
+    if last is not None and last.action == STARTED:
+        if last.approval_id == approval.id:
+            return Change(last, created=False)
+        raise NotDeployable(f"{version_id} is running under another approval; stop it first")
+    reasons = canary_reasons(db, approval)
+    row = models.StrategyDeployment(user_id=user_id, strategy_version_id=version_id,
+                                    seq=last.seq + 1 if last else 1, follows=last.seq if last else None,
+                                    action=STARTED, mode=SHADOW, approval_id=approval.id,
+                                    approval_action=strategy_approvals.APPROVED,
+                                    canary_eligible=not reasons, canary_reasons=reasons,
+                                    created_at=dt.datetime.now(dt.timezone.utc))
+    if _insert(db, row):
+        return Change(row, created=True)
+    won = latest(db, user_id, version_id)
+    if won is not None and won.action == STARTED and won.approval_id == approval.id:
+        return Change(won, created=False)
+    raise NotDeployable(f"The deployment of {version_id} changed while this one was made; reload and try again")
+
+
+def get_for_user(db: Session, user_id: str, deployment_id: str) -> models.StrategyDeployment | None:
+    row = db.get(models.StrategyDeployment, deployment_id) if isinstance(deployment_id, str) else None
+    return row if row is not None and row.user_id == user_id else None
+
+
+def _stop_of(db: Session, deployment: models.StrategyDeployment) -> models.StrategyDeployment | None:
+    return db.execute(select(models.StrategyDeployment).where(
+        models.StrategyDeployment.user_id == deployment.user_id,
+        models.StrategyDeployment.strategy_version_id == deployment.strategy_version_id,
+        models.StrategyDeployment.seq == deployment.seq + 1)).scalar_one_or_none()
+
+
+def _stop(db: Session, deployment: models.StrategyDeployment, reason: str) -> Change:
+    """Stop ``deployment`` under its version's lock, held by the caller."""
+    found = _stop_of(db, deployment)
+    if found is not None:
+        return Change(found, created=False)
+    row = models.StrategyDeployment(user_id=deployment.user_id, strategy_version_id=deployment.strategy_version_id,
+                                    seq=deployment.seq + 1, follows=deployment.seq, action=STOPPED,
+                                    stop_reason=reason, created_at=dt.datetime.now(dt.timezone.utc))
+    if _insert(db, row):
+        return Change(row, created=True)
+    return Change(_stop_of(db, deployment), created=False)
+
+
+def stop(db: Session, user_id: str, deployment_id: str) -> Change:
+    """Stop one of ``user_id``'s deployments, in the caller's transaction.
+    The row after a start can only be its stop, so stopping it again
+    returns that row. Raises NotFound."""
+    deployment = get_for_user(db, user_id, deployment_id)
+    if deployment is None or deployment.action != STARTED:
+        raise NotFound("Deployment not found")
+    strategy_approvals.lock(db, user_id, deployment.strategy_version_id)
+    return _stop(db, deployment, OWNER_STOPPED)
+
+
+def stop_under(db: Session, approval: models.StrategyApproval) -> models.StrategyDeployment | None:
+    """Stop the version's running deployment as ``approval``, the one in
+    force, is withdrawn under the version's lock; the new stop row, or None
+    if nothing ran. With no approval in force nothing of the version may
+    run, so this stops even a deployment left running under an older
+    approval (which only a write past this service could leave)."""
+    row = running(db, approval.user_id, approval.strategy_version_id)
+    if row is None:
+        return None
+    change = _stop(db, row, APPROVAL_WITHDRAWN)
+    return change.row if change.created else None
+
+
+def _query(user_id: str):
+    after = aliased(models.StrategyDeployment)
+    before = aliased(models.StrategyDeployment)
+    d = models.StrategyDeployment
+    return (select(d, after.id, before.id)
+            .outerjoin(after, and_(after.user_id == d.user_id, after.strategy_version_id == d.strategy_version_id,
+                                   after.seq == d.seq + 1))
+            .outerjoin(before, and_(before.user_id == d.user_id,
+                                    before.strategy_version_id == d.strategy_version_id, before.seq == d.follows))
+            .where(d.user_id == user_id))
+
+
+def _view(row: models.StrategyDeployment, next_id: str | None, previous_id: str | None) -> dict:
+    started = row.action == STARTED
+    return {
+        "id": row.id,
+        "strategy_version_id": row.strategy_version_id,
+        "seq": row.seq,
+        "action": row.action,
+        "mode": row.mode,
+        # A start runs until the row after it, its stop.
+        "running": started and next_id is None,
+        "stopped_by": next_id if started else None,
+        "stops": previous_id if not started else None,
+        "approval_id": row.approval_id,
+        "canary_eligible": row.canary_eligible,
+        "canary_reasons": row.canary_reasons,
+        "stop_reason": row.stop_reason,
+        "created_at": row.created_at.astimezone(dt.timezone.utc).isoformat(),
+    }
+
+
+def view(db: Session, row: models.StrategyDeployment) -> dict:
+    found = db.execute(_query(row.user_id).where(models.StrategyDeployment.id == row.id)).one()
+    return _view(*found)
+
+
+def list_for_user(db: Session, user_id: str, limit: int = 50) -> list[dict]:
+    """The user's starts and stops, newest first."""
+    rows = db.execute(_query(user_id).order_by(models.StrategyDeployment.created_at.desc(),
+                                               models.StrategyDeployment.seq.desc()).limit(limit)).all()
+    return [_view(*found) for found in rows]

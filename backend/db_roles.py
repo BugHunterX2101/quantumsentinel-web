@@ -119,6 +119,10 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # Append-only (migration 0024's triggers): a withdrawal is a new row. No
     # other role has any privilege on it.
     "strategy_approvals": ("SELECT", "INSERT"),
+    # A person's starts and stops of shadow deployments
+    # (services/strategy_deployments.py), from a browser session only.
+    # Append-only (migration 0025's triggers): a stop is a new row.
+    "strategy_deployments": ("SELECT", "INSERT"),
     # Append-only (migration 0008's triggers): the validation policy's
     # verdicts and the matrices they judged, written by the (embedded) worker.
     "strategy_validations": ("SELECT", "INSERT"),

@@ -463,7 +463,7 @@ The holdout is read once per strategy, by the holdout evaluation
 
 A strategy version that passed both is approved by a person
 ([`strategy_approvals.py`](backend/services/strategy_approvals.py), migration
-0024), the last step before it can run in shadow (R7-2 onwards; nothing runs
+0024), the last step before it can be started in shadow (below; nothing runs
 a strategy yet). The approval names one holdout grade, and through it the
 verdict that grade was given on:
 
@@ -484,6 +484,32 @@ verdict that grade was given on:
   approval in force (`200`); approving on another grade while one is in
   force is refused (`409`, withdraw first). Each new row is a signed audit
   event (`STRATEGY_APPROVED`, `STRATEGY_APPROVAL_WITHDRAWN`).
+
+The person then starts the approved version in shadow
+([`strategy_deployments.py`](backend/services/strategy_deployments.py),
+migration 0025). Shadow places no orders, and the runtime that will compute
+its intended orders comes with R7-3, so for now a deployment records the
+decision only:
+
+- **Under the approval in force.** A start names the version's approval in
+  force, and a foreign key ties it to an approval row of the same user and
+  version. One deployment of a version runs at a time: starting it again
+  under the same approval returns it (`200`); starting it under another
+  approval is refused (`409`, stop it first).
+- **Stopping is a new row.** `strategy_deployments` is append-only: the rows
+  of a user's version alternate started, stopped, and the last one is the
+  version's stop flag, read under the version's lock. The owner stops a
+  deployment (`owner_stopped`), and withdrawing its approval stops it in the
+  same transaction (`approval_withdrawn`). Each new row is a signed audit
+  event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`); a
+  start's event names the approval and both signed manifests it binds.
+- **Whether a canary could run it unchanged.** Each start records
+  `canary_eligible` and the reasons it could not: shorting, over 5% in one
+  asset or over 1x gross as the spec declares them, and a validation on
+  datasets snapshotted before the bar checks. The API cannot read the
+  dataset blobs, so it cannot check currency or instrument type: every start
+  lists `instruments_not_determined` until the runtime can.
+- **From a browser session only**, as for approvals.
 
 ### Research Engine
 
@@ -553,6 +579,7 @@ quantumsentinel-web/
 │       ├── dataset_holdouts.py          ← Sealed holdout start per dataset family · only moves later
 │       ├── holdout_evaluation.py        ← One-shot holdout grade of a passing strategy · research evaluator only
 │       ├── strategy_approvals.py        ← A person approves a version on its passing grade · append-only, session only
+│       ├── strategy_deployments.py      ← A person starts an approved version in shadow · stop flag · canary record
 │       ├── market_data.py               ← Research prices from frozen datasets · total return · trailing windows
 │       ├── security_service.py          ← server identity · signed audit hash chain · key health
 │       ├── integration_service.py       ← Scoped API keys · SSRF-guarded signed webhooks
@@ -750,6 +777,10 @@ Any request that queues a job may carry two optional headers:
 | `POST` | `/api/research/strategy-approvals/{approval_id}/withdraw` | Browser session only: withdraw an approval, as a new row (`201`; `200` for the same withdrawal again) |
 | `GET`  | `/api/research/strategy-approvals` | The caller's approvals and withdrawals, newest first; an approval is `in_force` until withdrawn (`?limit=`, up to 200) |
 | `GET`  | `/api/research/strategy-approvals/{approval_id}` | One of the caller's approvals or withdrawals |
+| `POST` | `/api/research/strategy-deployments` | Browser session only: start a version in shadow under its approval in force, `{"approval_id": <its id>}` (`"mode": "shadow"` is the only mode; `201`; `200` for the same start again; `409` if the approval is not in force or another deployment of the version runs) |
+| `POST` | `/api/research/strategy-deployments/{deployment_id}/stop` | Browser session only: stop a deployment, as a new row (`201`; `200` for the same stop again) |
+| `GET`  | `/api/research/strategy-deployments` | The caller's deployment starts and stops, newest first; a start is `running` until stopped (`?limit=`, up to 200) |
+| `GET`  | `/api/research/strategy-deployments/{deployment_id}` | One of the caller's deployment starts or stops |
 | `GET`  | `/api/research/jobs` | The caller's recent research jobs, newest first, without results (`?limit=`, up to 100) |
 | `GET`  | `/api/research/jobs/{job_id}` | One job's status and queue position; its result or error once finished |
 | `POST` | `/api/research/jobs/{job_id}/cancel` | Cancel a queued job, or stop a running one (its process is killed) |

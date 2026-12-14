@@ -21,7 +21,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from backend import main, models, schemas, worker
+from backend import config, main, models, schemas, worker
 from backend.services import (backtest_service, research_jobs, research_tasks, research_trials,
                               security_service)
 from market_helpers import fake_market
@@ -479,63 +479,102 @@ def untouched(Session, job_id):
 class TestKindRouting:
     """Which worker claims which job kind (research_jobs.claimable_kinds).
 
-    An evaluator kind grades a strategy on its holdout, so the API's embedded
-    worker and the research-worker service must never claim one, not even
-    to reject it: a claim spends one of the job's attempts.
+    Each kind names one tier, and only that tier's workers claim it, not
+    even to reject it: a claim spends one of the job's attempts. An
+    evaluator kind grades a strategy on its holdout, which the research tier
+    must never see. A runtime kind runs an approved strategy on new
+    sessions, which the research tier's holdout seal would hide from it.
     """
 
     @pytest.fixture
-    def evaluator_kind(self, monkeypatch):
-        monkeypatch.setitem(research_jobs.KINDS, "test_holdout_grade", research_jobs.JobKind(
-            dict, "research_job_helpers:echo_task", "TEST_JOB", evaluator=True))
+    def kinds(self, monkeypatch):
+        """A kind of each tier, by tier."""
+        for name, tier in (("test_holdout_grade", research_jobs.EVALUATOR),
+                           ("test_shadow_session", research_jobs.RUNTIME)):
+            monkeypatch.setitem(research_jobs.KINDS, name, research_jobs.JobKind(
+                dict, "research_job_helpers:echo_task", "TEST_JOB", tier=tier))
         register_kind(monkeypatch, "test_echo", "echo_task")
-        return "test_holdout_grade"
+        return {research_jobs.RESEARCH: "test_echo", research_jobs.EVALUATOR: "test_holdout_grade",
+                research_jobs.RUNTIME: "test_shadow_session"}
 
     def queued(self, db, kind):
         user = db.query(models.User).first() or make_user(db)
         return research_jobs.enqueue(db, user.id, kind, {"n": 1}).id
 
     @pytest.mark.parametrize("role", ["api", "research-worker"])
-    def test_research_workers_never_claim_an_evaluator_kind(self, Session, evaluator_kind, role):
+    @pytest.mark.parametrize("tier", [research_jobs.EVALUATOR, research_jobs.RUNTIME])
+    def test_research_workers_never_claim_another_tiers_kind(self, Session, kinds, role, tier):
         db = Session()
-        job_id = self.queued(db, evaluator_kind)
+        job_id = self.queued(db, kinds[tier])
         assert research_jobs.claim_next(db, "worker-a", 60, role) is None
         assert make_worker(Session, role=role).run_once() is False
         assert untouched(Session, job_id)
         db.close()
 
-    def test_the_evaluator_claims_only_evaluator_kinds(self, Session, evaluator_kind):
+    @pytest.mark.parametrize("tier", [research_jobs.EVALUATOR, research_jobs.RUNTIME])
+    def test_a_tier_claims_only_its_own_kinds(self, Session, kinds, tier):
         db = Session()
-        ordinary = self.queued(db, "test_echo")
-        graded = self.queued(db, evaluator_kind)
-        # The ordinary job is older, and still not the evaluator's.
-        job = research_jobs.claim_next(db, "evaluator", 60, research_jobs.EVALUATOR_ROLE)
-        assert job.id == graded
-        assert research_jobs.claim_next(db, "evaluator", 60, research_jobs.EVALUATOR_ROLE) is None
-        assert untouched(Session, ordinary)
-        # ...which a research worker then runs.
-        assert make_worker(Session, role="research-worker").run_once() is True
-        assert state(Session, ordinary)["status"] == "succeeded"
+        ids = {t: self.queued(db, kind) for t, kind in kinds.items()}
+        (role,) = research_jobs.TIER_ROLES[tier]
+        # Jobs of the other tiers, older ones included, are not this tier's.
+        job = research_jobs.claim_next(db, "worker-x", 60, role)
+        assert job.id == ids[tier]
+        assert research_jobs.claim_next(db, "worker-x", 60, role) is None
+        assert all(untouched(Session, job_id) for t, job_id in ids.items() if t != tier)
         db.close()
 
-    def test_an_evaluator_worker_runs_its_job_and_nothing_else(self, Session, evaluator_kind):
+    @pytest.mark.parametrize("tier", [research_jobs.EVALUATOR, research_jobs.RUNTIME])
+    def test_a_tiers_worker_runs_its_job_and_nothing_else(self, Session, kinds, tier):
         db = Session()
-        ordinary = self.queued(db, "test_echo")
-        graded = self.queued(db, evaluator_kind)
-        evaluator = make_worker(Session, role=research_jobs.EVALUATOR_ROLE)
-        assert evaluator.run_once() is True
-        assert evaluator.run_once() is False
-        assert state(Session, graded)["status"] == "succeeded"
-        assert untouched(Session, ordinary)
+        ids = {t: self.queued(db, kind) for t, kind in kinds.items()}
+        (role,) = research_jobs.TIER_ROLES[tier]
+        runner = make_worker(Session, role=role)
+        assert runner.run_once() is True
+        assert runner.run_once() is False
+        assert state(Session, ids[tier])["status"] == "succeeded"
+        assert all(untouched(Session, job_id) for t, job_id in ids.items() if t != tier)
+        # ...and the research tier then runs only its own.
+        research = make_worker(Session, role="research-worker")
+        assert research.run_once() is True
+        assert research.run_once() is False
+        assert state(Session, ids[research_jobs.RESEARCH])["status"] == "succeeded"
         db.close()
 
-    @pytest.mark.parametrize("role", ["research-job", "admin", ""])
-    def test_any_other_role_claims_nothing(self, Session, evaluator_kind, role):
+    def test_the_runtime_claims_nothing_while_no_kind_is_its_own(self, Session):
+        """No kind of this build runs in the strategy runtime yet (R7-3b adds
+        them): its worker claims nothing, whatever else is queued."""
         db = Session()
-        ids = [self.queued(db, "test_echo"), self.queued(db, evaluator_kind)]
+        assert research_jobs.claimable_kinds(research_jobs.RUNTIME_ROLE) == ()
+        research = self.queued(db, "stat_test")
+        graded = self.queued(db, "stat_test")
+        db.query(models.ResearchJob).filter_by(id=graded).update({"kind": "final_evaluation"})
+        db.commit()
+        assert research_jobs.claim_next(db, "runtime", 60, research_jobs.RUNTIME_ROLE) is None
+        assert make_worker(Session, role=research_jobs.RUNTIME_ROLE).run_once() is False
+        assert untouched(Session, research) and untouched(Session, graded)
+        db.close()
+
+    @pytest.mark.parametrize("role", ["research-job", "admin", "", "evaluator", "research"])
+    def test_any_other_role_claims_nothing(self, Session, kinds, role):
+        """Tier names are not roles either."""
+        db = Session()
+        ids = [self.queued(db, kind) for kind in kinds.values()]
         assert research_jobs.claimable_kinds(role) == ()
         assert research_jobs.claim_next(db, "worker-a", 60, role) is None
         assert all(untouched(Session, i) for i in ids)
+        db.close()
+
+    def test_a_kind_of_no_tier_is_claimed_by_no_one(self, Session, monkeypatch):
+        """A role's name is not a tier: such a kind is a bug, and it waits."""
+        monkeypatch.setitem(research_jobs.KINDS, "test_orphan", research_jobs.JobKind(
+            dict, "research_job_helpers:echo_task", "TEST_JOB", tier="research-worker"))
+        db = Session()
+        job_id = self.queued(db, "test_orphan")
+        assert research_jobs.claiming_roles("test_orphan") == ()
+        for role in ("api", "research-worker", research_jobs.EVALUATOR_ROLE, research_jobs.RUNTIME_ROLE):
+            assert "test_orphan" not in research_jobs.claimable_kinds(role)
+            assert make_worker(Session, role=role).run_once() is False
+        assert untouched(Session, job_id)
         db.close()
 
     def test_a_kind_this_code_does_not_know_stays_queued(self, Session):
@@ -544,52 +583,103 @@ class TestKindRouting:
         job_id = self.queued(db, "stat_test")
         db.query(models.ResearchJob).filter_by(id=job_id).update({"kind": "from_a_newer_release"})
         db.commit()
-        for role in ("api", "research-worker", research_jobs.EVALUATOR_ROLE):
+        for role in ("api", "research-worker", research_jobs.EVALUATOR_ROLE, research_jobs.RUNTIME_ROLE):
             assert make_worker(Session, role=role).run_once() is False
         assert untouched(Session, job_id)
         db.close()
 
-    def test_the_roles_split_every_kind_between_them(self):
-        research = set(research_jobs.claimable_kinds("research-worker"))
-        assert research == set(research_jobs.claimable_kinds("api"))
-        evaluator = set(research_jobs.claimable_kinds(research_jobs.EVALUATOR_ROLE))
-        assert research.isdisjoint(evaluator)
-        assert research | evaluator == set(research_jobs.KINDS)
+    def test_the_tiers_split_every_kind_between_them(self):
+        assert all(kind.tier in research_jobs.TIER_ROLES for kind in research_jobs.KINDS.values())
+        claimed = {}
+        for tier, roles in research_jobs.TIER_ROLES.items():
+            # Every role of a tier claims the same kinds.
+            (kinds,) = {research_jobs.claimable_kinds(role) for role in roles}
+            claimed[tier] = set(kinds)
+        assert sum(map(len, claimed.values())) == len(research_jobs.KINDS)
+        assert set().union(*claimed.values()) == set(research_jobs.KINDS)
+        assert claimed[research_jobs.EVALUATOR] == {"final_evaluation"}
 
-    def test_the_evaluator_leaves_other_workers_jobs_alone(self, Session, evaluator_kind):
-        """No reaping or purging: it touches only the jobs it claims."""
+    def test_every_worker_role_is_a_process_role_of_one_tier(self):
+        """config.PROCESS_ROLES names each tier's roles; the job process's role
+        is in no tier, so it claims nothing."""
+        roles = [role for tier_roles in research_jobs.TIER_ROLES.values() for role in tier_roles]
+        assert len(roles) == len(set(roles))
+        assert set(config.PROCESS_ROLES) - set(roles) == {"research-job"}
+
+    @pytest.mark.parametrize("role", [research_jobs.EVALUATOR_ROLE, research_jobs.RUNTIME_ROLE])
+    def test_only_the_research_tier_reaps_and_purges(self, Session, kinds, role):
+        """The evaluator and the runtime touch only the jobs they claim."""
         db = Session()
         job_id = self.queued(db, "test_echo")
         db.query(models.ResearchJob).filter_by(id=job_id).update(
             {"status": "running", "worker_id": "gone", "attempts": 1,
              "lease_expires_at": research_jobs.utcnow() - pd.Timedelta(seconds=1)})
+        done = self.queued(db, "test_echo")
+        db.query(models.ResearchJob).filter_by(id=done).update(
+            {"status": "succeeded", "finished_at": research_jobs.utcnow() - pd.Timedelta(days=365)})
         db.commit()
-        assert make_worker(Session, role=research_jobs.EVALUATOR_ROLE).run_once() is False
+
+        def present(job):
+            found = db.query(models.ResearchJob).filter_by(id=job).count() == 1
+            db.commit()
+            return found
+
+        def due(runner):
+            # A purge is due (time.monotonic() counts from boot, which on a
+            # fresh machine is within the purge interval).
+            runner._last_purge = -worker.PURGE_INTERVAL_SECONDS
+            return runner
+
+        assert due(make_worker(Session, role=role)).run_once() is False
         assert state(Session, job_id)["status"] == "running"
-        assert make_worker(Session, role="research-worker").run_once() is True  # reaps, then runs it
+        assert present(done)
+        assert due(make_worker(Session, role="research-worker")).run_once() is True  # reaps, then runs it
         assert state(Session, job_id)["status"] == "succeeded"
+        assert not present(done)  # and purges
         db.close()
 
-    def test_a_job_outside_the_role_is_released_unrun(self, Session, evaluator_kind):
+    @pytest.mark.parametrize("tier", [research_jobs.EVALUATOR, research_jobs.RUNTIME])
+    def test_a_job_outside_the_role_is_released_unrun(self, Session, kinds, tier):
         """claim_next never hands one out; if one arrives anyway, the worker
         gives it back without spending the attempt."""
         db = Session()
-        job_id = self.queued(db, evaluator_kind)
-        job = research_jobs.claim_next(db, "worker-a", 60, research_jobs.EVALUATOR_ROLE)
+        job_id = self.queued(db, kinds[tier])
+        (role,) = research_jobs.TIER_ROLES[tier]
+        job = research_jobs.claim_next(db, "worker-a", 60, role)
         w = make_worker(Session, role="research-worker")
         w.id = "worker-a"
         w._execute(db, job)
         assert untouched(Session, job_id)
         db.close()
 
-    def test_queue_position_counts_only_jobs_the_same_workers_claim(self, Session, evaluator_kind):
+    def test_queue_position_counts_only_jobs_the_same_workers_claim(self, Session, kinds, monkeypatch):
+        monkeypatch.setattr(research_jobs, "RESEARCH_MAX_ACTIVE_JOBS_PER_USER", 4)
         db = Session()
         user = make_user(db)
-        self.queued(db, "test_echo")
-        graded = self.queued(db, evaluator_kind)
-        ordinary = self.queued(db, "test_echo")
+        self.queued(db, kinds[research_jobs.RESEARCH])
+        graded = self.queued(db, kinds[research_jobs.EVALUATOR])
+        shadow = self.queued(db, kinds[research_jobs.RUNTIME])
+        ordinary = self.queued(db, kinds[research_jobs.RESEARCH])
         assert main.get_research_job(graded, user=user, db=db)["queue_position"] == 1
+        assert main.get_research_job(shadow, user=user, db=db)["queue_position"] == 1
         assert main.get_research_job(ordinary, user=user, db=db)["queue_position"] == 2
+        db.close()
+
+    def test_workers_online_counts_only_the_jobs_tier(self, Session, kinds):
+        db = Session()
+        user = make_user(db)
+        ids = {tier: self.queued(db, kind) for tier, kind in kinds.items()}
+        for n, role in enumerate(("research-worker", research_jobs.EVALUATOR_ROLE)):
+            research_jobs.heartbeat_worker(db, f"w{n}", "host", n, None, role)
+        online = {tier: main.get_research_job(job_id, user=user, db=db)["workers_online"]
+                  for tier, job_id in ids.items()}
+        assert online == {research_jobs.RESEARCH: 1, research_jobs.EVALUATOR: 1, research_jobs.RUNTIME: 0}
+        stats = research_jobs.queue_stats(db)
+        assert (stats["workers_online"], stats["evaluators_online"], stats["runtimes_online"]) == (1, 1, 0)
+        research_jobs.heartbeat_worker(db, "w9", "host", 9, None, research_jobs.RUNTIME_ROLE)
+        assert main.get_research_job(ids[research_jobs.RUNTIME], user=user, db=db)["workers_online"] == 1
+        stats = research_jobs.queue_stats(db)
+        assert (stats["workers_online"], stats["evaluators_online"], stats["runtimes_online"]) == (1, 1, 1)
         db.close()
 
 

@@ -480,7 +480,7 @@ def test_the_evaluator_runs_its_jobs_as_its_own_role(provisioned, monkeypatch):
     leaves the ordinary job queued, and each job counts only the workers
     that can run it."""
     monkeypatch.setitem(research_jobs.KINDS, "test_holdout_grade", research_jobs.JobKind(
-        dict, "research_job_helpers:echo_task", "TEST_HOLDOUT_GRADE", evaluator=True))
+        dict, "research_job_helpers:echo_task", "TEST_HOLDOUT_GRADE", tier=research_jobs.EVALUATOR))
     monkeypatch.setitem(research_jobs.KINDS, "test_echo", research_jobs.JobKind(
         dict, "research_job_helpers:echo_task", "TEST_JOB"))
     roles = provisioned.roles
@@ -507,7 +507,7 @@ def test_the_evaluator_runs_its_jobs_as_its_own_role(provisioned, monkeypatch):
     left = research_jobs.view(api, api.get(models.ResearchJob, ordinary.id))
     assert (left["status"], left["attempts"], left["workers_online"]) == ("queued", 0, 0)
     stats = research_jobs.queue_stats(api)
-    assert (stats["workers_online"], stats["evaluators_online"]) == (0, 1)
+    assert (stats["workers_online"], stats["evaluators_online"], stats["runtimes_online"]) == (0, 1, 0)
     assert api.execute(text("SELECT role FROM research_workers")).scalars().all() == ["research-evaluator"]
     status = security_service.audit_chain_status(api, full=True)
     assert status["valid"] and status["links"] == 1, status

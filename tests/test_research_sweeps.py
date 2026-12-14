@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research sweeps (R6-2a): one strategy version over a grid of its signal
 parameters, as backtests of a research pipeline.
 

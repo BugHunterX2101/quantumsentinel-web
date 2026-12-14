@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Market-Neutral & Factor-Neutral Strategy Engine.
 
 Implements institutional market-neutral strategies:

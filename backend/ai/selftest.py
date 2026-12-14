@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The ``ai_selftest`` job: what an AI job process runs with.
 
 It reports the names (never the values) of the environment variables the

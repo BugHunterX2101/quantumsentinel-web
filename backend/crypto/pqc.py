@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — PQC Crypto Layer.
 
 Real NIST FIPS 203 (ML-KEM-768) and FIPS 204 (ML-DSA-65) reference algorithms,

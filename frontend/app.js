@@ -1,3 +1,4 @@
+// Additional terms under AGPL-3.0 section 7: see NOTICE
 // QuantumSentinel — frontend application logic (vanilla JS, no build step).
 // Security hardening v2:
 // - JWT moved to HttpOnly cookies; no token stored in localStorage or state.token

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """L2 engine correctness: order book, matching, paper exchange, replay, analytics.
 
 Each class pins a behaviour that was verified broken before the rewrite

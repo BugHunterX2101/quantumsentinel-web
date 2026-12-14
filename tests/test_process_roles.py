@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QS_PROCESS_ROLE (backend/config.py): in production each process requires
 only the secrets it uses. The API requires all of them, a research worker or
 the research evaluator its database URL and the server signing key, a

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Baseline: the schema as QuantumSentinel 1.2 created it.
 
 Before versioned migrations, the application built its tables with

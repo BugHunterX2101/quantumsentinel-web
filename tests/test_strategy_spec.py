@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy specs (DSL v1): ids, validation and the compiler (backend/services/strategy_spec.py)."""
 import hashlib
 import json

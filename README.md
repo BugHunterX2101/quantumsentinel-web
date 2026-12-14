@@ -1207,6 +1207,8 @@ falling back cleanly to NumPy when unavailable.
 
 Contributions of all sizes are welcome — from bug fixes and documentation improvements to new research modules and cryptographic integrations.
 
+A contribution is accepted only on the contributor terms in [CONTRIBUTING.md](CONTRIBUTING.md): you assign its copyright to the copyright holder (or, where an assignment cannot take effect, grant a licence that lets the copyright holder license it on any terms), and every commit is signed off with `git commit -s`.
+
 ### Workflow
 
 1. **Fork** the repository and clone your fork locally.
@@ -1260,6 +1262,8 @@ Do **not** open a public GitHub issue to report security vulnerabilities. Follow
 Copyright (C) 2026 Vedit Agrawal.
 
 QuantumSentinel is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only): see [LICENSE](LICENSE) and [NOTICE](NOTICE). You may use, study, change and share it. If you distribute it, or let people use a changed version over a network, you must release your complete source code under this same licence and keep the copyright and licence notices.
+
+NOTICE adds the terms that section 7 of the licence allows. Every copy and every changed version must keep the attribution "QuantumSentinel by Vedit Agrawal", and a version people use through a web interface must keep showing it, with a link to the source, in its page footer. No one may claim to be the author or the copyright holder. A changed version must say that it was changed, by whom and when, and must not be presented as the original. The author's name may not be used to promote a changed version, and the licence grants no rights to the QuantumSentinel name or marks.
 
 Versions up to and including commit 377fd66 were published under the Apache License 2.0, and copies of those versions keep that licence.
 

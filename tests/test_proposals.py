@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy-signal proposals: the checks, the prompt and the table (backend/ai/proposals.py, migration 0020).
 
 The model's answer is untrusted: the hypothesis it reads came from a paper

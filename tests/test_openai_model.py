@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The OpenAI-compatible provider (backend/ai/models.py, OpenAIModel) against a fake API.
 
 Each request goes the way it goes in production: through a job process

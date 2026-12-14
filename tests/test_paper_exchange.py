@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Tests for order_book.py, matching_engine.py, and paper_exchange.py.
 
 Covers:

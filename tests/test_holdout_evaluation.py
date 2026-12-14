@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The one-shot holdout evaluation (R1-5b-2): services/holdout_evaluation.py,
 the final_evaluation job the research evaluator runs, migration 0011's
 tables and the holdout counter in a family's trials.

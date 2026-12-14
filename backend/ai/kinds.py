@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The kinds of AI job and the code each runs.
 
 A kind's target is ``module:function`` under backend.ai. The function runs

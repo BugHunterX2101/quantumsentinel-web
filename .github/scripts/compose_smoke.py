@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """HTTP checks for the production stack behind nginx (stdlib only; used by compose_cutover.sh).
 
     compose_smoke.py seed <email>      register a user and write data as them

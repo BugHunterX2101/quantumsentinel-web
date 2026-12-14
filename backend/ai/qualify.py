@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Qualify the configured model on the labelled sets: the qualify driver.
 
 The AI worker runs this for a ``qualify`` job (backend/ai/kinds.py, manage

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Which models may read papers: the qualification gate (migration 0022).
 
 A model extracts hypotheses (backend/ai/extract.py), and proposes strategy

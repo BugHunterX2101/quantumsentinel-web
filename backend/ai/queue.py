@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI job queue (tables ``jobs`` and ``workers`` in the AI schema).
 
 Only the application enqueues: ``enqueue`` runs as qs_app, which holds

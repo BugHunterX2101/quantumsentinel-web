@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Hypotheses a model reads out of a paper's title and abstract.
 
 The model is given nothing but the paper and has no tools: it answers with

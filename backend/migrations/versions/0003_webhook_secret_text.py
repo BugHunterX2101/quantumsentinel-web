@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """webhooks.secret_hash: VARCHAR(128) -> TEXT.
 
 The column holds the Fernet ciphertext of the webhook signing secret, which

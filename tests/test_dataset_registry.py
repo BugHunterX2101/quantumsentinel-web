@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The dataset registry on PostgreSQL: rows derived from verified blobs, tied
 to their id by CHECKs, immutable by triggers, listed only to their holders."""
 import dataclasses

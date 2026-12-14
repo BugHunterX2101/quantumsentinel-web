@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research market data from fixed frames instead of the network.
 
 ``fake_market`` answers the provider's fetch (dataset_providers._yahoo_fetch)

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Look up one work on OpenAlex or Crossref: an AI job process's target.
 
 The AI worker's metadata driver (backend/ai/enrich.py) runs this in a job

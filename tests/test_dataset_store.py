@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Content-addressed dataset storage: atomic, write-once, verified on every read."""
 import os
 import stat

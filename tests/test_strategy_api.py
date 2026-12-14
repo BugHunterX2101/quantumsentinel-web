@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The strategy API (backend/main.py, /api/research/strategies): register a
 spec as a version, list and read the caller's versions, tag them."""
 import pytest

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Propose a strategy signal for each extracted hypothesis: the propose driver.
 
 The AI worker runs this for a ``propose`` job (backend/ai/kinds.py) with the

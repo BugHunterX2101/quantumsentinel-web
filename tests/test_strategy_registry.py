@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy versions on PostgreSQL (services/strategy_registry.py, migration
 0006): one row per spec content, tied to its id by CHECKs, never changed,
 held and tagged per user."""

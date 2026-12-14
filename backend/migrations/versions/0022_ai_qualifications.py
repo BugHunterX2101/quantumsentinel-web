@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The qualification gate: which models may read papers (backend/ai/qualifications.py).
 
 * ``qualification_cases``: every answer a qualification scored, one row per

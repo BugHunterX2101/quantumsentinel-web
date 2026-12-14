@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Queue-Aware Matching Engine (paper simulation only).
 
 Routes paper orders against an ``OrderBook`` and processes the L2 feed.

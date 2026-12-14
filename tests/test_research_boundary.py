@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research code cannot reach trading or identity code.
 
 A research job runs code on users' inputs (datasets, parameters, strategies)

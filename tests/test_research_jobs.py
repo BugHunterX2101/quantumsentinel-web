@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research job queue: research runs in a worker process, never in the API.
 
 Covers the API contract (202 + job to poll), per-user limits and ownership,

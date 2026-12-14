@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The hypothesis benchmark (backend/ai/benchmark.py): its labelled set, its scores, and its runs.
 
 Every run asks tests/model_fake.py's FakeOpenAI on 127.0.0.1 through the

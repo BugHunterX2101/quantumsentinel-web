@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 # Database credentials (backend/db_roles.py). The API connects as qs_app,
 # research jobs run in the `research-worker` service as qs_research_worker,
 # holdout grading runs in the `research-evaluator` service as qs_evaluator,

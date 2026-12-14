@@ -17,6 +17,40 @@ You should have received a copy of the GNU Affero General Public License
 along with this program, in the file LICENSE. If not, see
 <https://www.gnu.org/licenses/>.
 
+Additional terms under section 7
+--------------------------------
+
+As section 7 of the GNU Affero General Public License permits, the
+copyright holder adds the terms below to that License for every file of
+this program. Each is one of the kinds of term section 7 lists, so none
+is a "further restriction" that a recipient may remove.
+
+1. Author attribution (section 7(b)). Every copy and every modified
+   version must keep, unaltered, the line "Copyright (C) 2026 Vedit
+   Agrawal" and this NOTICE file. A version that people use through a
+   web interface must keep showing the attribution "QuantumSentinel by
+   Vedit Agrawal", with a link to the source code, in the Appropriate
+   Legal Notices it displays. This program displays them in the footer
+   of every page.
+
+2. Origin (section 7(c)). No one may misrepresent the origin of this
+   program, including by claiming to be its author or the holder of its
+   copyright. A modified version must be marked in reasonable ways as
+   different from the original: it must state that it was changed, by
+   whom and when, and it must not be presented as the original
+   QuantumSentinel.
+
+3. Publicity (section 7(d)). The author's name, Vedit Agrawal, may not
+   be used to endorse or promote a modified version without the
+   author's prior written permission.
+
+4. Names and marks (section 7(e)). This License grants no rights under
+   trademark law to the name "QuantumSentinel" or to any logo or mark
+   of the program, except as needed to keep the notices and the
+   attribution above and to state truthfully where a version came from.
+
+Contributions are accepted only on the terms in CONTRIBUTING.md.
+
 Third-party code
 ----------------
 

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Tests for backend/services/portfolio_service.py.
 
 Covers recompute_positions() and equity_curve_from_trades(), including the

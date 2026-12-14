@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research sweeps: a strategy expanded over a parameter grid in a pipeline.
 
 ``research_sweeps``: one sweep, append-only (UPDATE, DELETE and TRUNCATE are

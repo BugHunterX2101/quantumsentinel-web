@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Hypothesis extraction (backend/ai/hypotheses.py) and the token budget (backend/ai/ledger.py).
 
 The model's answer is untrusted, and the paper it reads may be written to

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Dataset snapshots as research jobs: the API queues, the job process fetches
 and stores, the worker re-verifies every blob and registers it."""
 import datetime as dt

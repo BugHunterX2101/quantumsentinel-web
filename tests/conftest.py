@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Test-suite settings applied before any backend module is imported.
 
 Every test runs against PostgreSQL, the only database the application

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Sealed holdouts (services/dataset_holdouts.py, market_data, worker): a
 family's data from its holdout start on never reaches a research task, a task
 computes exactly what it would on datasets physically cut at the start, the

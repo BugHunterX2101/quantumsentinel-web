@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Hypothesis extraction end to end (backend/ai/extract.py, backend/ai/models.py, migration 0017).
 
 The worker runs each extract job as it does in production: the driver in

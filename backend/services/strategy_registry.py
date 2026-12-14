@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the registry of strategy versions.
 
 A strategy version is a strategy spec (services/strategy_spec.py) stored as

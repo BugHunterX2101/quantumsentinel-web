@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI tier's document registry: one row per harvested paper.
 
 ``documents`` lives in the AI schema beside ``jobs`` (migration 0012). The AI

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the trial matrix (R3-2).
 
 The statistical gates of the validation policy (R3-3) judge a candidate

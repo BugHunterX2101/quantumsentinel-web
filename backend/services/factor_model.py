@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Cross-Sectional Factor Model.
 
 Implements Fama-MacBeth (1973) two-pass regression for factor pricing:

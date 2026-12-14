@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The repository's licence: AGPL-3.0-only, copyright Vedit Agrawal.
 
 LICENSE must stay the verbatim GNU AGPL version 3 text, byte for byte as
@@ -67,7 +68,8 @@ def test_codeowners_gives_the_licence_files_to_the_copyright_holder():
         if line.strip() and not line.lstrip().startswith("#"):
             path, *who = line.split()
             owners[path] = who
-    for path in ("/LICENSE", "/NOTICE", "/.gitattributes", "/tests/test_licence.py", "/.github/"):
+    for path in ("/LICENSE", "/NOTICE", "/CONTRIBUTING.md", "/.gitattributes",
+                 "/tests/test_licence.py", "/.github/"):
         assert owners.get(path) == ["@BugHunterX2101"], path
 
 
@@ -83,3 +85,93 @@ def test_the_native_package_declares_the_licence_and_its_author():
     assert re.search(r'^    license="AGPL-3\.0-only",', setup, re.MULTILINE)
     assert re.search(r'^    author="Vedit Agrawal",$', setup, re.MULTILINE)
     assert "Classifier" not in setup and "classifiers" not in setup
+
+
+ATTRIBUTION = "QuantumSentinel by Vedit Agrawal"
+REPO_URL = "https://github.com/BugHunterX2101/quantumsentinel-web"
+
+
+def _notice_flat() -> str:
+    return " ".join((ROOT / "NOTICE").read_text(encoding="utf-8").split())
+
+
+def test_notice_adds_only_the_section_7_terms_it_names():
+    # Each added term must be one section 7 permits (7(b), (c), (d), (e));
+    # any other non-permissive term is a "further restriction" that a
+    # recipient may remove (section 7, third paragraph).
+    flat = _notice_flat()
+    assert "Additional terms under section 7" in flat
+    assert ("Author attribution (section 7(b)). Every copy and every modified version must keep, "
+            'unaltered, the line "Copyright (C) 2026 Vedit Agrawal" and this NOTICE file.') in flat
+    assert f'keep showing the attribution "{ATTRIBUTION}", with a link to the source code' in flat
+    assert ("Origin (section 7(c)). No one may misrepresent the origin of this program, including by "
+            "claiming to be its author or the holder of its copyright.") in flat
+    assert "must be marked in reasonable ways as different from the original" in flat
+    assert "Publicity (section 7(d))." in flat
+    assert ('Names and marks (section 7(e)). This License grants no rights under trademark law to '
+            'the name "QuantumSentinel"') in flat
+    terms = flat.split("Additional terms under section 7", 1)[1].split("Third-party code", 1)[0]
+    assert re.findall(r"\(section 7\((\w)\)\)", terms) == ["b", "c", "d", "e"]
+    assert "Contributions are accepted only on the terms in CONTRIBUTING.md." in terms
+
+
+def test_every_page_shows_the_attribution_notice_requires():
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    footer = re.search(r'<footer id="legal-notice" class="legal-notice">(.*?)</footer>', html, re.DOTALL)
+    assert footer, "the legal-notice footer is missing"
+    text = footer.group(1)
+    assert f"<span>{ATTRIBUTION}</span>" in text
+    assert "Copyright (C) 2026" in text
+    assert f'href="{REPO_URL}"' in text
+    assert f'href="{REPO_URL}/blob/main/LICENSE"' in text
+    assert f'href="{REPO_URL}/blob/main/NOTICE"' in text
+    # At body level, outside the auth screen and the app, so it shows both
+    # before and after sign-in.
+    assert html.index('<div id="app"') < footer.start()
+    assert footer.start() < html.index("</body>")
+    css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    rule = re.search(r"\.legal-notice \{([^}]*)\}", css)
+    assert rule and "position: fixed" in rule.group(1)
+    assert "display: none" not in rule.group(1) and "visibility: hidden" not in rule.group(1)
+
+
+def test_contributor_terms_keep_the_copyright_with_its_holder():
+    text = " ".join((ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+    assert "You assign to the copyright holder all copyright in your contribution" in text
+    assert ("and to license it on any terms, including this licence, other open-source licences "
+            "and proprietary licences") in text
+    assert "Signed-off-by: Your Name <your@email>" in text
+    template = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+    assert f"[CONTRIBUTING.md]({REPO_URL}/blob/main/CONTRIBUTING.md)" in template
+    assert "agree to its contributor terms" in template
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "[CONTRIBUTING.md](CONTRIBUTING.md)" in readme.split("\n## Contributing", 1)[1]
+    section = readme.split("\n## License", 1)[1].split("\n---", 1)[0]
+    assert f'"{ATTRIBUTION}"' in section and "section 7" in section
+
+
+POINTER = "Additional terms under AGPL-3.0 section 7: see NOTICE"
+# The program's code and the files that build, test and deploy it. Left out:
+# third-party code (frontend/vendor/three.module.min.js), data and recorded
+# fixtures, docs, and requirements.txt, whose bytes go into every
+# experiment's environment hash (backend/services/experiment_registry.py).
+SOURCE_GLOBS = (
+    "backend/**/*.py", "backend/**/*.mako", "tests/**/*.py", "cpp/*.py", "cpp/*.cpp", "cpp/pyproject.toml",
+    ".github/scripts/*", ".github/workflows/*.yml", "deploy/**/*.sh", "deploy/**/*.conf", "deploy/**/*.yaml",
+    "deploy/**/Dockerfile", "frontend/*.js", "frontend/*.html", "frontend/*.css",
+    "frontend/vendor/three-global.js", "Dockerfile", "docker-compose*.yml",
+)
+
+
+def test_every_source_file_points_to_the_section_7_terms():
+    # Section 7 asks for the added terms, or a notice saying where to find
+    # them, in the relevant source files. The line comes first, or second
+    # after a "#!" line or the HTML doctype.
+    files = {path for pattern in SOURCE_GLOBS for path in ROOT.glob(pattern)
+             if path.is_file() and "__pycache__" not in path.parts}
+    names = {path.relative_to(ROOT).as_posix() for path in files}
+    assert {"backend/main.py", "backend/migrations/script.py.mako", "frontend/index.html", "Dockerfile",
+            "deploy/backup.sh", "deploy/smokescreen/Dockerfile", ".github/workflows/ci.yml"} <= names
+    missing = sorted(path.relative_to(ROOT).as_posix() for path in files
+                     if POINTER not in "\n".join(path.read_text(encoding="utf-8").splitlines()[:2]))
+    assert not missing, f"start these files with the line {POINTER!r}: {missing}"

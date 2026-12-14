@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Experiment run/validate/replay and the statistical tests are research jobs.
 
 The API checks the request, queues it and answers 202 with the job to poll;

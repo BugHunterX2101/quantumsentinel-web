@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Indexes for the per-request queries; 64-bit audit chain sequence.
 
 Measured on PostgreSQL 16 with 1M trades and 1M audit events (EXPLAIN

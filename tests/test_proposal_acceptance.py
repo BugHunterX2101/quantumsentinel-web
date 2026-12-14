@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Accepting a model's proposal (services/proposal_acceptance.py and
 /api/research/proposals): reading proposals, the click that turns one into a
 strategy version from a browser session only, and the refused click that

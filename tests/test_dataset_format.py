@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Dataset tables, the qs-col-sha256-v1 logical hash and the qs-blob-v1 format.
 
 The golden vectors in fixtures/qs_col_sha256_v1.json are checked against two

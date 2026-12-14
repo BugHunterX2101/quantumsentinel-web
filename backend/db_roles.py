@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Least-privilege PostgreSQL roles.
 
 Connected as the cluster's bootstrap superuser (the role POSTGRES_USER

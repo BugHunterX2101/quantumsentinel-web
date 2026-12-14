@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """ML-DSA-65 through native OpenSSL, with dilithium-py as the fallback.
 
 Both implementations produce FIPS 204 encodings, so every key and signature

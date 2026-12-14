@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI tier (backend/ai): its boundary, settings, job processes, flags and queue.
 
 The AI tier runs untrusted-input work as qs_ai_worker. These tests hold it

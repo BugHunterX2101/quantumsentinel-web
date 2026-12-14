@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The Claude provider (backend/ai/models.py, AnthropicModel) against a fake Claude API.
 
 Each request goes the way it goes in production: through a job process

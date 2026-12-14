@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Security hardening: roles, JWT claims, HMAC nonce ordering, fail-closed risk
 state, server identity pin, WebSocket session controls, CORS/CSP, vendored JS."""
 import asyncio

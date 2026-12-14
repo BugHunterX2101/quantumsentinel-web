@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Model ids as OpenAI-compatible providers name them.
 
 Migrations 0016 and 0020 took a model id to be lower-case letters, digits

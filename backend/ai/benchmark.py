@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """How well a research model answers the hypothesis prompt, on a labelled set of papers.
 
 The set (benchmark_cases.json, BENCHMARK_SET) is a few dozen titles and

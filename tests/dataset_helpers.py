@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Yahoo-shaped history frames and metadata, so provider tests need no network.
 
 The shapes copy what yfinance 1.5.2 returns from ``Ticker.history(...,

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The validation policy (services/validation_policy.py) and the risk
 measurements the event engine reports for its risk gate."""
 import dataclasses

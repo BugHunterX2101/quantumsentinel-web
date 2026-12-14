@@ -3,6 +3,7 @@
 # asks for the copyright holder's review.
 /LICENSE                 @BugHunterX2101
 /NOTICE                  @BugHunterX2101
+/CONTRIBUTING.md         @BugHunterX2101
 /.gitattributes          @BugHunterX2101
 /tests/test_licence.py   @BugHunterX2101
 /.github/                @BugHunterX2101

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 # Deploys docker-compose.production.yml for real and moves it off the bootstrap
 # superuser onto the least-privilege roles, the way an operator would:
 #   A. the superuser-era stack (the API wired as in 205de7b's compose file), with data in it

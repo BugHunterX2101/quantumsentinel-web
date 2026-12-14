@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Ask OpenAlex or Crossref about the registry's documents: the metadata_sync driver.
 
 The AI worker runs this for a ``metadata_sync`` job (backend/ai/kinds.py)

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Reproducibility and point-in-time metadata for research experiments."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """What OpenAlex and Crossref say about the registry's documents.
 
 * ``sources`` takes two more services, each with its own rate slot: OpenAlex

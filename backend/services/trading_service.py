@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — market prices and the internal paper broker's fill rules.
 
 Execution is paper-only by construction: this codebase contains no external

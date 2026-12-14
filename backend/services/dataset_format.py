@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — dataset tables, their logical hash and their file format.
 
 A research result can only be reproduced if the data it used is frozen and

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Latency Model.
 
 Configurable latency simulation for realistic paper-trading execution.

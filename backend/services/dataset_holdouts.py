@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — sealed holdouts of dataset families.
 
 A family's holdout start (``dataset_holdouts``, migration 0005) splits its

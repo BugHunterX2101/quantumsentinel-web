@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The AI tier's harvest bookkeeping: a shared rate slot and per-set cursors.
 
 * ``sources``: one row per remote service the AI tier harvests from. Before

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Research pipelines: bounded runs of research jobs, and idempotent enqueue.
 
 ``research_pipelines``: a pipeline may queue at most ``max_jobs`` jobs.

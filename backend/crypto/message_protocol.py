@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Per-message AEAD protocol for session-encrypted communications.
 
 After the PQC handshake establishes a session key via X25519 + ML-KEM + HKDF,

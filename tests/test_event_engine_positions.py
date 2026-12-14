@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """The event engine treats a signal as a target position.
 
 * A flat signal (``suggested_direction == 0``) closes the position.

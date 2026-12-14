@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Operator CLI.
 
     python -m backend.manage set-role <email> <user|risk_admin|admin>

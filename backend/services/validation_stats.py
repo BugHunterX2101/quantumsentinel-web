@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — the statistics behind the validation policy's gates (R3-3).
 
 The validation policy (``validation_policy``) judges a candidate strategy

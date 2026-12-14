@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Regression tests for the six lower-severity findings from the full-platform
 security audit, each verified live against the running dev server before being
 fixed here:

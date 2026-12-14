@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — strategy validation manifests (manifest v3, R3-4c).
 
 A strategy validation's manifest says what its verdict was reached on, in

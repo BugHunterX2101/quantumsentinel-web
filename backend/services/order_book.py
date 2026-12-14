@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — L2 Order Book.
 
 In-memory limit order book with price-time priority for the research paper

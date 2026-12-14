@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Strategy signals proposed for extracted hypotheses (gate G0).
 
 * ``proposals``: one row per hypothesis per proposal prompt version and

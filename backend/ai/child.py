@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """An AI job's own process: no database, no secret, bounded resources.
 
 The AI worker runs each job's target (backend/ai/kinds.py) in a fresh

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — Security service: server PQC identity, audit logging, key rotation.
 
 Item 8 enhancements:

@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Tests for the Walk-Forward Validation Engine (backend/services/walk_forward.py).
 
 These exercise the offline, non-network code paths directly (WalkForwardEngine.run()

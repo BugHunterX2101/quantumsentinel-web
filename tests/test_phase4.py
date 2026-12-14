@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """Tests for Phase 4: C++ Extension, p50/p99 Latency, scipy Upgrades, Report Generator.
 
 Tests cover:

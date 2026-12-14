@@ -1,3 +1,4 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — a person accepts a strategy signal a model proposed.
 
 The AI tier (backend/ai/proposals.py) proposes, for an extracted hypothesis,

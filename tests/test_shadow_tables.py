@@ -104,6 +104,15 @@ def test_the_database_refuses_a_session_its_deployment_does_not_run(client, db, 
     refused(deadline_at=None)  # no deadline, so no answer to whether it is late
     refused(IntegrityError, execution_environment="LIVE")  # a plain constraint error, not a function's
 
+    # Where the trigger does not fire (replication), the CHECK still holds a
+    # row's late flag to its stamps.
+    savepoint = db.begin_nested()
+    db.execute(text("SET LOCAL session_replication_role = replica"))
+    with pytest.raises(IntegrityError, match="ck_shadow_sessions_late"):
+        insert(db, "shadow_sessions", {**base, "deadline_at": hours_from_now(-1), "late": False,
+                                       "created_at": hours_from_now(0), "write_txid": 1})
+    savepoint.rollback()
+
     # The database decides lateness by its own clock, whatever the writer
     # says: a row claiming to be late before its deadline is stored on time,
     # and one claiming to be on time after it, backdated, is stored late.
@@ -178,7 +187,9 @@ def test_sessions_continue_one_book_in_date_order(client, db, market, monkeypatc
 def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, market, monkeypatch):
     user, version_id, deployment_id = deployed(client, db, monkeypatch)
     db.rollback()
-    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id))  # this transaction's session
+    # This transaction's session, stamped with it whatever transaction the writer names.
+    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, write_txid=1))
+    txid = db.execute(text("SELECT txid_current()")).scalar_one()
     base = order_row(deployment_id)
     quote = {"quote_price": 150.5, "quote_at": "2026-12-15 15:00+00", "quote_source": "yahoo_quote"}
     refused = refuser(db, "shadow_orders", base)
@@ -203,7 +214,7 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
     refused(fill_model="next_bar_open")
     refused(IntegrityError, quantity=0.0)
 
-    insert(db, "shadow_orders", base)  # no quote could be had
+    insert(db, "shadow_orders", {**base, "created_at": hours_from_now(-48)})  # no quote could be had; backdated
     insert(db, "shadow_orders", order_row(deployment_id, id="o2", symbol="VOD.L", quantity=-25.5, **quote))
     insert(db, "shadow_orders", order_row(deployment_id, id="o3", symbol="^GSPC", quantity=1e-4))
     refused(id="o4", quantity=-10.0)  # one intent per session and symbol, whatever it says
@@ -213,6 +224,9 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
     # another symbol's order added later is refused, even naming the
     # session's transaction.
     written = db.execute(select(models.ShadowSession.write_txid)).scalar_one()
+    assert written == txid
+    stamped = db.execute(select(models.ShadowOrder.created_at).where(models.ShadowOrder.id == "o1")).scalar_one()
+    assert abs(stamped - dt.datetime.now(dt.timezone.utc)) < dt.timedelta(minutes=5)  # not the writer's
     refused(id="o5", symbol="MSFT")
     refused(id="o5", symbol="MSFT", write_txid=written)
     db.rollback()

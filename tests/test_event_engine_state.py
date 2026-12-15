@@ -4,8 +4,9 @@
 A shadow deployment runs the engine one session at a time, each session from
 the book the last one stored. That is sound only if:
 
-* without the new arguments the engine computes what it always has (digests
-  recorded before they existed);
+* without the new arguments the engine computes what it always has (what
+  every run reports, recorded before they existed, to well within the last
+  bits in which platforms differ; exactly, when the same machine runs both);
 * bars run one at a time, through a JSON round trip of the end state between
   them, give exactly the returns and the book of one run over them all;
 * a book restated in a later snapshot's units (after a split or a dividend)
@@ -16,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 
 import numpy as np
 import pytest
@@ -29,14 +31,16 @@ BARS = 160
 
 
 def panel(bars: int = BARS, seed: int = 20261215) -> dict[str, np.ndarray]:
-    """Random walks with a cycle each, so every strategy trades both ways."""
+    """Random walks with a cycle each, so every strategy trades both ways.
+    In whole cents, so that every platform's maths library gives the same
+    prices."""
     rng = np.random.default_rng(seed)
     t = np.arange(bars)
     out = {}
     for i, ticker in enumerate(TICKERS):
         walk = np.cumsum(rng.normal(0.0003, 0.015, bars))
         cycle = 0.08 * np.sin(2 * np.pi * t / (30 + 7 * i) + i)
-        out[ticker] = 100.0 * np.exp(walk + cycle)
+        out[ticker] = np.round(100.0 * np.exp(walk + cycle), 2)
     return out
 
 
@@ -53,22 +57,201 @@ CONFIGS = {
                                 sizing_method="volatility_target", cost_multiplier_centi=200),
 }
 
-# Recorded on main at c7363b5, before the engine had a start or end state:
-# the SHA-256 of the result's JSON (all but the returns array) followed by
-# the returns' id, which stored evaluations reproduce.
+# Recorded on main at c7363b5, before the engine had a start or end state.
 GOLDEN = {
-    "ma_long_only": "c9c4c3efaec68e46891697b38bcb486cf579201a749ce9285b540188ff614045",
-    "ma_short_vol": "341ff0ee045b2a63a943568908689e227039e2143a8041e3f58576a999f7efd3",
-    "momentum": "fab1ae77004ee8f9779867ceb7d8b98500095011c69e955a2ba1ad4bac348050",
-    "mean_rev_short": "cdf46476b593b2ffe6d929c61915eb57441df7e3d4d704190d3224f556f71c8f",
-    "mean_rev_vol_stress": "ec3b594d25d08f0cc6ebbbfd23f859cbd64d4f3bfb4479fafcd7253ca7a10395",
+    "ma_long_only": {
+        "allow_short": False,
+        "annual_return": 0.145,
+        "annual_volatility": 0.0486,
+        "calmar_ratio": 6.0668,
+        "cost_model": "retail",
+        "cvar_5pct": -0.005693,
+        "daily_returns": [160, 0.092047, 0.001545256541, -0.007352, 0.010707],
+        "drawdown_days": 59,
+        "equity_curve": [161, 16763291.980000002, 1747374759247.8862, 99982.39, 110711.5],
+        "final_equity": 109557.38,
+        "initial_capital": 100000.0,
+        "max_drawdown": -0.0239,
+        "n_bars": 160,
+        "n_trades": 32,
+        "returns": [160, 0.09204954192810585, 0.0015452733364235403, -0.007352441729922435, 0.010706909834343144],
+        "risk.equity_exhausted": False,
+        "risk.max_drawdown": 0.02389703645709995,
+        "risk.max_position_share": 0.12189218320490702,
+        "sharpe_ratio": 2.9811,
+        "sizing_method": "fixed_fractional",
+        "strategy": "ma_crossover",
+        "tickers": ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"],
+        "total_borrow_cost": 9.04,
+        "total_commission": 340.92,
+        "total_return": 0.0956,
+        "total_slippage": 285.88,
+        "total_transaction_costs": 635.83,
+        "win_rate": 0.5349,
+    },
+    "ma_short_vol": {
+        "allow_short": True,
+        "annual_return": 0.5558,
+        "annual_volatility": 0.1411,
+        "calmar_ratio": 6.9703,
+        "cost_model": "institutional",
+        "cvar_5pct": -0.01548,
+        "daily_returns": [160, 0.352893, 0.013332604361000002, -0.019812, 0.027225],
+        "drawdown_days": 66,
+        "equity_curve": [161, 18926178.1, 2256750966302.551, 99990.91, 143028.79],
+        "final_equity": 141376.43,
+        "initial_capital": 100000.0,
+        "max_drawdown": -0.0797,
+        "n_bars": 160,
+        "n_trades": 35,
+        "returns": [160, 0.3528884140219135, 0.013332553609872958, -0.019812438821265824, 0.027224512556727327],
+        "risk.equity_exhausted": False,
+        "risk.max_drawdown": 0.0797376762936034,
+        "risk.max_position_share": 0.29434997390944845,
+        "sharpe_ratio": 3.9402,
+        "sizing_method": "volatility_target",
+        "strategy": "ma_crossover",
+        "tickers": ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"],
+        "total_borrow_cost": 215.98,
+        "total_commission": 377.06,
+        "total_return": 0.4138,
+        "total_slippage": 347.79,
+        "total_transaction_costs": 940.83,
+        "win_rate": 0.6045,
+    },
+    "mean_rev_short": {
+        "allow_short": True,
+        "annual_return": -2.2775,
+        "annual_volatility": 0.2181,
+        "calmar_ratio": -2.9532,
+        "cost_model": "retail",
+        "cvar_5pct": -0.038103,
+        "daily_returns": [160, -1.4460169999999999, 0.043092079533, -0.047599, 0.025983],
+        "drawdown_days": 147,
+        "equity_curve": [161, 9081738.65, 608843957128.6571, 22881.16, 100000.0],
+        "final_equity": 23041.18,
+        "initial_capital": 100000.0,
+        "max_drawdown": -0.7712,
+        "n_bars": 160,
+        "n_trades": 83,
+        "returns": [160, -1.4460131580569118, 0.043092121913769224, -0.047599388778477164, 0.025983405754300564],
+        "risk.equity_exhausted": False,
+        "risk.max_drawdown": 0.771188378624611,
+        "risk.max_position_share": 0.6181663043170672,
+        "sharpe_ratio": -10.4405,
+        "sizing_method": "fixed_fractional",
+        "strategy": "mean_reversion",
+        "tickers": ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"],
+        "total_borrow_cost": 512.03,
+        "total_commission": 1884.7,
+        "total_return": -0.7696,
+        "total_slippage": 1541.86,
+        "total_transaction_costs": 3938.6,
+        "win_rate": 0.22,
+    },
+    "mean_rev_vol_stress": {
+        "allow_short": False,
+        "annual_return": -0.5923,
+        "annual_volatility": 0.0857,
+        "calmar_ratio": -1.8783,
+        "cost_model": "retail",
+        "cvar_5pct": -0.016587,
+        "daily_returns": [160, -0.376076, 0.00551908684, -0.023493, 0.015467],
+        "drawdown_days": 123,
+        "equity_curve": [161, 14056454.96, 1244950912765.64, 68464.42, 100000.0],
+        "final_equity": 68464.42,
+        "initial_capital": 100000.0,
+        "max_drawdown": -0.3154,
+        "n_bars": 160,
+        "n_trades": 41,
+        "returns": [160, -0.37607834080665214, 0.005519094687078768, -0.023492672595459438, 0.015466916616873072],
+        "risk.equity_exhausted": False,
+        "risk.max_drawdown": 0.3153557976367406,
+        "risk.max_position_share": 0.2705140416478982,
+        "sharpe_ratio": -6.9108,
+        "sizing_method": "volatility_target",
+        "strategy": "mean_reversion",
+        "tickers": ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"],
+        "total_borrow_cost": 48.33,
+        "total_commission": 1713.19,
+        "total_return": -0.3154,
+        "total_slippage": 1420.74,
+        "total_transaction_costs": 3182.26,
+        "win_rate": 0.2966,
+    },
+    "momentum": {
+        "allow_short": True,
+        "annual_return": -0.0371,
+        "annual_volatility": 0.0103,
+        "calmar_ratio": -1.3904,
+        "cost_model": "retail",
+        "cvar_5pct": -0.001598,
+        "daily_returns": [160, -0.023579000000000003, 6.9848167e-05, -0.002281, 0.001982],
+        "drawdown_days": 72,
+        "equity_curve": [161, 15969028.68, 1584016807561.5625, 97574.42, 100251.99],
+        "final_equity": 97666.41,
+        "initial_capital": 100000.0,
+        "max_drawdown": -0.0267,
+        "n_bars": 160,
+        "n_trades": 66,
+        "returns": [160, -0.023577540278077326, 6.985411502619535e-05, -0.0022813789538610697, 0.001981645437363153],
+        "risk.equity_exhausted": False,
+        "risk.max_drawdown": 0.026708363305977145,
+        "risk.max_position_share": 0.039575593498715464,
+        "sharpe_ratio": -3.6204,
+        "sizing_method": "fixed_fractional",
+        "strategy": "momentum",
+        "tickers": ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"],
+        "total_borrow_cost": 26.62,
+        "total_commission": 132.56,
+        "total_return": -0.0233,
+        "total_slippage": 101.58,
+        "total_transaction_costs": 260.75,
+        "win_rate": 0.4214,
+    },
 }
 
 
 def digest(result: dict) -> str:
+    """The SHA-256 of the result's JSON (all but the returns array) followed
+    by the returns' id, which stored evaluations reproduce: exact, so it is
+    compared only within one machine."""
     summary = {k: v for k, v in result.items() if k != "returns"}
     text = json.dumps(summary, sort_keys=True) + research_trials.returns_id(result["returns"])
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def fingerprint(result: dict) -> dict:
+    """Every scalar a run reports, and the length, sum, sum of squares,
+    minimum and maximum of each series it reports."""
+    out = {}
+
+    def add(name, value):
+        if isinstance(value, dict):
+            for key in sorted(value):
+                add(f"{name}.{key}", value[key])
+        elif isinstance(value, (list, np.ndarray)) and not all(isinstance(v, str) for v in value):
+            series = np.asarray(value, dtype=float)
+            out[name] = [len(series), float(series.sum()), float((series ** 2).sum()), float(series.min()),
+                         float(series.max())]
+        else:
+            out[name] = value.item() if isinstance(value, np.generic) else value
+
+    for key in sorted(result):
+        add(key, result[key])
+    return out
+
+
+def same(actual, expected) -> bool:
+    """Integers, strings and flags exactly; floats to a relative 1e-9, far
+    finer than any change in what a run trades, and far coarser than the last
+    bits in which numpy's reductions differ between platforms and CPUs."""
+    if isinstance(expected, float):
+        return isinstance(actual, float) and math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-12)
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(same(a, e) for a, e in zip(actual, expected)))
+    return type(actual) is type(expected) and actual == expected
 
 
 def run(prices: dict, config: str, **kw) -> dict:
@@ -106,9 +289,12 @@ def run_in_sessions(snapshot, config: str, ends) -> tuple[np.ndarray, dict, int]
 @pytest.mark.parametrize("config", CONFIGS)
 def test_without_a_start_or_end_state_the_engine_computes_what_it_always_has(config):
     result = run(panel(), config)
-    assert digest(result) == GOLDEN[config]
+    actual = fingerprint(result)
+    differ = {name: (actual.get(name), value) for name, value in GOLDEN[config].items()
+              if not same(actual.get(name), value)}
+    assert set(actual) == set(GOLDEN[config]) and not differ, differ
     assert "end_state" not in result
-    assert digest(run(panel(), config, start_bar=0, start_state=None, end_state=False)) == GOLDEN[config]
+    assert digest(run(panel(), config, start_bar=0, start_state=None, end_state=False)) == digest(result)
 
 
 # --------------------------------------------------------------------------

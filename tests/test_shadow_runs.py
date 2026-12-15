@@ -229,6 +229,38 @@ def test_a_closed_day_bar_after_the_last_session_is_refused_for_good_not_waited_
     assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-28"]
 
 
+@pytest.fixture
+def lagging_market(monkeypatch, tmp_path):
+    """The synthetic market to 2024-03-28, on which BBB's bar of that day is
+    not published yet while AAA's and CCC's are."""
+    days = pd.bdate_range("2023-01-02", "2024-03-28")
+    rng = np.random.default_rng(23)
+    data = {}
+    for i, t in enumerate(SYMBOLS):
+        data[("Close", t)] = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, len(days))))
+        data[("Volume", t)] = 1e6 + i
+    frame = pd.DataFrame(data, index=days)
+    frame.loc[days[-1], ("Close", "BBB")] = np.nan
+    return fake_market(monkeypatch, tmp_path, frame)
+
+
+def test_a_session_waits_for_every_symbols_bar_and_never_carries_one_forward(
+        client, db, lagging_market, monkeypatch):
+    """A symbol whose bar is late holds the session back (it may be queued
+    again), rather than running it on that symbol's previous close."""
+    _, deployment = deployed(client, db, monkeypatch)
+    refused(run(db, deployment["id"], "2024-03-28"), 409, "The prices of 2024-03-28 are not all published yet")
+    assert sessions(db) == [] and orders(db) == []
+    assert run(db, deployment["id"], "2024-03-27")["status"] == "succeeded"
+
+
+def test_a_day_that_is_not_a_session_is_refused_for_good_not_waited_for(client, db, market, monkeypatch):
+    """No bar will ever come for a Saturday, so it is never queued again."""
+    _, deployment = deployed(client, db, monkeypatch)
+    refused(run(db, deployment["id"], "2024-03-23"), 422, "2024-03-23 is not a known")
+    assert sessions(db) == []
+
+
 def test_an_fx_strategy_is_not_run(client, db, market, monkeypatch):
     _, deployment = deployed(client, db, monkeypatch)
     monkeypatch.setattr(shadow_runs, "REFUSED_FAMILIES", frozenset({"EQUITY_EOD"}))

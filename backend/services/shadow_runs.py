@@ -225,9 +225,6 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     previous = prepared.get("previous")
     with market_data.session(None, until=as_of) as data:
         panel = _strategy_panel(tickers, prepared["period"])
-        dates = panel.date_strings()
-        if dates[-1] != as_of.isoformat():
-            raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
         for ticker in tickers:
             checks = data.checks.get(ticker)
             if checks is not None and as_of in checks.closed_day_bars:
@@ -238,7 +235,14 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
             instruments = data.instruments()
         except market_data.MarketDataError as exc:
             raise TaskError(422, str(exc)) from exc
+        # Before waiting for the bar: a day that is not a known session of
+        # every market the universe trades in (a weekend, one market's
+        # holiday) never gets one, since the panel keeps only the sessions
+        # where every symbol has a price, so it is refused for good.
         deadline, markets = _deadline(tickers, instruments, as_of)
+        dates = panel.date_strings()
+        if dates[-1] != as_of.isoformat():
+            raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
         record = data.record()
     closes = {t: [float(c) for c in panel.close[t].to_numpy(dtype=float)] for t in tickers}
     last = len(dates) - 1

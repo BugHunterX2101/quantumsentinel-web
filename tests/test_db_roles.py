@@ -641,14 +641,15 @@ def _a_start_past_its_parents(c: Cluster) -> None:
     su.execute("SET session_replication_role = origin")
 
 
+# created_at and write_txid are set by migration 0026's trigger.
 SHADOW_SESSION = ("INSERT INTO shadow_sessions (id, deployment_id, user_id, strategy_version_id, deployment_action,"
                   " seq, as_of, engine_version, end_state, dataset_ids, bars_sha256, job_id, deadline_at, late,"
-                  " execution_environment, fill_model, labels, created_at) VALUES ('s1', %s, 'u', 'v', 'started', 1,"
+                  " execution_environment, fill_model, labels) VALUES ('s1', %s, 'u', 'v', 'started', 1,"
                   " '2026-12-14', 'qs-event-engine-1', '{\"version\": 1}', '[\"ds\"]', repeat('a', 64), 'job',"
-                  " '2026-12-15 21:00+00', false, 'SIMULATION', 'next_bar_close', '[]', '2026-12-15 20:00+00')")
+                  " now() + interval '1 hour', false, 'SIMULATION', 'next_bar_close', '[]')")
 SHADOW_ORDER = ("INSERT INTO shadow_orders (id, deployment_id, as_of, symbol, quantity, reference_close,"
-                " execution_environment, fill_model, created_at) VALUES ('o1', 'dep', '2026-12-14', 'AAPL', 10, 150.5,"
-                " 'SIMULATION', 'next_bar_close', now())")
+                " execution_environment, fill_model) VALUES ('o1', 'dep', '2026-12-14', 'AAPL', 10, 150.5,"
+                " 'SIMULATION', 'next_bar_close')")
 
 
 def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned):
@@ -668,8 +669,9 @@ def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned
     runtime = provisioned.connect(roles.runtime)
     with pytest.raises(errors.ForeignKeyViolation):  # checked as the table's owner, not refused for privilege
         runtime.execute(SHADOW_SESSION, ("no-such-deployment",))
-    runtime.execute(SHADOW_SESSION, ("dep",))
-    runtime.execute(SHADOW_ORDER)
+    with runtime.transaction():  # a session's orders are written with it
+        runtime.execute(SHADOW_SESSION, ("dep",))
+        runtime.execute(SHADOW_ORDER)
     assert runtime.execute("SELECT id, seq FROM shadow_sessions").fetchall() == [("s1", 1)]
     app = provisioned.connect(roles.app)
     assert app.execute("SELECT id FROM shadow_sessions").fetchall() == [("s1",)]

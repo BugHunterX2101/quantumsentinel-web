@@ -4,7 +4,9 @@
 
 Each deployment is a real start of an approved version, made through the API
 as in test_strategy_deployments; the sessions and orders are written straight
-to the tables, as the strategy runtime will write them.
+to the tables, as the strategy runtime will write them. A trigger stamps
+``created_at`` with the database's clock, so the deadlines here are relative
+to now.
 """
 import datetime as dt
 import json
@@ -19,10 +21,11 @@ from test_strategy_approvals import client  # noqa: F401
 from test_strategy_deployments import approved, start, stop
 from test_trial_evaluations import Session, db, make_user, market, register, strategy  # noqa: F401
 
-DEADLINE = "2026-12-15 21:00+00"
-ON_TIME = "2026-12-15 20:00+00"
-AFTER = "2026-12-15 21:00:01+00"
 JSON_COLUMNS = ("end_state", "dataset_ids", "labels")
+
+
+def hours_from_now(hours: float) -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
 
 
 def deployed(client, db, monkeypatch):
@@ -38,15 +41,15 @@ def session_row(user, version_id, deployment_id, **changes):
            "deployment_action": "started", "seq": 1, "follows": None, "as_of": "2026-12-14",
            "previous_as_of": None, "engine_version": "qs-event-engine-1",
            "end_state": '{"version": 1, "cash": 100000.0}', "dataset_ids": '["ds-1"]', "bars_sha256": "a" * 64,
-           "job_id": "job-1", "deadline_at": DEADLINE, "late": False, "execution_environment": "SIMULATION",
-           "fill_model": "next_bar_close", "labels": "[]", "created_at": ON_TIME}
+           "job_id": "job-1", "deadline_at": hours_from_now(1), "late": False,
+           "execution_environment": "SIMULATION", "fill_model": "next_bar_close", "labels": "[]"}
     return {**row, **changes}
 
 
 def order_row(deployment_id, **changes):
     row = {"id": "o1", "deployment_id": deployment_id, "as_of": "2026-12-14", "symbol": "AAPL", "quantity": 10.0,
            "reference_close": 150.25, "quote_price": None, "quote_at": None, "quote_source": None,
-           "execution_environment": "SIMULATION", "fill_model": "next_bar_close", "created_at": ON_TIME}
+           "execution_environment": "SIMULATION", "fill_model": "next_bar_close"}
     return {**row, **changes}
 
 
@@ -57,10 +60,13 @@ def insert(db, table, values):
 
 
 def refuser(db, table, base):
-    def refused(**changes):
-        with pytest.raises(DBAPIError):  # IntegrityError, or a JSON function's error on a non-array
+    """``refused(**changes)``: the row with those changes is refused, inside a
+    savepoint, so the rest of the transaction stands."""
+    def refused(error=DBAPIError, **changes):
+        savepoint = db.begin_nested()
+        with pytest.raises(error):  # IntegrityError, or a JSON function's error on a non-array
             insert(db, table, {**base, **changes})
-        db.rollback()
+        savepoint.rollback()
     return refused
 
 
@@ -93,20 +99,24 @@ def test_the_database_refuses_a_session_its_deployment_does_not_run(client, db, 
     refused(execution_environment="LIVE")
     refused(fill_model="next_bar_open")
     refused(late=True)  # written before its deadline
-    refused(created_at=AFTER)  # written after it, so late
+    refused(deadline_at=hours_from_now(-1))  # written after it, so late
+    # The writer's own clock counts for nothing: a late row backdated is still late.
+    refused(deadline_at=hours_from_now(-1), created_at=hours_from_now(-2))
     refused(late=None)
-    with pytest.raises(IntegrityError):  # a plain constraint error, not a function's
-        insert(db, "shadow_sessions", {**base, "execution_environment": "LIVE"})
-    db.rollback()
+    refused(IntegrityError, execution_environment="LIVE")  # a plain constraint error, not a function's
 
     insert(db, "shadow_sessions", base)
     db.commit()
     insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, id="s-late", seq=2, follows=1,
                                               as_of="2026-12-15", previous_as_of="2026-12-14",
-                                              deadline_at=DEADLINE, created_at=AFTER, late=True))
+                                              deadline_at=hours_from_now(-1), late=True,
+                                              created_at=hours_from_now(-2)))
     db.commit()
     assert sessions(db) == [(deployment_id, 1, dt.date(2026, 12, 14), False),
                             (deployment_id, 2, dt.date(2026, 12, 15), True)]
+    stamped = db.execute(select(models.ShadowSession.created_at).where(models.ShadowSession.id == "s-late")
+                         ).scalar_one()
+    assert abs(stamped - dt.datetime.now(dt.timezone.utc)) < dt.timedelta(minutes=5)  # not the writer's
 
     # A stopped deployment's start still names its sessions; its stop row
     # never does.
@@ -165,8 +175,8 @@ def test_sessions_continue_one_book_in_date_order(client, db, market, monkeypatc
 
 def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, market, monkeypatch):
     user, version_id, deployment_id = deployed(client, db, monkeypatch)
-    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id))
-    db.commit()
+    db.rollback()
+    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id))  # this transaction's session
     base = order_row(deployment_id)
     quote = {"quote_price": 150.5, "quote_at": "2026-12-15 15:00+00", "quote_source": "yahoo_quote"}
     refused = refuser(db, "shadow_orders", base)
@@ -189,15 +199,21 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
         refused(**{**quote, "quote_price": price})
     refused(execution_environment="LIVE")
     refused(fill_model="next_bar_open")
-    with pytest.raises(IntegrityError):
-        insert(db, "shadow_orders", {**base, "quantity": 0.0})
-    db.rollback()
+    refused(IntegrityError, quantity=0.0)
 
     insert(db, "shadow_orders", base)  # no quote could be had
     insert(db, "shadow_orders", order_row(deployment_id, id="o2", symbol="VOD.L", quantity=-25.5, **quote))
     insert(db, "shadow_orders", order_row(deployment_id, id="o3", symbol="^GSPC", quantity=1e-4))
-    db.commit()
     refused(id="o4", quantity=-10.0)  # one intent per session and symbol, whatever it says
+    db.commit()
+
+    # Once the session's transaction is over, its intents are what they are:
+    # another symbol's order added later is refused, even naming the
+    # session's transaction.
+    written = db.execute(select(models.ShadowSession.write_txid)).scalar_one()
+    refused(id="o5", symbol="MSFT")
+    refused(id="o5", symbol="MSFT", write_txid=written)
+    db.rollback()
     assert db.execute(select(models.ShadowOrder.symbol, models.ShadowOrder.quantity)
                       .order_by(models.ShadowOrder.symbol)).all() == [
         ("AAPL", 10.0), ("VOD.L", -25.5), ("^GSPC", 1e-4)]
@@ -213,6 +229,7 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
 ])
 def test_shadow_rows_cannot_be_changed_even_by_the_owner(client, db, market, monkeypatch, statement):
     user, version_id, deployment_id = deployed(client, db, monkeypatch)
+    db.rollback()
     insert(db, "shadow_sessions", session_row(user, version_id, deployment_id))
     insert(db, "shadow_orders", order_row(deployment_id))
     db.commit()
@@ -237,7 +254,8 @@ def _floats(value):
 def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, monkeypatch):
     """The next session continues the stored book bit for bit, so the JSON
     column must give back every float exactly: no rounding, no lost sign of
-    zero, no int for a whole float."""
+    zero, no int for a whole float. The model's own write is stamped by the
+    database too."""
     user, version_id, deployment_id = deployed(client, db, monkeypatch)
     state = {"version": 1, "cash": 0.1 + 0.2, "equity": 100000.0, "positions": [["AAPL", 1 / 3], ["VOD.L", -0.0]],
              "avg_costs": [["AAPL", 123456789.12345679], ["VOD.L", 5e-324]], "orders": [["AAPL", -1e-4]],
@@ -247,13 +265,15 @@ def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, m
     db.add(models.ShadowSession(deployment_id=deployment_id, user_id=user.id, strategy_version_id=version_id, seq=1,
                                 as_of=dt.date(2026, 12, 14), engine_version="qs-event-engine-1", end_state=state,
                                 dataset_ids=["ds-1"], bars_sha256="b" * 64, job_id="job-1",
-                                deadline_at=dt.datetime(2026, 12, 15, 21, tzinfo=dt.timezone.utc), late=False,
-                                labels=[], created_at=dt.datetime(2026, 12, 15, 20, tzinfo=dt.timezone.utc)))
+                                deadline_at=hours_from_now(1), late=False, labels=[],
+                                created_at=hours_from_now(-48)))
     db.commit()
     db.expire_all()
     row = db.execute(select(models.ShadowSession)).scalar_one()
     assert (row.deployment_action, row.execution_environment, row.fill_model) == (
         "started", "SIMULATION", "next_bar_close")
+    assert abs(row.created_at - dt.datetime.now(dt.timezone.utc)) < dt.timedelta(minutes=5)
+    assert row.write_txid > 0
     assert row.end_state == state
     assert _floats(row.end_state) == _floats(state)
     assert _floats(json.loads(json.dumps(row.end_state))) == _floats(state)

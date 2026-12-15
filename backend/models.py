@@ -558,7 +558,8 @@ class ShadowSession(Base):
     (``previous_as_of``), so a book is continued once and in date order.
     ``end_state`` is the engine's JSON state, verbatim. ``late`` is whether
     the row was written after ``deadline_at``, the close of the session that
-    fills its orders.
+    fills its orders. A trigger sets ``created_at`` (the database's clock)
+    and ``write_txid`` (the inserting transaction) whatever the writer sends.
 
     Append-only (migration 0026's triggers). The CHECKs on the chain, the
     labels and the values live in the migration only.
@@ -568,6 +569,7 @@ class ShadowSession(Base):
         UniqueConstraint("deployment_id", "seq", name="uq_shadow_sessions_seq"),
         UniqueConstraint("deployment_id", "as_of", name="uq_shadow_sessions_as_of"),
         UniqueConstraint("deployment_id", "seq", "as_of", name="uq_shadow_sessions_chain"),
+        UniqueConstraint("deployment_id", "as_of", "write_txid", name="uq_shadow_sessions_write"),
         ForeignKeyConstraint(["deployment_id", "user_id", "strategy_version_id", "deployment_action"],
                              ["strategy_deployments.id", "strategy_deployments.user_id",
                               "strategy_deployments.strategy_version_id", "strategy_deployments.action"],
@@ -598,13 +600,16 @@ class ShadowSession(Base):
     fill_model = Column(String(32), nullable=False, default="next_bar_close")
     labels = Column(JSON, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    write_txid = Column(BigInteger, nullable=False)
 
 
 class ShadowOrder(Base):
     """An order a shadow session intends (R7-3b): at most one per deployment,
-    session and symbol. ``quantity`` is in shares (negative sells), sized at
-    ``reference_close``; the live quote seen when it was written is all three
-    ``quote_`` fields, or none when no quote could be had.
+    session and symbol, added only in the transaction that wrote its session
+    (``write_txid``, set by a trigger with ``created_at``). ``quantity`` is in
+    shares (negative sells), sized at ``reference_close``; the live quote seen
+    when it was written is all three ``quote_`` fields, or none when no quote
+    could be had.
 
     Append-only (migration 0026's triggers). The CHECKs on the values live in
     the migration only.
@@ -612,7 +617,8 @@ class ShadowOrder(Base):
     __tablename__ = "shadow_orders"
     __table_args__ = (
         UniqueConstraint("deployment_id", "as_of", "symbol", name="uq_shadow_orders_intent"),
-        ForeignKeyConstraint(["deployment_id", "as_of"], ["shadow_sessions.deployment_id", "shadow_sessions.as_of"],
+        ForeignKeyConstraint(["deployment_id", "as_of", "write_txid"],
+                             ["shadow_sessions.deployment_id", "shadow_sessions.as_of", "shadow_sessions.write_txid"],
                              name="fk_shadow_orders_session"),
     )
 
@@ -628,6 +634,7 @@ class ShadowOrder(Base):
     execution_environment = Column(String(16), nullable=False, default="SIMULATION")
     fill_model = Column(String(32), nullable=False, default="next_bar_close")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    write_txid = Column(BigInteger, nullable=False)
 
 
 class ResearchJob(Base):

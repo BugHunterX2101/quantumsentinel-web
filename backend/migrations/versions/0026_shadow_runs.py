@@ -23,13 +23,18 @@ Each session stores:
   their bars and the job that ran it;
 * when it was due (``deadline_at``: the close of the session that fills its
   orders) and whether it was written after that (``late``, which a CHECK
-  holds to ``created_at > deadline_at``);
+  holds to ``created_at > deadline_at``). ``created_at`` is the database's
+  clock when the row is inserted, which a trigger sets whatever the writer
+  sends, so a late session cannot be stored as on time;
 * the two labels every shadow row carries, constants that CHECKs hold:
   ``execution_environment`` 'SIMULATION' and ``fill_model``
   'next_bar_close'; ``labels`` lists any others.
 
 ``shadow_orders``: the orders a session intends, at most one per
-(deployment, ``as_of``, symbol), each tied to its session by a foreign key.
+(deployment, ``as_of``, symbol), each tied to its session by a foreign key
+that includes the transaction that wrote the session (``write_txid``, which
+the same trigger sets on both tables). An order can therefore be added only
+in that transaction: a session's intents cannot grow after it is written.
 An order is a non-zero finite quantity of shares (negative sells), the close
 it was sized at, and the live quote seen when it was written: all three of
 the quote's fields, or none of them when no quote could be had, because the
@@ -61,6 +66,17 @@ TABLES = ("shadow_sessions", "shadow_orders")
 
 
 def upgrade() -> None:
+    # BEFORE triggers run before NOT NULL and CHECK constraints are checked,
+    # so the late CHECK compares the deadline with this clock.
+    op.execute("""
+        CREATE OR REPLACE FUNCTION qs_stamp_shadow_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            NEW.created_at := clock_timestamp();
+            NEW.write_txid := txid_current();
+            RETURN NEW;
+        END
+        $$
+    """)
     op.create_unique_constraint("uq_strategy_deployments_session", "strategy_deployments",
                                 ["id", "user_id", "strategy_version_id", "action"])
     op.create_table(
@@ -85,11 +101,14 @@ def upgrade() -> None:
         sa.Column("fill_model", sa.String(32), nullable=False),
         sa.Column("labels", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("write_txid", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("deployment_id", "seq", name="uq_shadow_sessions_seq"),
         sa.UniqueConstraint("deployment_id", "as_of", name="uq_shadow_sessions_as_of"),
         # What ``follows`` reaches: a session's number together with its date.
         sa.UniqueConstraint("deployment_id", "seq", "as_of", name="uq_shadow_sessions_chain"),
+        # What an order's foreign key reaches: the session and the transaction that wrote it.
+        sa.UniqueConstraint("deployment_id", "as_of", "write_txid", name="uq_shadow_sessions_write"),
         # The session runs under a start of this user and version.
         sa.ForeignKeyConstraint(["deployment_id", "user_id", "strategy_version_id", "deployment_action"],
                                 ["strategy_deployments.id", "strategy_deployments.user_id",
@@ -129,10 +148,13 @@ def upgrade() -> None:
         sa.Column("execution_environment", sa.String(16), nullable=False),
         sa.Column("fill_model", sa.String(32), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("write_txid", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("deployment_id", "as_of", "symbol", name="uq_shadow_orders_intent"),
-        sa.ForeignKeyConstraint(["deployment_id", "as_of"],
-                                ["shadow_sessions.deployment_id", "shadow_sessions.as_of"],
+        # Its session, written in this same transaction.
+        sa.ForeignKeyConstraint(["deployment_id", "as_of", "write_txid"],
+                                ["shadow_sessions.deployment_id", "shadow_sessions.as_of",
+                                 "shadow_sessions.write_txid"],
                                 name="fk_shadow_orders_session"),
         # dataset_providers.SYMBOL
         sa.CheckConstraint("symbol ~ '^[A-Z0-9^][A-Z0-9.=^-]{0,19}$'", name="ck_shadow_orders_symbol"),
@@ -146,6 +168,8 @@ def upgrade() -> None:
         sa.CheckConstraint(LABELS, name="ck_shadow_orders_environment"),
     )
     for table in TABLES:
+        op.execute(f"CREATE TRIGGER {table}_stamp BEFORE INSERT ON {table}"
+                   " FOR EACH ROW EXECUTE FUNCTION qs_stamp_shadow_write()")
         op.execute(f"CREATE TRIGGER {table}_immutable BEFORE UPDATE OR DELETE ON {table}"
                    " FOR EACH ROW EXECUTE FUNCTION qs_refuse_change()")
         op.execute(f"CREATE TRIGGER {table}_no_truncate BEFORE TRUNCATE ON {table}"
@@ -156,4 +180,5 @@ def downgrade() -> None:
     op.drop_table("shadow_orders")  # its triggers go with it
     op.drop_index("ix_shadow_sessions_user_id", table_name="shadow_sessions")
     op.drop_table("shadow_sessions")
+    op.execute("DROP FUNCTION qs_stamp_shadow_write()")
     op.drop_constraint("uq_strategy_deployments_session", "strategy_deployments", type_="unique")

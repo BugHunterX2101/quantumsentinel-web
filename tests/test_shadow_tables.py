@@ -21,7 +21,7 @@ from test_strategy_approvals import client  # noqa: F401
 from test_strategy_deployments import approved, start, stop
 from test_trial_evaluations import Session, db, make_user, market, register, strategy  # noqa: F401
 
-JSON_COLUMNS = ("end_state", "dataset_ids", "labels")
+JSON_COLUMNS = ("end_state", "dataset_ids", "labels", "markets")
 
 
 def hours_from_now(hours: float) -> dt.datetime:
@@ -41,7 +41,7 @@ def session_row(user, version_id, deployment_id, **changes):
            "deployment_action": "started", "seq": 1, "follows": None, "as_of": "2026-12-14",
            "previous_as_of": None, "engine_version": "qs-event-engine-1",
            "end_state": '{"version": 1, "cash": 100000.0}', "dataset_ids": '["ds-1"]', "bars_sha256": "a" * 64,
-           "job_id": "job-1", "deadline_at": hours_from_now(1), "late": False,
+           "job_id": "job-1", "deadline_at": hours_from_now(1), "late": False, "markets": '["US"]',
            "execution_environment": "SIMULATION", "fill_model": "next_bar_close", "labels": "[]"}
     return {**row, **changes}
 
@@ -96,6 +96,9 @@ def test_the_database_refuses_a_session_its_deployment_does_not_run(client, db, 
     refused(dataset_ids="[]")  # it read at least one dataset
     refused(dataset_ids='{"ds-1": true}')
     refused(labels='{"currency_mixed": true}')
+    refused(markets="[]")  # its date was judged by at least one market's calendar
+    refused(markets='{"US": true}')
+    refused(markets=None)
     refused(execution_environment="LIVE")
     refused(fill_model="next_bar_open")
     refused(deadline_at=None)  # no deadline, so no answer to whether it is late
@@ -264,13 +267,13 @@ def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, m
     db.add(models.ShadowSession(deployment_id=deployment_id, user_id=user.id, strategy_version_id=version_id, seq=1,
                                 as_of=dt.date(2026, 12, 14), engine_version="qs-event-engine-1", end_state=state,
                                 dataset_ids=["ds-1"], bars_sha256="b" * 64, job_id="job-1",
-                                deadline_at=hours_from_now(1), labels=[],  # late: the trigger's
-                                created_at=hours_from_now(-48)))
+                                deadline_at=hours_from_now(1), labels=[], markets=["LSE", "US"],
+                                created_at=hours_from_now(-48)))  # late: the trigger's
     db.commit()
     db.expire_all()
     row = db.execute(select(models.ShadowSession)).scalar_one()
-    assert (row.deployment_action, row.execution_environment, row.fill_model, row.late) == (
-        "started", "SIMULATION", "next_bar_close", False)
+    assert (row.deployment_action, row.execution_environment, row.fill_model, row.late, row.markets) == (
+        "started", "SIMULATION", "next_bar_close", False, ["LSE", "US"])
     assert abs(row.created_at - dt.datetime.now(dt.timezone.utc)) < dt.timedelta(minutes=5)
     assert row.write_txid > 0
     assert row.end_state == state

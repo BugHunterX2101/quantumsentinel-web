@@ -560,7 +560,10 @@ class ShadowSession(Base):
     the row was written after ``deadline_at``, the close of the session that
     fills its orders. A trigger sets ``created_at`` (the database's clock),
     ``late`` by that clock and ``write_txid`` (the inserting transaction)
-    whatever the writer sends.
+    whatever the writer sends. ``markets`` names the markets whose calendars
+    decided that ``as_of`` was a session and when it was due
+    (market_calendars.MARKETS); the scheduler takes the next session from
+    them.
 
     Append-only (migration 0026's triggers). The CHECKs on the chain, the
     labels and the values live in the migration only.
@@ -597,6 +600,7 @@ class ShadowSession(Base):
     job_id = Column(String, nullable=False)
     deadline_at = Column(DateTime(timezone=True), nullable=False)
     late = Column(Boolean, nullable=False)
+    markets = Column(JSON, nullable=False)
     execution_environment = Column(String(16), nullable=False, default="SIMULATION")
     fill_model = Column(String(32), nullable=False, default="next_bar_close")
     labels = Column(JSON, nullable=False)

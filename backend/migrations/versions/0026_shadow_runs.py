@@ -29,6 +29,9 @@ Each session stores:
   session that runs out of time between its writer's last look at the clock
   and its insert is stored late rather than refused. A CHECK holds ``late``
   to the same rule;
+* the markets whose calendars decided that ``as_of`` was a session and when
+  it was due (``markets``, at least one), from which the scheduler, which
+  cannot read the datasets, takes the next session;
 * the two labels every shadow row carries, constants that CHECKs hold:
   ``execution_environment`` 'SIMULATION' and ``fill_model``
   'next_bar_close'; ``labels`` lists any others.
@@ -112,6 +115,7 @@ def upgrade() -> None:
         sa.Column("job_id", sa.String(), nullable=False),
         sa.Column("deadline_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("late", sa.Boolean(), nullable=False),
+        sa.Column("markets", sa.JSON(), nullable=False),
         sa.Column("execution_environment", sa.String(16), nullable=False),
         sa.Column("fill_model", sa.String(32), nullable=False),
         sa.Column("labels", sa.JSON(), nullable=False),
@@ -145,6 +149,8 @@ def upgrade() -> None:
         sa.CheckConstraint("json_typeof(dataset_ids) = 'array' AND json_array_length(dataset_ids) >= 1",
                            name="ck_shadow_sessions_dataset_ids"),
         sa.CheckConstraint("json_typeof(labels) = 'array'", name="ck_shadow_sessions_labels"),
+        sa.CheckConstraint("json_typeof(markets) = 'array' AND json_array_length(markets) >= 1",
+                           name="ck_shadow_sessions_markets"),
         sa.CheckConstraint("late = (created_at > deadline_at)", name="ck_shadow_sessions_late"),
         sa.CheckConstraint(LABELS, name="ck_shadow_sessions_environment"),
     )

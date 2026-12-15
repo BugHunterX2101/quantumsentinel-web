@@ -223,9 +223,11 @@ class CompiledStrategy:
     engine_kwargs: Mapping[str, Any]
 
     def run(self, price_data: Mapping[str, np.ndarray], initial_capital: float, *,
-            full_returns: bool = False, risk_metrics: bool = False, cost_multiplier_centi: int = 100) -> dict:
+            full_returns: bool = False, risk_metrics: bool = False, cost_multiplier_centi: int = 100,
+            start_bar: int = 0, start_state: Mapping[str, Any] | None = None, end_state: bool = False) -> dict:
         """Backtest on date-aligned close arrays, one per universe symbol
-        (``full_returns``, ``risk_metrics``, ``cost_multiplier_centi``: see
+        (``full_returns``, ``risk_metrics``, ``cost_multiplier_centi``,
+        ``start_bar``, ``start_state``, ``end_state``: see
         run_event_backtest)."""
         missing = sorted(set(self.tickers) - set(price_data))
         if missing:
@@ -234,6 +236,7 @@ class CompiledStrategy:
                                   price_data={t: price_data[t] for t in self.tickers},
                                   initial_capital=initial_capital, full_returns=full_returns,
                                   risk_metrics=risk_metrics, cost_multiplier_centi=cost_multiplier_centi,
+                                  start_bar=start_bar, start_state=start_state, end_state=end_state,
                                   **self.engine_kwargs)
 
 

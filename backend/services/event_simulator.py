@@ -25,9 +25,11 @@ Execution assumptions:
 """
 from __future__ import annotations
 
+import copy
 import math
 import logging
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -285,6 +287,16 @@ class BaseStrategy:
     def prepare(self, price_data: dict[str, np.ndarray]) -> None:
         """Called once with the full (date-aligned) price arrays before bar 0."""
 
+    def state(self) -> dict:
+        """What the strategy carries from one bar to the next, as JSON-ready
+        data: part of run_event_backtest's ``end_state``."""
+        return {}
+
+    def restore(self, state: Any) -> None:
+        """Continue from ``state``, a ``state()`` an earlier run returned."""
+        if state != {}:
+            raise ValueError(f"{type(self).__name__} carries no state between bars")
+
     def on_market(self, event: MarketEvent,
                   portfolio: Portfolio,
                   history: dict[str, list[float]]) -> list[SignalEvent]:
@@ -341,6 +353,18 @@ class MomentumStrategy(BaseStrategy):
         self.n_short = n_short
         self._bar = 0
         self._last_timestamp: int | None = None
+
+    def state(self) -> dict:
+        # The bar count sets the rebalance phase. The last timestamp only
+        # tells calls within one bar apart, and a run's first bar is new.
+        return {"bar_count": self._bar}
+
+    def restore(self, state: Any) -> None:
+        count = state.get("bar_count") if isinstance(state, dict) and set(state) == {"bar_count"} else None
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("a momentum state is {\"bar_count\": a non-negative integer}")
+        self._bar = count
+        self._last_timestamp = None
 
     def on_market(self, event: MarketEvent, portfolio: Portfolio,
                   history: dict[str, list[float]]) -> list[SignalEvent]:
@@ -453,6 +477,128 @@ class VolatilityTargetSizer:
 
 
 # ---------------------------------------------------------------------------
+# Engine state: the book one run hands the next
+# ---------------------------------------------------------------------------
+
+# An end state, run_event_backtest's ``end_state`` and ``start_state``, is
+# JSON-ready data. Pairs are lists, not objects, because their order is part
+# of the state (PostgreSQL's jsonb does not keep the order of an object's
+# keys) and a run that iterates them in another order sums its floats in
+# another order.
+STATE_VERSION = 1
+_STATE_KEYS = frozenset({"version", "cash", "equity", "positions", "avg_costs", "orders",
+                         "strategy", "costs", "closes"})
+_COST_KEYS = ("commission", "slippage", "borrow")
+
+
+def _number(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite number")
+    return float(value)
+
+
+def _pairs(value: Any, what: str, tickers: Sequence[str], *, unique: bool) -> list[tuple[str, float]]:
+    """``[[symbol, number], ...]`` with every symbol one of ``tickers`` (once
+    each when ``unique``), as ``(symbol, float)`` in the same order."""
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{what} must be a list of [symbol, number] pairs")
+    out: list[tuple[str, float]] = []
+    for item in value:
+        if (not isinstance(item, (list, tuple)) or len(item) != 2 or not isinstance(item[0], str)
+                or item[0] not in tickers):
+            raise ValueError(f"{what} must be [symbol, number] pairs of the run's symbols")
+        out.append((item[0], _number(item[1], f"{what} of {item[0]}")))
+    if unique and len({t for t, _ in out}) != len(out):
+        raise ValueError(f"{what} names a symbol twice")
+    return out
+
+
+def _parse_state(state: Any, tickers: Sequence[str]) -> dict:
+    """An end state checked, with its numbers as floats (ValueError if not)."""
+    if not isinstance(state, Mapping) or set(state) != _STATE_KEYS:
+        raise ValueError(f"an engine state has exactly the keys {', '.join(sorted(_STATE_KEYS))}")
+    version = state["version"]
+    if type(version) is not int or version != STATE_VERSION:
+        raise ValueError(f"engine state version {version!r} is not {STATE_VERSION}")
+    costs = state["costs"]
+    if not isinstance(costs, Mapping) or set(costs) != set(_COST_KEYS):
+        raise ValueError(f"an engine state's costs are exactly {', '.join(_COST_KEYS)}")
+    book = {
+        "cash": _number(state["cash"], "cash"),
+        "equity": _number(state["equity"], "equity"),
+        "positions": _pairs(state["positions"], "positions", tickers, unique=True),
+        "avg_costs": _pairs(state["avg_costs"], "avg_costs", tickers, unique=True),
+        "orders": _pairs(state["orders"], "orders", tickers, unique=False),
+        "strategy": state["strategy"],
+        "costs": {k: _number(costs[k], f"costs.{k}") for k in _COST_KEYS},
+        "closes": _pairs(state["closes"], "closes", tickers, unique=True),
+    }
+    if [t for t, _ in book["closes"]] != list(tickers):
+        raise ValueError("an engine state's closes name every symbol of the run, in its order")
+    if any(c <= 0 for _, c in book["closes"]):
+        raise ValueError("an engine state's closes are positive")
+    return book
+
+
+def _book_state(portfolio: Portfolio, orders: list[OrderEvent], strategy: BaseStrategy,
+                tickers: Sequence[str], closes: Mapping[str, float]) -> dict:
+    state = {
+        "version": STATE_VERSION,
+        "cash": float(portfolio.cash),
+        "equity": float(portfolio.equity_curve[-1]),
+        # Every symbol ever filled, in the order first filled; a closed
+        # position stays as 0.0 (the engine keeps it, and checks membership).
+        "positions": [[t, float(q)] for t, q in portfolio.positions.items()],
+        "avg_costs": [[t, float(c)] for t, c in portfolio.avg_costs.items()],
+        # Staged on the last bar, to fill on the next: a shadow run's intents.
+        "orders": [[o.ticker, float(o.quantity)] for o in orders],
+        "strategy": strategy.state(),
+        "costs": {"commission": float(portfolio.total_commission),
+                  "slippage": float(portfolio.total_slippage),
+                  "borrow": float(portfolio.total_borrow)},
+        # The last bar's closes: the units the shares are counted in.
+        "closes": [[t, float(closes[t])] for t in tickers],
+    }
+    _parse_state(state, tickers)
+    return state
+
+
+def restate_state(state: Mapping[str, Any], closes: Mapping[str, float]) -> dict:
+    """An end state in the units of a later snapshot.
+
+    A provider's prices are adjusted as of the day they are fetched: a split,
+    or a dividend in a total-return series, rescales every earlier close. A
+    book counted in one snapshot's units is restated in the next one's before
+    a run continues it on the next snapshot's prices. ``closes`` are the new
+    snapshot's closes for the bar the state ended on, one for each of the
+    state's symbols. Each position and staged order is scaled by the state's
+    close over the new close, and each cost basis by the new over the old,
+    so every holding keeps its value. Cash, equity and costs are money, so
+    they do not change."""
+    raw = state.get("closes") if isinstance(state, Mapping) else None
+    tickers = ([item[0] for item in raw if isinstance(item, (list, tuple)) and item and isinstance(item[0], str)]
+               if isinstance(raw, (list, tuple)) else [])
+    book = _parse_state(state, tickers)
+    if not isinstance(closes, Mapping) or set(closes) != set(tickers):
+        raise ValueError("closes must give one close for each of the state's symbols, and no others")
+    new = {t: _number(closes[t], f"the close of {t}") for t in tickers}
+    if any(c <= 0 for c in new.values()):
+        raise ValueError("closes must be positive")
+    old = dict(book["closes"])
+    return {
+        "version": STATE_VERSION,
+        "cash": book["cash"],
+        "equity": book["equity"],
+        "positions": [[t, q * (old[t] / new[t])] for t, q in book["positions"]],
+        "avg_costs": [[t, c * (new[t] / old[t])] for t, c in book["avg_costs"]],
+        "orders": [[t, q * (old[t] / new[t])] for t, q in book["orders"]],
+        "strategy": copy.deepcopy(book["strategy"]),
+        "costs": dict(book["costs"]),
+        "closes": [[t, new[t]] for t in tickers],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Event-Driven Backtester
 # ---------------------------------------------------------------------------
 
@@ -469,6 +615,9 @@ def run_event_backtest(
     full_returns: bool = False,
     risk_metrics: bool = False,
     cost_multiplier_centi: int = 100,
+    start_bar: int = 0,
+    start_state: Mapping[str, Any] | None = None,
+    end_state: bool = False,
 ) -> dict:
     """Run the event-driven backtester.
 
@@ -502,6 +651,25 @@ def run_event_backtest(
         multiplied by this many hundredths, a positive integer; 100, the
         default, leaves the model as it is, and 200 doubles every cost (the
         validation policy's cost stress).
+    start_bar : the first bar the run trades. The bars before it are history
+        only: the strategy sees their prices, but nothing fills and nothing
+        is marked. The result's series and statistics cover the bars traded.
+        0, the default, trades every bar.
+    start_state : the book to start from, an ``end_state`` this engine
+        returned (a JSON round trip keeps it exact), for the bar after the
+        one it ended on: ``start_bar`` is at least 1, and the state's closes
+        must be this ``price_data`` at ``start_bar - 1``. When the prices'
+        units have changed since (a split, or a dividend in a total-return
+        series), restate it first (``restate_state``). None, the default,
+        starts flat with ``initial_capital``, which ``total_return`` is
+        measured against either way.
+    end_state : also return ``end_state``, the book after the last bar as
+        JSON-ready data: cash, the equity mark, positions and cost bases,
+        the orders staged on the last bar (they fill on the next), the
+        strategy's own state, the costs so far and the last bar's closes.
+        Run on bar by bar from it, the engine gives exactly the returns and
+        the book of one run over all the bars.
+    With none of the last three, the result is what it has always been.
     """
     if (isinstance(cost_multiplier_centi, bool) or not isinstance(cost_multiplier_centi, int)
             or cost_multiplier_centi < 1):
@@ -558,11 +726,33 @@ def run_event_backtest(
     if len(lengths) != 1:
         raise ValueError("price_data must be date-aligned arrays of equal length")
     T = lengths.pop()
+    if (isinstance(start_bar, bool) or not isinstance(start_bar, int) or start_bar < 0
+            or (start_bar and start_bar >= T)):
+        raise ValueError("start_bar must be the index of a bar of price_data")
+    if end_state and T == 0:
+        raise ValueError("an end state needs at least one bar")
     strategy.prepare({t: price_data[t] for t in tickers})
     history: dict[str, list[float]] = {t: [] for t in tickers}
 
     # Pending orders (1-bar delay)
     pending_orders: list[OrderEvent] = []
+    if start_state is not None:
+        if start_bar < 1:
+            raise ValueError("a start state goes on from the bar before start_bar, so start_bar is at least 1")
+        book = _parse_state(start_state, tickers)
+        stale = [t for t, c in book["closes"] if c != float(price_data[t][start_bar - 1])]
+        if stale:
+            raise ValueError(f"the start state's closes are not these prices at bar {start_bar - 1} "
+                             f"({', '.join(stale)}): restate it in their units (restate_state)")
+        strategy.restore(book["strategy"])
+        portfolio.cash = book["cash"]
+        portfolio.equity_curve = [book["equity"]]
+        portfolio.positions = dict(book["positions"])
+        portfolio.avg_costs = dict(book["avg_costs"])
+        portfolio.total_commission = book["costs"]["commission"]
+        portfolio.total_slippage = book["costs"]["slippage"]
+        portfolio.total_borrow = book["costs"]["borrow"]
+        pending_orders = [OrderEvent(timestamp=start_bar - 1, ticker=t, quantity=q) for t, q in book["orders"]]
     exposure = {"max_position_share": 0.0, "equity_exhausted": False}
 
     def measure_exposure(prices: dict[str, float], equity: float) -> None:
@@ -572,8 +762,12 @@ def run_event_backtest(
         largest = max((abs(q) * prices.get(t, 0.0) for t, q in portfolio.positions.items()), default=0.0)
         exposure["max_position_share"] = max(exposure["max_position_share"], largest / equity)
 
+    for bar in range(start_bar):
+        for ticker in tickers:
+            history[ticker].append(float(price_data[ticker][bar]))
+
     # ── Main event loop ──
-    for bar in range(T):
+    for bar in range(start_bar, T):
         # Current prices for mark-to-market
         current_prices = {t: float(price_data[t][bar]) for t in tickers
                           if bar < len(price_data[t])}
@@ -783,7 +977,7 @@ def run_event_backtest(
             portfolio.total_commission + portfolio.total_slippage + portfolio.total_borrow, 2),
         "equity_curve": [round(float(e), 2) for e in equity_curve[-504:]],  # max 2yr daily
         "daily_returns": [round(float(r), 6) for r in returns_arr[-504:]],
-        "n_bars": T,
+        "n_bars": T - start_bar,
         "tickers": tickers,
     }
     if full_returns:
@@ -795,4 +989,7 @@ def run_event_backtest(
             "max_position_share": float(exposure["max_position_share"]),
             "equity_exhausted": bool(exposure["equity_exhausted"]),
         }
+    if end_state:
+        result["end_state"] = _book_state(portfolio, pending_orders, strategy, tickers,
+                                          {t: float(price_data[t][T - 1]) for t in tickers})
     return result

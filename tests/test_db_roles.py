@@ -543,10 +543,12 @@ def test_the_evaluator_cannot_reach_beyond_its_jobs(provisioned):
 
 
 # What the strategy runtime's worker loop touches: the schema revision, the
-# server's signing key, its heartbeat, its jobs and their audit events. Its
-# shadow runs' tables come with R7-3b, each added here on purpose.
+# server's signing key, its heartbeat, its jobs and their audit events, and
+# the shadow tables only it writes. What a shadow run reads comes with R7-3b-3,
+# each added here on purpose.
+SHADOW_TABLES = ("shadow_sessions", "shadow_orders")
 RUNTIME_TABLES = {"alembic_version", "server_signing_keys", "research_workers", "research_jobs", "audit_logs",
-                  "audit_chain_links"}
+                  "audit_chain_links", *SHADOW_TABLES}
 # The paper-trading tables a shadow run must never write: it records what a
 # strategy would have done, and never places, fills or books an order.
 PAPER_TRADING = ("trades", "positions", "paper_accounts", "order_security_records")
@@ -555,7 +557,8 @@ PAPER_TRADING = ("trades", "positions", "paper_accounts", "order_security_record
 def test_the_runtime_allow_list_is_a_subset_that_neither_trades_nor_queues_jobs():
     assert set(db_roles.RUNTIME_TABLE_PRIVILEGES) == RUNTIME_TABLES
     for table, privileges in db_roles.RUNTIME_TABLE_PRIVILEGES.items():
-        assert set(privileges) <= set(db_roles.APP_TABLE_PRIVILEGES[table]), table
+        if table not in SHADOW_TABLES:
+            assert set(privileges) <= set(db_roles.APP_TABLE_PRIVILEGES[table]), table
     assert not set(db_roles.RUNTIME_TABLE_PRIVILEGES) & TRADING_AND_IDENTITY
     assert set(db_roles.RUNTIME_TABLE_PRIVILEGES["research_jobs"]) == {"SELECT", "UPDATE"}
 
@@ -625,6 +628,69 @@ def test_the_runtime_cannot_trade_or_reach_beyond_its_jobs(provisioned):
                       *(s.format(app=roles.runtime, owner=roles.owner) for s in REFUSED)):
         with pytest.raises(errors.InsufficientPrivilege):
             runtime.execute(statement)
+
+
+def _a_start_past_its_parents(c: Cluster) -> None:
+    """A deployment start written with the foreign-key triggers off, so that a
+    role test needs no approved version behind it."""
+    su = c.connect()
+    su.execute("SET session_replication_role = replica")
+    su.execute("INSERT INTO strategy_deployments (id, user_id, strategy_version_id, seq, action, mode, approval_id,"
+               " approval_action, canary_eligible, canary_reasons, created_at) VALUES ('dep', 'u', 'v', 1, 'started',"
+               " 'shadow', 'a', 'approved', false, '[\"instruments_not_determined\"]', now())")
+    su.execute("SET session_replication_role = origin")
+
+
+SHADOW_SESSION = ("INSERT INTO shadow_sessions (id, deployment_id, user_id, strategy_version_id, deployment_action,"
+                  " seq, as_of, engine_version, end_state, dataset_ids, bars_sha256, job_id, deadline_at, late,"
+                  " execution_environment, fill_model, labels, created_at) VALUES ('s1', %s, 'u', 'v', 'started', 1,"
+                  " '2026-12-14', 'qs-event-engine-1', '{\"version\": 1}', '[\"ds\"]', repeat('a', 64), 'job',"
+                  " '2026-12-15 21:00+00', false, 'SIMULATION', 'next_bar_close', '[]', '2026-12-15 20:00+00')")
+SHADOW_ORDER = ("INSERT INTO shadow_orders (id, deployment_id, as_of, symbol, quantity, reference_close,"
+                " execution_environment, fill_model, created_at) VALUES ('o1', 'dep', '2026-12-14', 'AAPL', 10, 150.5,"
+                " 'SIMULATION', 'next_bar_close', now())")
+
+
+def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned):
+    """The strategy runtime records each shadow session and the orders it
+    intends, the API reads them, no other worker reaches them, and no role can
+    change or remove one. The runtime needs no privilege on the deployments
+    for the foreign key to check its session against them."""
+    for table in SHADOW_TABLES:
+        assert db_roles.RUNTIME_TABLE_PRIVILEGES[table] == ("SELECT", "INSERT"), table
+        assert db_roles.APP_TABLE_PRIVILEGES[table] == ("SELECT",), table
+        for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
+                           db_roles.AI_WORKER_TABLE_PRIVILEGES):
+            assert table not in allow_list, table
+    assert "strategy_deployments" not in db_roles.RUNTIME_TABLE_PRIVILEGES
+    _a_start_past_its_parents(provisioned)
+    roles = provisioned.roles
+    runtime = provisioned.connect(roles.runtime)
+    with pytest.raises(errors.ForeignKeyViolation):  # checked as the table's owner, not refused for privilege
+        runtime.execute(SHADOW_SESSION, ("no-such-deployment",))
+    runtime.execute(SHADOW_SESSION, ("dep",))
+    runtime.execute(SHADOW_ORDER)
+    assert runtime.execute("SELECT id, seq FROM shadow_sessions").fetchall() == [("s1", 1)]
+    app = provisioned.connect(roles.app)
+    assert app.execute("SELECT id FROM shadow_sessions").fetchall() == [("s1",)]
+    assert app.execute("SELECT symbol, quantity FROM shadow_orders").fetchall() == [("AAPL", 10.0)]
+    changes = [statement for table in SHADOW_TABLES for statement in (
+        f"UPDATE {table} SET created_at = created_at", f"DELETE FROM {table}", f"TRUNCATE {table}")]
+    for connection in (runtime, app):
+        for statement in changes:
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    for table in SHADOW_TABLES:
+        with pytest.raises(errors.InsufficientPrivilege):
+            app.execute(f"INSERT INTO {table} (id) VALUES ('x')")
+        for role in (roles.research_worker, roles.evaluator):
+            connection = provisioned.connect(role)
+            for statement in (f"SELECT 1 FROM {table}", f"INSERT INTO {table} (id) VALUES ('x')"):
+                with pytest.raises(errors.InsufficientPrivilege):
+                    connection.execute(statement)
+        with pytest.raises(errors.InsufficientPrivilege):
+            provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".{table}')
+    assert provisioned.connect().execute("SELECT count(*) FROM shadow_orders").fetchone() == (1,)
 
 
 def test_the_ai_allow_lists_keep_the_ai_worker_to_its_own_jobs():

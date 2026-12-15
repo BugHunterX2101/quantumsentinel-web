@@ -517,6 +517,8 @@ class StrategyDeployment(Base):
     __tablename__ = "strategy_deployments"
     __table_args__ = (
         UniqueConstraint("user_id", "strategy_version_id", "seq", name="uq_strategy_deployments_seq"),
+        # What a shadow session's foreign key reaches (migration 0026).
+        UniqueConstraint("id", "user_id", "strategy_version_id", "action", name="uq_strategy_deployments_session"),
         ForeignKeyConstraint(["user_id", "strategy_version_id"],
                              ["user_strategy_versions.user_id", "user_strategy_versions.version_id"],
                              name="fk_strategy_deployments_held_version"),
@@ -543,6 +545,88 @@ class StrategyDeployment(Base):
     canary_eligible = Column(Boolean, nullable=True)
     canary_reasons = Column(JSON, nullable=True)
     stop_reason = Column(String(32), nullable=True)  # owner_stopped | approval_withdrawn (stops only)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ShadowSession(Base):
+    """One session a shadow deployment ran (R7-3b): the book the engine ended
+    it with, which the next session continues.
+
+    The sessions of one deployment (its start row: ``deployment_action`` is
+    always 'started') are numbered from 1 with no gap, and each one after the
+    first follows the one before it, which is dated earlier
+    (``previous_as_of``), so a book is continued once and in date order.
+    ``end_state`` is the engine's JSON state, verbatim. ``late`` is whether
+    the row was written after ``deadline_at``, the close of the session that
+    fills its orders.
+
+    Append-only (migration 0026's triggers). The CHECKs on the chain, the
+    labels and the values live in the migration only.
+    """
+    __tablename__ = "shadow_sessions"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "seq", name="uq_shadow_sessions_seq"),
+        UniqueConstraint("deployment_id", "as_of", name="uq_shadow_sessions_as_of"),
+        UniqueConstraint("deployment_id", "seq", "as_of", name="uq_shadow_sessions_chain"),
+        ForeignKeyConstraint(["deployment_id", "user_id", "strategy_version_id", "deployment_action"],
+                             ["strategy_deployments.id", "strategy_deployments.user_id",
+                              "strategy_deployments.strategy_version_id", "strategy_deployments.action"],
+                             name="fk_shadow_sessions_deployment"),
+        ForeignKeyConstraint(["deployment_id", "follows", "previous_as_of"],
+                             ["shadow_sessions.deployment_id", "shadow_sessions.seq", "shadow_sessions.as_of"],
+                             name="fk_shadow_sessions_follows"),
+        Index("ix_shadow_sessions_user_id", "user_id"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    deployment_id = Column(String, nullable=False)
+    user_id = Column(String, nullable=False)
+    strategy_version_id = Column(String(80), nullable=False)
+    deployment_action = Column(String(16), nullable=False, default="started")
+    seq = Column(Integer, nullable=False)
+    follows = Column(Integer, nullable=True)
+    as_of = Column(Date, nullable=False)
+    previous_as_of = Column(Date, nullable=True)
+    engine_version = Column(String(32), nullable=False)
+    end_state = Column(JSON, nullable=False)
+    dataset_ids = Column(JSON, nullable=False)
+    bars_sha256 = Column(String(64), nullable=False)
+    job_id = Column(String, nullable=False)
+    deadline_at = Column(DateTime(timezone=True), nullable=False)
+    late = Column(Boolean, nullable=False)
+    execution_environment = Column(String(16), nullable=False, default="SIMULATION")
+    fill_model = Column(String(32), nullable=False, default="next_bar_close")
+    labels = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ShadowOrder(Base):
+    """An order a shadow session intends (R7-3b): at most one per deployment,
+    session and symbol. ``quantity`` is in shares (negative sells), sized at
+    ``reference_close``; the live quote seen when it was written is all three
+    ``quote_`` fields, or none when no quote could be had.
+
+    Append-only (migration 0026's triggers). The CHECKs on the values live in
+    the migration only.
+    """
+    __tablename__ = "shadow_orders"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "as_of", "symbol", name="uq_shadow_orders_intent"),
+        ForeignKeyConstraint(["deployment_id", "as_of"], ["shadow_sessions.deployment_id", "shadow_sessions.as_of"],
+                             name="fk_shadow_orders_session"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    deployment_id = Column(String, nullable=False)
+    as_of = Column(Date, nullable=False)
+    symbol = Column(String(20), nullable=False)
+    quantity = Column(Float, nullable=False)
+    reference_close = Column(Float, nullable=False)
+    quote_price = Column(Float, nullable=True)
+    quote_at = Column(DateTime(timezone=True), nullable=True)
+    quote_source = Column(String(32), nullable=True)
+    execution_environment = Column(String(16), nullable=False, default="SIMULATION")
+    fill_model = Column(String(32), nullable=False, default="next_bar_close")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

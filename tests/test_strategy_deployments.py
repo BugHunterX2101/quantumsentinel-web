@@ -407,7 +407,9 @@ def test_a_start_that_loses_its_number_to_another_approval_is_refused(client, db
 @pytest.mark.parametrize("statement", [
     "UPDATE strategy_deployments SET action = 'stopped'",
     "DELETE FROM strategy_deployments",
-    "TRUNCATE strategy_deployments",
+    # CASCADE: the shadow sessions reference it, so a plain TRUNCATE is refused
+    # before the trigger would see it.
+    "TRUNCATE strategy_deployments CASCADE",
 ])
 def test_deployments_cannot_be_changed_even_by_the_owner(client, db, market, monkeypatch, statement):
     user, _, approval = approved(client, db, monkeypatch)

@@ -919,7 +919,7 @@ Any request that queues a job may carry two optional headers:
 - [ ] Replace `reference` PQC backend with a reviewed liboqs/HSM adapter
 - [ ] Enable PostgreSQL with encrypted connections
 - [ ] Connect the application as `qs_app`, never as the PostgreSQL superuser: run `python -m backend.manage provision-roles` once (see [Database roles](#database-roles))
-- [ ] Size connection pools: (API processes + research workers + research evaluators) × (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`) must stay below PostgreSQL's `max_connections`
+- [ ] Size connection pools: (API processes + research workers + research evaluators + strategy runtimes) × (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`) must stay below PostgreSQL's `max_connections`
 - [ ] Configure Redis with AUTH password and AOF persistence
 - [ ] Set strict `CORS_ORIGINS` and `ALLOWED_HOSTS` — no wildcards in production
 - [ ] Place TLS 1.3 certificates at `deploy/tls/fullchain.pem` and `deploy/tls/privkey.pem`
@@ -971,7 +971,7 @@ Configuration defaults and production checks live in [`backend/config.py`](backe
 | `RESEARCH_PIPELINE_DAILY_JOBS` | No | Pipeline jobs one user may queue per UTC day, across all their research pipelines (default 100; `0` refuses every pipeline job) |
 | `RESEARCH_JOB_RETENTION_DAYS` | No | Finished jobs and their results are deleted after this many days (default 7) |
 | `RESEARCH_WORKER_POLL_SECONDS` | No | How often an idle worker checks the queue (default 1) |
-| `DATASET_ROOT` | No | Where dataset blobs are stored. The Docker image sets `/data/datasets`; production compose mounts the `datasets` volume there on the research worker (read-only on the research evaluator and the `backup` service). Default outside Docker: `data/datasets` in the repository |
+| `DATASET_ROOT` | No | Where dataset blobs are stored. The Docker image sets `/data/datasets`; production compose mounts the `datasets` volume there on the research worker and the strategy runtime (read-only on the research evaluator and the `backup` service). Default outside Docker: `data/datasets` in the repository |
 
 ---
 
@@ -991,13 +991,13 @@ PostgreSQL 16 or newer is the only supported database; any other `DATABASE_URL` 
   - an attempt already spent.
 
   The research evaluator must be running. Queueing is an audit event (`HOLDOUT_EVALUATION_QUEUED`), and so is the grade (`HOLDOUT_EVALUATION`, pass or fail only).
-- **Connection budget.** Every API process, research worker and research evaluator has its own pool: keep (processes) × (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`) below the server's `max_connections` (100 by default), leaving room for maintenance sessions. The default of 20 per process fits, for example, two API processes, one research worker and one research evaluator (80 connections).
+- **Connection budget.** Every API process, research worker, research evaluator and strategy runtime has its own pool: keep (processes) × (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`), plus the AI worker's 8, below the server's `max_connections` (100 by default, of which PostgreSQL keeps 3 for superusers), leaving room for maintenance sessions. Production compose uses the default of 20 for two API processes, the research worker and the research evaluator, and 5 for the strategy runtime, whose worker loop runs on one connection at a time: 93 connections in all.
 - **Large tables.** The indexes added by migration `0002` are created `IF NOT EXISTS`; on a large `trades` or `audit_logs` table, build them first with `CREATE INDEX CONCURRENTLY` under the same names to avoid blocking writes during the upgrade.
 - **Connection poolers.** Each session is configured when it connects (UTC, statement/lock/idle timeouts) and the order sweeper uses a session-level advisory lock, so a PgBouncer in front of the database must use session pooling, not transaction pooling.
 
 ### Database roles
 
-Connected as the superuser that the `postgres` image creates from `POSTGRES_USER`, the application bypasses every grant, row-level security policy and trigger, and any SQL it runs can drop the schema, read server files or run programs on the database host (`COPY ... TO PROGRAM`). [`backend/db_roles.py`](backend/db_roles.py) defines seven roles instead:
+Connected as the superuser that the `postgres` image creates from `POSTGRES_USER`, the application bypasses every grant, row-level security policy and trigger, and any SQL it runs can drop the schema, read server files or run programs on the database host (`COPY ... TO PROGRAM`). [`backend/db_roles.py`](backend/db_roles.py) defines eight roles instead:
 
 | Role | Login | Privileges |
 |---|---|---|
@@ -1006,16 +1006,17 @@ Connected as the superuser that the `postgres` image creates from `POSTGRES_USER
 | `qs_app` | Yes | The API (and the research worker it embeds, outside Docker production): exactly the table privileges in `APP_TABLE_PRIVILEGES` (`SELECT` only on `alembic_version`). No DDL or `TRUNCATE`; it cannot change roles, ownership or triggers |
 | `qs_research_worker` | Yes | A research worker run as its own service: exactly `WORKER_TABLE_PRIVILEGES`. That covers the job queue, research results, the server signing key, backtest history (insert only) and the audit trail (read and append only). It has nothing on users, accounts, orders, positions, API keys, user keys, refresh tokens or webhooks |
 | `qs_evaluator` | Yes | The research evaluator, which grades strategies on their sealed holdout: exactly `EVALUATOR_TABLE_PRIVILEGES`. It reads and updates jobs (to claim and finish its own) but cannot queue or delete one, registers its heartbeat and the server signing key, and reads and appends to the audit trail. It reads what it grades: the verdict and its manifest, the evaluation, the strategy version and the holdout start. It is the only role that writes `holdout_attempts` and `holdout_evaluations`. It reaches no user, account, order or key table, and writes no strategy, dataset, trial or verdict |
+| `qs_runtime` | Yes | The strategy runtime, which will run approved strategy versions in shadow (R7-3b): exactly `RUNTIME_TABLE_PRIVILEGES`. Today that is only what its worker loop uses: it reads and updates jobs (to claim and finish its own) but cannot queue or delete one, registers its heartbeat and the server signing key, and reads and appends to the audit trail. The tables a shadow run reads and writes are granted with the code that uses them. It holds no privilege on any trading table (`trades`, `positions`, `paper_accounts`, `order_security_records`), so the database refuses any order it might place, and it reaches no user, key, approval, deployment or research table |
 | `qs_ai_worker` | Yes | The AI tier (see [AI tier](#ai-tier)): exactly `AI_WORKER_TABLE_PRIVILEGES` in the AI schema, and no privilege at all on the application schema, not even `USAGE`. It reads the feature flags, claims, finishes and purges AI jobs but cannot queue one, and keeps its own heartbeat. It records harvested papers in the document registry and moves the harvest cursors and rate slots, but cannot delete any of them. It reaches no job queue, worker registry, audit trail, key, user or trading table of the trusted tier. Its role carries a connection limit of 8 and its statement (30 s), lock (10 s) and idle-in-transaction (60 s) timeouts |
 | `qs_backup` | Yes | `pg_read_all_data`, for `pg_dump` |
 
 The AI tier's tables live in a schema of their own, `ai`, beside `public`, also owned by `qs_owner`. Only `qs_app` and `qs_ai_worker` hold `USAGE` on it; `qs_app` holds `APP_AI_TABLE_PRIVILEGES` there: it sets flags, queues AI jobs and reads the document registry and the harvest cursors, and never claims or finishes a job or writes a document or a cursor. No login role may run a routine of either schema.
 
-The privilege maps are allow-lists. A table `APP_TABLE_PRIVILEGES` does not name gets no privilege, and the test suite fails until the table is listed; a table `WORKER_TABLE_PRIVILEGES` or `EVALUATOR_TABLE_PRIVILEGES` does not name is out of that role's reach. Tests run every kind of research job through a worker connected as `qs_research_worker`, and a holdout grade through an evaluator connected as `qs_evaluator`, and check that every other table and every privileged statement is refused to each. Grants are reapplied after every migration that changes the schema revision.
+The privilege maps are allow-lists. A table `APP_TABLE_PRIVILEGES` does not name gets no privilege, and the test suite fails until the table is listed; a table `WORKER_TABLE_PRIVILEGES`, `EVALUATOR_TABLE_PRIVILEGES` or `RUNTIME_TABLE_PRIVILEGES` does not name is out of that role's reach. Tests run every kind of research job through a worker connected as `qs_research_worker`, a holdout grade through an evaluator connected as `qs_evaluator`, and a strategy runtime job through a worker connected as `qs_runtime`, and check that every other table and every privileged statement is refused to each. Grants are reapplied after every migration that changes the schema revision.
 
 To move a deployment over:
 
-1. As the superuser (`DATABASE_URL` naming it), with `DB_APP_PASSWORD`, `DB_RESEARCH_WORKER_PASSWORD`, `DB_EVALUATOR_PASSWORD`, `DB_AI_WORKER_PASSWORD`, `DB_MIGRATOR_PASSWORD` and `DB_BACKUP_PASSWORD` set, run `python -m backend.manage provision-roles`. It migrates the schema to the latest revision first, then creates the roles and hands them both schemas in one transaction. Only SCRAM verifiers reach the server, so no password appears in its logs. It can run while the application serves requests. Changing a table's owner needs the table's exclusive lock, and taking those one at a time deadlocked with order traffic in a rehearsal (provisioning held `positions` and waited for `users`, while an order held `users` and waited for `positions`). So the command takes every lock it needs in one `LOCK ... NOWAIT`. If any table is in use, it lets go of everything and tries again moments later; queries wait at most a moment. If the tables stay busy for 10 s, it exits 1 without changing anything. It is safe to run again, and a second run takes no table locks.
+1. As the superuser (`DATABASE_URL` naming it), with `DB_APP_PASSWORD`, `DB_RESEARCH_WORKER_PASSWORD`, `DB_EVALUATOR_PASSWORD`, `DB_RUNTIME_PASSWORD`, `DB_AI_WORKER_PASSWORD`, `DB_MIGRATOR_PASSWORD` and `DB_BACKUP_PASSWORD` set, run `python -m backend.manage provision-roles`. It migrates the schema to the latest revision first, then creates the roles and hands them both schemas in one transaction. Only SCRAM verifiers reach the server, so no password appears in its logs. It can run while the application serves requests. Changing a table's owner needs the table's exclusive lock, and taking those one at a time deadlocked with order traffic in a rehearsal (provisioning held `positions` and waited for `users`, while an order held `users` and waited for `positions`). So the command takes every lock it needs in one `LOCK ... NOWAIT`. If any table is in use, it lets go of everything and tries again moments later; queries wait at most a moment. If the tables stay busy for 10 s, it exits 1 without changing anything. It is safe to run again, and a second run takes no table locks.
 2. Point `DATABASE_URL` for the API and workers at `qs_app`. With `DB_MIGRATE_ON_STARTUP=true` they start normally while the schema is current, and refuse to start if a migration is pending.
 3. Run each release's migrations as `qs_migrator`: `DATABASE_URL=<qs_migrator URL> python -m backend.manage migrate`.
 4. Take backups as `qs_backup`: `pg_dump -U qs_backup`. A dump made this way records `qs_owner` as the owner of everything; create the roles before restoring it, or restore with `--no-owner`. A dump holds only dataset metadata, so back up the blobs under `DATASET_ROOT` too, after each dump (see [Backups](#backups)).
@@ -1028,16 +1029,17 @@ Running `provision-roles` again restores the intended role attributes, membershi
 - The `research-worker` service runs research jobs as `qs_research_worker`, limited to 1 CPU and 1 GB. Run more with `--scale research-worker=N`.
 - The worker holds only the secrets it uses (`QS_PROCESS_ROLE=research-worker`): its database URL and the server signing key. The API's other secrets, and their `*_FILE` forms, are blanked for it. Its job processes start with no secret at all.
 - The `research-evaluator` service (`QS_PROCESS_ROLE=research-evaluator`) runs only the jobs that grade a strategy on its sealed holdout, as `qs_evaluator`, limited to 1 CPU and 1 GB. It holds the same secrets as the worker, sits only on the `data` network, so it cannot reach the internet, and mounts the `datasets` volume read-only. Research workers never claim its jobs, and it claims no other job.
+- The `strategy-runtime` service (`QS_PROCESS_ROLE=strategy-runtime`) will run approved strategy versions in shadow (R7-3b), as `qs_runtime`, limited to 1 CPU and 1 GB; no job kind runs there yet. It holds the same secrets as the worker, joins `data` and `edge` for the live market data a shadow session needs, and mounts the `datasets` volume read-write, to store the snapshots it uses. Research workers and the evaluator never claim its jobs, and it claims no other job.
 - The `ai-worker` service runs the AI tier's jobs as `qs_ai_worker` (see [AI tier](#ai-tier)), limited to 1 CPU and 1.5 GB. It loads no env file: its environment is its own database URL, its process role and the proxy, nothing else.
 - The `smokescreen` service is the AI tier's only way to the internet: [Stripe's smokescreen](https://github.com/stripe/smokescreen) `v0.1.0`, built from source at a pinned commit ([`deploy/smokescreen`](deploy/smokescreen)).
-- A one-off `migrate` service applies migrations as `qs_migrator`; the API, the workers and the evaluator start only once it has succeeded.
+- A one-off `migrate` service applies migrations as `qs_migrator`; the API, the workers, the evaluator and the strategy runtime start only once it has succeeded.
 - The `backup` service, under its own profile, dumps as `qs_backup` every 6 hours and then copies the new dataset blobs (see [Backups](#backups)).
 - A `provision` service, under its own profile, runs `provision-roles` as the superuser.
 - Only `postgres` and `provision` receive the superuser's password. Every service that loads `.env.production` blanks every database password variable, so that file cannot leak one into the API or the worker.
-- `redis` and the research evaluator are only on the `data` network, which has no route out. So the database cannot reach the internet, and nginx (only on `edge`) cannot reach the database. The API and the research worker join both networks, because they need the internet for market data.
+- `redis` and the research evaluator are only on the `data` network, which has no route out. So the database cannot reach the internet, and nginx (only on `edge`) cannot reach the database. The API, the research worker and the strategy runtime join both networks, because they need the internet for market data.
 - The AI worker shares no network with the API, redis, nginx or the research services. It reaches `postgres` on `ai_db` and smokescreen on `ai_egress`, and neither network has a route out; `postgres` joins `data` and `ai_db`. Only smokescreen also joins `ai_out`, a network with a route to the internet.
 
-To move an existing Docker deployment over, add `DB_APP_PASSWORD`, `DB_RESEARCH_WORKER_PASSWORD`, `DB_EVALUATOR_PASSWORD`, `DB_AI_WORKER_PASSWORD`, `DB_MIGRATOR_PASSWORD` and `DB_BACKUP_PASSWORD` to `.env.production`, then run, in this order:
+To move an existing Docker deployment over, add `DB_APP_PASSWORD`, `DB_RESEARCH_WORKER_PASSWORD`, `DB_EVALUATOR_PASSWORD`, `DB_RUNTIME_PASSWORD`, `DB_AI_WORKER_PASSWORD`, `DB_MIGRATOR_PASSWORD` and `DB_BACKUP_PASSWORD` to `.env.production`, then run, in this order:
 
 ```bash
 docker compose -f docker-compose.production.yml --env-file .env.production --profile provision run --rm provision
@@ -1054,16 +1056,18 @@ The same holds for `qs_evaluator`: a deployment provisioned before it existed ad
 
 Upgrading to migration `0012` (the AI tier) takes the same two commands, `provision` first, after `DB_AI_WORKER_PASSWORD` is added to `.env.production`. `qs_owner` may not create schemas, so `provision` (as the superuser) creates the `ai` schema and `qs_ai_worker`; `migrate` then fills the schema as `qs_owner`. Without the variable Compose refuses to start. Run `up` before `provision` and `migrate` stops with `schema ai does not exist and qs_owner may not create it: run python -m backend.manage provision-roles ...`, so the new API never starts; running `provision` and then `up` restores it.
 
+The same holds for `qs_runtime`: a deployment provisioned before it existed adds `DB_RUNTIME_PASSWORD` to `.env.production` and runs the same two commands, `provision` first. Until then Compose refuses to start, or, with the variable set but before `provision`, the `strategy-runtime` service retries its login every 2 s; no other job waits on it, since no job kind runs there yet.
+
 The CI job `deploy-compose` checks this end to end on every push. It deploys the stack with Docker and writes data as the superuser. It then provisions while the API runs and brings the stack up again. It checks eight things:
 
-- only `qs_app`, `qs_research_worker` and `qs_evaluator` sessions reach the database, and none of the API, the worker, the evaluator and `migrate` holds the superuser password;
-- the earlier data is intact, and research jobs run in the `research-worker` container, none in the evaluator, whose heartbeat records its role;
-- the worker and the evaluator hold none of the API's secrets, and the worker's live job process has no database URL or key in its environment;
-- nginx cannot resolve `postgres`, and neither `postgres` nor the evaluator can reach the internet, while the API and the worker can;
-- the evaluator reads a dataset blob the worker stored but cannot write the `datasets` volume;
+- only `qs_app`, `qs_research_worker`, `qs_evaluator` and `qs_runtime` sessions reach the database, and none of the API, the worker, the evaluator, the strategy runtime and `migrate` holds the superuser password;
+- the earlier data is intact, and research jobs run in the `research-worker` container, none in the evaluator or the strategy runtime, whose heartbeats record their roles;
+- the worker, the evaluator and the strategy runtime hold none of the API's secrets, and the worker's live job process has no database URL or key in its environment;
+- nginx cannot resolve `postgres`, and neither `postgres` nor the evaluator can reach the internet, while the API, the worker and the strategy runtime can;
+- the evaluator reads a dataset blob the worker stored but cannot write the `datasets` volume; the strategy runtime reads it and can write the volume;
 - the backup is a full dump made as `qs_backup`, and it holds a dataset blob the worker stored, which verifies against its hash, but not a blob the worker was still writing;
 - after the `datasets` volume is deleted, `restore-datasets` brings that blob back, and the worker reads it and can write into every restored directory;
-- the API, the worker and the evaluator restart as their own roles.
+- the API, the worker, the evaluator and the strategy runtime restart as their own roles.
 
 It also deploys a fresh install the same way (`provision`, then `up`), starting the `backup` service before the worker, and checks that the worker can still store a blob.
 

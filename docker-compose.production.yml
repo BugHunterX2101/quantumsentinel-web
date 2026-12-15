@@ -2,6 +2,7 @@
 # Database credentials (backend/db_roles.py). The API connects as qs_app,
 # research jobs run in the `research-worker` service as qs_research_worker,
 # holdout grading runs in the `research-evaluator` service as qs_evaluator,
+# the strategy runtime runs in the `strategy-runtime` service as qs_runtime,
 # AI jobs run in the `ai-worker` service as qs_ai_worker,
 # migrations run as qs_migrator in the one-off `migrate` service, backups run
 # as qs_backup, and only `postgres` and `provision` see the bootstrap
@@ -12,8 +13,9 @@
 #
 # Networks: postgres and redis sit only on `data`, which has no route out, so
 # the database cannot reach the internet and nginx cannot reach the database.
-# The API and the research worker also join `edge` for market data; the
-# research evaluator stays on `data` alone, with no route to the internet.
+# The API, the research worker and the strategy runtime also join `edge` for
+# market data; the research evaluator stays on `data` alone, with no route to
+# the internet.
 # The AI worker is on neither: it reaches postgres on `ai_db` and the
 # smokescreen egress proxy on `ai_egress`, both with no route out, and only
 # smokescreen joins `ai_out`, the AI tier's way to the internet.
@@ -38,11 +40,13 @@ x-no-db-passwords: &no-db-passwords
   DB_APP_PASSWORD: ""
   DB_RESEARCH_WORKER_PASSWORD: ""
   DB_EVALUATOR_PASSWORD: ""
+  DB_RUNTIME_PASSWORD: ""
   DB_AI_WORKER_PASSWORD: ""
   DB_MIGRATOR_PASSWORD: ""
   DB_BACKUP_PASSWORD: ""
 
-# The API's own secrets, which a research worker or evaluator never uses. Each is blanked
+# The API's own secrets, which a research worker, the evaluator or the strategy
+# runtime never uses. Each is blanked
 # along with its *_FILE form, which backend/config.py reads in its place.
 x-no-api-secrets: &no-api-secrets
   JWT_PRIVATE_KEY: ""
@@ -119,6 +123,7 @@ services:
       DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Set DB_APP_PASSWORD}
       DB_RESEARCH_WORKER_PASSWORD: ${DB_RESEARCH_WORKER_PASSWORD:?Set DB_RESEARCH_WORKER_PASSWORD}
       DB_EVALUATOR_PASSWORD: ${DB_EVALUATOR_PASSWORD:?Set DB_EVALUATOR_PASSWORD}
+      DB_RUNTIME_PASSWORD: ${DB_RUNTIME_PASSWORD:?Set DB_RUNTIME_PASSWORD}
       DB_AI_WORKER_PASSWORD: ${DB_AI_WORKER_PASSWORD:?Set DB_AI_WORKER_PASSWORD}
       DB_MIGRATOR_PASSWORD: ${DB_MIGRATOR_PASSWORD:?Set DB_MIGRATOR_PASSWORD}
       DB_BACKUP_PASSWORD: ${DB_BACKUP_PASSWORD:?Set DB_BACKUP_PASSWORD}
@@ -128,7 +133,8 @@ services:
         condition: service_healthy
 
   # Applies pending schema migrations as qs_migrator and exits; the API, the
-  # research worker and the research evaluator start only once it has succeeded.
+  # research worker, the research evaluator and the strategy runtime start only
+  # once it has succeeded.
   migrate:
     <<: *app
     restart: "no"
@@ -227,6 +233,39 @@ services:
     volumes:
       - datasets:/data/datasets:ro
     networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 1g
+    cpus: "1.0"
+
+  # Will run approved strategy versions in shadow (R7-3b), as qs_runtime: it
+  # claims and finishes only the strategy runtime's jobs and writes the audit
+  # trail. It can neither queue nor delete a job, and it holds no privilege on
+  # any user, account, order, position or key table, so the database refuses
+  # any order it might place. No job kind runs here yet. It joins `edge` for
+  # the live market data a shadow session needs, and stores the snapshots it
+  # uses in the datasets volume. Research workers and the evaluator never
+  # claim its jobs, and it claims no other job (backend/services/research_jobs.py).
+  strategy-runtime:
+    <<: *app
+    restart: unless-stopped
+    command: ["python", "-m", "backend.worker"]
+    environment:
+      <<: [*no-db-passwords, *no-api-secrets]
+      ENVIRONMENT: production
+      QS_PROCESS_ROLE: strategy-runtime
+      # Its worker loop runs on one connection at a time; 5 leaves room for
+      # the shadow runs and keeps the stack's pools within PostgreSQL's 97
+      # non-superuser connections (2 API x 20 + worker 20 + evaluator 20 +
+      # runtime 5 + AI worker 8 = 93).
+      DB_POOL_SIZE: "5"
+      DATABASE_URL: postgresql+psycopg://qs_runtime:${DB_RUNTIME_PASSWORD:?Set DB_RUNTIME_PASSWORD}@postgres:5432/quantumsentinel
+    volumes:
+      - datasets:/data/datasets
+    networks: [data, edge]
     depends_on:
       postgres:
         condition: service_healthy
@@ -339,7 +378,8 @@ services:
 
   # One-off, under its own profile: copies the dataset blobs the datasets
   # volume lacks back from the backup. It runs as the image's app user, so the
-  # research worker can still write into the directories it creates.
+  # research worker and the strategy runtime can still write into the
+  # directories it creates.
   restore-datasets:
     build: *build
     image: quantumsentinel-web:production

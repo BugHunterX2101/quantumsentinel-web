@@ -5,7 +5,7 @@ Connected as the cluster's bootstrap superuser (the role POSTGRES_USER
 creates), the application bypasses every grant, row-level security policy and
 trigger, and any SQL it runs can drop the schema, read server files or start
 programs (COPY ... TO PROGRAM). ``python -m backend.manage provision-roles``,
-run as that superuser, hands the schema to seven roles:
+run as that superuser, hands the schema to eight roles:
 
     qs_owner            NOLOGIN. Owns the schema and every object in it.
     qs_migrator         LOGIN, a NOINHERIT member of qs_owner: it holds no
@@ -23,6 +23,10 @@ run as that superuser, hands the schema to seven roles:
     qs_evaluator        LOGIN. The research evaluator (QS_PROCESS_ROLE
                         research-evaluator), which grades strategies on the
                         holdout: exactly EVALUATOR_TABLE_PRIVILEGES.
+    qs_runtime          LOGIN. The strategy runtime (QS_PROCESS_ROLE
+                        strategy-runtime), which will run approved strategy
+                        versions in shadow: exactly RUNTIME_TABLE_PRIVILEGES,
+                        and no privilege on any trading table.
     qs_ai_worker        LOGIN. The AI tier (backend/ai): exactly
                         AI_WORKER_TABLE_PRIVILEGES in the AI schema, and no
                         privilege at all, not even USAGE, on the application
@@ -40,8 +44,8 @@ holds APP_AI_TABLE_PRIVILEGES there.
 The privilege maps are allow-lists. A table missing from
 APP_TABLE_PRIVILEGES gets no privilege at all, and tests/test_db_roles.py
 fails until it is listed, so a new table is deny-by-default; one missing from
-WORKER_TABLE_PRIVILEGES or EVALUATOR_TABLE_PRIVILEGES is simply out of that
-role's reach.
+WORKER_TABLE_PRIVILEGES, EVALUATOR_TABLE_PRIVILEGES or
+RUNTIME_TABLE_PRIVILEGES is simply out of that role's reach.
 ``database.migrate`` reapplies the grants after every migration that changes
 the schema revision.
 
@@ -228,6 +232,27 @@ EVALUATOR_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "user_strategy_versions": ("SELECT",),
 }
 
+# The strategy runtime's privileges: the worker loop (backend/worker.py) as
+# QS_PROCESS_ROLE strategy-runtime, which claims only the runtime tier's job
+# kinds and does no housekeeping. Only what that loop uses: the tables a
+# shadow run reads and writes are added with the code that reads and writes
+# them (R7-3b). It holds no privilege on trades, positions, paper_accounts or
+# order_security_records, so the database refuses any order it might place.
+RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
+    # The worker waits at startup until the schema is at its code's revision.
+    "alembic_version": ("SELECT",),
+    # Signed audit events for finished jobs; the chain is append-only here.
+    "audit_chain_links": ("SELECT", "INSERT"),
+    "audit_logs": ("SELECT", "INSERT"),
+    # Claim, lease, finish and release its own jobs. It never enqueues a job
+    # (the API's scheduler does) or deletes one (the research worker purges).
+    "research_jobs": ("SELECT", "UPDATE"),
+    # Its heartbeat row, removed when it stops.
+    "research_workers": DML,
+    # The worker registers the server key it signs audit events with.
+    "server_signing_keys": ("SELECT", "INSERT"),
+}
+
 # The AI tier's tables, in the AI schema (migration 0012). The AI worker runs
 # no audit, signing or trading code: it reads the feature flags, claims and
 # finishes its own jobs and keeps its heartbeat row (backend/ai/queue.py).
@@ -326,17 +351,22 @@ class Roles:
         return f"{self.prefix}_evaluator"
 
     @property
+    def runtime(self) -> str:
+        return f"{self.prefix}_runtime"
+
+    @property
     def ai_worker(self) -> str:
         return f"{self.prefix}_ai_worker"
 
     @property
     def logins(self) -> tuple[str, ...]:
-        return (self.migrator, self.app, self.research_worker, self.evaluator, self.ai_worker, self.backup)
+        return (self.migrator, self.app, self.research_worker, self.evaluator, self.runtime, self.ai_worker,
+                self.backup)
 
     def table_privileges(self) -> tuple[tuple[str, dict[str, tuple[str, ...]]], ...]:
         """Each role that holds table privileges in the application schema, with its allow-list."""
         return ((self.app, APP_TABLE_PRIVILEGES), (self.research_worker, WORKER_TABLE_PRIVILEGES),
-                (self.evaluator, EVALUATOR_TABLE_PRIVILEGES))
+                (self.evaluator, EVALUATOR_TABLE_PRIVILEGES), (self.runtime, RUNTIME_TABLE_PRIVILEGES))
 
     def ai_table_privileges(self) -> tuple[tuple[str, dict[str, tuple[str, ...]]], ...]:
         """Each role that holds table privileges in the AI schema, with its allow-list."""
@@ -477,7 +507,8 @@ def _provision_attempt(conn: Connection, roles: Roles, passwords: dict[str, str]
     # schema to resolve it at all (without it current_schema() is NULL). The
     # AI worker holds none there, so nothing in it (tables, routines, types)
     # is within its reach.
-    for name, users in ((schema, (roles.app, roles.research_worker, roles.evaluator, roles.migrator)),
+    for name, users in ((schema, (roles.app, roles.research_worker, roles.evaluator, roles.runtime,
+                                  roles.migrator)),
                         (ai, (roles.app, roles.ai_worker))):
         conn.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC, {}").format(sql.Identifier(name), logins))
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
@@ -546,8 +577,8 @@ def _grant_exactly(conn: Connection, schema: str, roles: Roles, present: set[str
 def _ensure_roles(conn: Connection, roles: Roles, passwords: dict[str, str]) -> list[str]:
     created = []
     for role, login in ((roles.owner, False), (roles.migrator, True), (roles.app, True),
-                        (roles.research_worker, True), (roles.evaluator, True), (roles.ai_worker, True),
-                        (roles.backup, True)):
+                        (roles.research_worker, True), (roles.evaluator, True), (roles.runtime, True),
+                        (roles.ai_worker, True), (roles.backup, True)):
         name = sql.Identifier(role)
         exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
         if not exists:

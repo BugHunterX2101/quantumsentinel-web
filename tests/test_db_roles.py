@@ -120,6 +120,8 @@ def assert_exactly_provisioned(c: Cluster) -> None:
         name: set(db_roles.WORKER_TABLE_PRIVILEGES.get(name, ())) for name in tables}
     assert table_privileges(su, c.schema, roles.evaluator) == {
         name: set(db_roles.EVALUATOR_TABLE_PRIVILEGES.get(name, ())) for name in tables}
+    assert table_privileges(su, c.schema, roles.runtime) == {
+        name: set(db_roles.RUNTIME_TABLE_PRIVILEGES.get(name, ())) for name in tables}
     assert table_privileges(su, c.schema, roles.backup) == {name: {"SELECT"} for name in tables}
     for role in (roles.migrator, roles.ai_worker, "public"):
         assert table_privileges(su, c.schema, role) == {name: set() for name in tables}, role
@@ -131,7 +133,7 @@ def assert_exactly_provisioned(c: Cluster) -> None:
     assert table_privileges(su, ai, roles.ai_worker) == {
         name: set(privileges) for name, privileges in db_roles.AI_WORKER_TABLE_PRIVILEGES.items()}
     assert table_privileges(su, ai, roles.backup) == {name: {"SELECT"} for name in ai_tables}
-    for role in (roles.migrator, roles.research_worker, roles.evaluator, "public"):
+    for role in (roles.migrator, roles.research_worker, roles.evaluator, roles.runtime, "public"):
         assert table_privileges(su, ai, role) == {name: set() for name in ai_tables}, role
 
     def schema_privileges(schema):
@@ -142,12 +144,12 @@ def assert_exactly_provisioned(c: Cluster) -> None:
     # The backup role's USAGE comes from pg_read_all_data.
     assert schema_privileges(c.schema) == {
         roles.migrator: (True, False), roles.app: (True, False), roles.research_worker: (True, False),
-        roles.evaluator: (True, False), roles.ai_worker: (False, False), roles.backup: (True, False),
-        "public": (False, False)}
+        roles.evaluator: (True, False), roles.runtime: (True, False), roles.ai_worker: (False, False),
+        roles.backup: (True, False), "public": (False, False)}
     assert schema_privileges(ai) == {
         roles.migrator: (False, False), roles.app: (True, False), roles.research_worker: (False, False),
-        roles.evaluator: (False, False), roles.ai_worker: (True, False), roles.backup: (True, False),
-        "public": (False, False)}
+        roles.evaluator: (False, False), roles.runtime: (False, False), roles.ai_worker: (True, False),
+        roles.backup: (True, False), "public": (False, False)}
     for schema in (c.schema, ai):
         assert su.execute(
             "SELECT count(*) FROM pg_class c WHERE c.relnamespace = %s::regnamespace"
@@ -175,7 +177,8 @@ def assert_exactly_provisioned(c: Cluster) -> None:
         ([roles.owner, *roles.logins],))}
     assert attributes == {roles.owner: (False, False, False), roles.migrator: (False, True, False),
                           roles.app: (False, True, True), roles.research_worker: (False, True, True),
-                          roles.evaluator: (False, True, True), roles.ai_worker: (False, True, True),
+                          roles.evaluator: (False, True, True), roles.runtime: (False, True, True),
+                          roles.ai_worker: (False, True, True),
                           roles.backup: (False, True, True)}
     names = [roles.owner, *roles.logins]
     memberships = su.execute(
@@ -407,11 +410,11 @@ def test_only_the_app_records_a_click_on_a_proposal_and_no_role_changes_one(prov
 
 def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
     """A person approves a strategy version through the API only: the app may
-    add approvals and withdrawals, and no worker (research, evaluator or AI)
-    can read or write them."""
+    add approvals and withdrawals, and no worker (research, evaluator,
+    strategy runtime or AI) can read or write them."""
     assert db_roles.APP_TABLE_PRIVILEGES["strategy_approvals"] == ("SELECT", "INSERT")
     for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
-                       db_roles.AI_WORKER_TABLE_PRIVILEGES):
+                       db_roles.RUNTIME_TABLE_PRIVILEGES, db_roles.AI_WORKER_TABLE_PRIVILEGES):
         assert "strategy_approvals" not in allow_list
     roles = provisioned.roles
     app = provisioned.connect(roles.app)
@@ -420,7 +423,7 @@ def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
                       "TRUNCATE strategy_approvals"):
         with pytest.raises(errors.InsufficientPrivilege):
             app.execute(statement)
-    for role in (roles.research_worker, roles.evaluator):
+    for role in (roles.research_worker, roles.evaluator, roles.runtime):
         connection = provisioned.connect(role)
         for statement in ("SELECT 1 FROM strategy_approvals", "INSERT INTO strategy_approvals (id) VALUES ('x')"):
             with pytest.raises(errors.InsufficientPrivilege):
@@ -431,11 +434,12 @@ def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
 
 def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
     """A person starts and stops a shadow deployment through the API only:
-    the app may add starts and stops, and no worker (research, evaluator or
-    AI) can read or write them. The runtime tier's role comes with R7-3a."""
+    the app may add starts and stops, and no worker (research, evaluator,
+    strategy runtime or AI) can write them. The strategy runtime cannot read
+    them yet either: that comes with its shadow runs (R7-3b)."""
     assert db_roles.APP_TABLE_PRIVILEGES["strategy_deployments"] == ("SELECT", "INSERT")
     for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
-                       db_roles.AI_WORKER_TABLE_PRIVILEGES):
+                       db_roles.RUNTIME_TABLE_PRIVILEGES, db_roles.AI_WORKER_TABLE_PRIVILEGES):
         assert "strategy_deployments" not in allow_list
     roles = provisioned.roles
     app = provisioned.connect(roles.app)
@@ -444,7 +448,7 @@ def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
                       "TRUNCATE strategy_deployments"):
         with pytest.raises(errors.InsufficientPrivilege):
             app.execute(statement)
-    for role in (roles.research_worker, roles.evaluator):
+    for role in (roles.research_worker, roles.evaluator, roles.runtime):
         connection = provisioned.connect(role)
         for statement in ("SELECT 1 FROM strategy_deployments", "INSERT INTO strategy_deployments (id) VALUES ('x')"):
             with pytest.raises(errors.InsufficientPrivilege):
@@ -538,6 +542,91 @@ def test_the_evaluator_cannot_reach_beyond_its_jobs(provisioned):
             evaluator.execute(statement)
 
 
+# What the strategy runtime's worker loop touches: the schema revision, the
+# server's signing key, its heartbeat, its jobs and their audit events. Its
+# shadow runs' tables come with R7-3b, each added here on purpose.
+RUNTIME_TABLES = {"alembic_version", "server_signing_keys", "research_workers", "research_jobs", "audit_logs",
+                  "audit_chain_links"}
+# The paper-trading tables a shadow run must never write: it records what a
+# strategy would have done, and never places, fills or books an order.
+PAPER_TRADING = ("trades", "positions", "paper_accounts", "order_security_records")
+
+
+def test_the_runtime_allow_list_is_a_subset_that_neither_trades_nor_queues_jobs():
+    assert set(db_roles.RUNTIME_TABLE_PRIVILEGES) == RUNTIME_TABLES
+    for table, privileges in db_roles.RUNTIME_TABLE_PRIVILEGES.items():
+        assert set(privileges) <= set(db_roles.APP_TABLE_PRIVILEGES[table]), table
+    assert not set(db_roles.RUNTIME_TABLE_PRIVILEGES) & TRADING_AND_IDENTITY
+    assert set(db_roles.RUNTIME_TABLE_PRIVILEGES["research_jobs"]) == {"SELECT", "UPDATE"}
+
+
+def test_the_runtime_runs_its_jobs_as_its_own_role(provisioned, monkeypatch):
+    """The strategy runtime's worker loop, connected as qs_runtime: its
+    startup (schema revision, signing key), heartbeat, the claim of a runtime
+    job, the job's signed audit event and its removal on stop. It leaves the
+    ordinary job queued, and each job counts only the workers that can run it."""
+    monkeypatch.setitem(research_jobs.KINDS, "test_runtime_tick", research_jobs.JobKind(
+        dict, "research_job_helpers:echo_task", "TEST_RUNTIME_TICK", tier=research_jobs.RUNTIME))
+    monkeypatch.setitem(research_jobs.KINDS, "test_echo", research_jobs.JobKind(
+        dict, "research_job_helpers:echo_task", "TEST_JOB"))
+    roles = provisioned.roles
+    api = sessionmaker(bind=provisioned.engine_as(roles.app))()
+    runtime_sessions = sessionmaker(bind=provisioned.engine_as(roles.runtime))
+    identity = security_service.server_identity
+    monkeypatch.setattr(identity, "_registered", False)
+    with runtime_sessions() as db:
+        assert db.execute(text("SELECT current_user")).scalar() == roles.runtime
+        assert current_revision(db.connection()) == head_revision()
+        identity.ensure_registered(db)
+    user = models.User(email="runtime-role@example.com", password_hash="x", role="user")
+    api.add(user)
+    api.commit()
+    ordinary = research_jobs.enqueue(api, user.id, "test_echo", {"n": 1})
+    tick = research_jobs.enqueue(api, user.id, "test_runtime_tick", {"n": 2})
+    runner = worker.Worker(job_process=InlineJobProcess(), session_factory=runtime_sessions,
+                           lease_seconds=60, timeout_seconds=60, poll_seconds=0.1,
+                           role=research_jobs.RUNTIME_ROLE)
+    assert runner.run_once() is True
+    assert runner.run_once() is False
+    api.expire_all()
+    assert research_jobs.view(api, api.get(models.ResearchJob, tick.id))["status"] == "succeeded"
+    left = research_jobs.view(api, api.get(models.ResearchJob, ordinary.id))
+    assert (left["status"], left["attempts"], left["workers_online"]) == ("queued", 0, 0)
+    stats = research_jobs.queue_stats(api)
+    assert (stats["workers_online"], stats["evaluators_online"], stats["runtimes_online"]) == (0, 0, 1)
+    assert api.execute(text("SELECT role FROM research_workers")).scalars().all() == ["strategy-runtime"]
+    status = security_service.audit_chain_status(api, full=True)
+    assert status["valid"] and status["links"] == 1, status
+    with runtime_sessions() as db:
+        research_jobs.remove_worker(db, runner.id)
+    assert api.execute(text("SELECT count(*) FROM research_workers")).scalar() == 0
+    api.close()
+
+
+def test_the_runtime_cannot_trade_or_reach_beyond_its_jobs(provisioned):
+    """No user, key, token or research result, no write of any kind to the
+    paper-trading tables, and it can neither queue nor delete a job, nor
+    rewrite the audit trail."""
+    roles = provisioned.roles
+    runtime = provisioned.connect(roles.runtime)
+    for table in sorted(set(db_roles.APP_TABLE_PRIVILEGES) - set(db_roles.RUNTIME_TABLE_PRIVILEGES)):
+        with pytest.raises(errors.InsufficientPrivilege):
+            runtime.execute(f'SELECT 1 FROM "{table}" LIMIT 1')
+    trading = [statement for table in PAPER_TRADING for statement in (
+        f"INSERT INTO {table} DEFAULT VALUES", f"DELETE FROM {table}", f"TRUNCATE {table}")]
+    trading += ["UPDATE trades SET id = id", "UPDATE positions SET id = id",
+                "UPDATE paper_accounts SET user_id = user_id", "UPDATE order_security_records SET id = id"]
+    for statement in (*trading,
+                      "INSERT INTO research_jobs (id) VALUES ('x')", "DELETE FROM research_jobs",
+                      "UPDATE audit_logs SET action = 'x'", "DELETE FROM audit_chain_links",
+                      "DELETE FROM server_signing_keys", "INSERT INTO strategy_deployments (id) VALUES ('x')",
+                      "INSERT INTO strategy_approvals (id) VALUES ('x')",
+                      "INSERT INTO strategy_versions (version_id) VALUES ('x')",
+                      *(s.format(app=roles.runtime, owner=roles.owner) for s in REFUSED)):
+        with pytest.raises(errors.InsufficientPrivilege):
+            runtime.execute(statement)
+
+
 def test_the_ai_allow_lists_keep_the_ai_worker_to_its_own_jobs():
     assert set(db_roles.AI_WORKER_TABLE_PRIVILEGES["flags"]) == {"SELECT"}
     assert "INSERT" not in db_roles.AI_WORKER_TABLE_PRIVILEGES["jobs"]
@@ -604,7 +693,7 @@ def test_the_ai_worker_reaches_nothing_of_the_trusted_tier(provisioned):
 def test_only_the_app_and_the_ai_worker_reach_the_ai_schema(provisioned):
     roles = provisioned.roles
     ai = db_roles.ai_schema_for(provisioned.schema)
-    for role in (roles.research_worker, roles.evaluator, roles.migrator):
+    for role in (roles.research_worker, roles.evaluator, roles.runtime, roles.migrator):
         conn = provisioned.connect(role)
         for table in sorted(db_roles.AI_WORKER_TABLE_PRIVILEGES):
             with pytest.raises(errors.InsufficientPrivilege):
@@ -1421,9 +1510,9 @@ def test_migrations_run_as_the_owner_and_restore_exact_grants(provisioned, monke
 
 
 @pytest.mark.parametrize("missing, revision", [("research_worker", "0002"), ("evaluator", "0009"),
-                                               ("ai_worker", "0011")])
+                                               ("ai_worker", "0011"), ("runtime", "0024")])
 def test_a_schema_provisioned_before_a_role_existed_still_migrates(provisioned, missing, revision):
-    """A deployment provisioned before qs_research_worker (or qs_evaluator) was
+    """A deployment provisioned before qs_research_worker (or qs_evaluator, qs_runtime, ...) was
     added has no such role. The next release's migration still reapplies the
     grants of the roles it has, and running provision-roles again creates the
     missing one."""
@@ -1629,8 +1718,8 @@ def test_passwords_reach_the_server_only_as_scram_verifiers(cluster):
 def test_the_provision_roles_command(cluster, monkeypatch, capsys):
     settings = {cluster.roles.migrator: "DB_MIGRATOR_PASSWORD", cluster.roles.app: "DB_APP_PASSWORD",
                 cluster.roles.research_worker: "DB_RESEARCH_WORKER_PASSWORD",
-                cluster.roles.evaluator: "DB_EVALUATOR_PASSWORD", cluster.roles.ai_worker: "DB_AI_WORKER_PASSWORD",
-                cluster.roles.backup: "DB_BACKUP_PASSWORD"}
+                cluster.roles.evaluator: "DB_EVALUATOR_PASSWORD", cluster.roles.runtime: "DB_RUNTIME_PASSWORD",
+                cluster.roles.ai_worker: "DB_AI_WORKER_PASSWORD", cluster.roles.backup: "DB_BACKUP_PASSWORD"}
     for role, name in settings.items():
         monkeypatch.setenv(name, cluster.passwords[role])
     assert manage._provision_roles(cluster.engine, cluster.roles) == 0

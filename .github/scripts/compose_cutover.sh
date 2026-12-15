@@ -6,11 +6,12 @@
 #   B. `up` with the current file before provisioning: migrate cannot log in
 #   C. provision (while the API runs), then `up`: migrate as qs_migrator, API as qs_app
 #   D. who is connected, what the API's environment holds, data from era A, research jobs,
-#      the research evaluator's network, dataset access and heartbeat role; the AI worker's
+#      the research evaluator's network, dataset access and heartbeat role; the strategy
+#      runtime's secrets, network, dataset access and heartbeat role; the AI worker's
 #      role, environment and networks, the smokescreen egress proxy, and an AI self-test job
 #   E. the backup service dumps as qs_backup and copies the dataset blobs;
 #      the blobs are restored onto an empty datasets volume
-#   F. the API restarts as qs_app
+#   F. the API restarts as qs_app; the evaluator and the strategy runtime restart cleanly
 #   G. a sealed dataset holdout: research jobs on live market data stop before its start
 #   H. a fresh install: provision, the backup service first, then up
 set -euo pipefail
@@ -33,10 +34,11 @@ sessions() {
   "${NEW[@]}" exec -T postgres psql -U quantumsentinel -d quantumsentinel -Atc \
     "SELECT string_agg(DISTINCT usename, ',' ORDER BY usename) FROM pg_stat_activity WHERE application_name = 'quantumsentinel'"
 }
-# The API, the research worker and the research evaluator each connect as their own role.
+# The API, the research worker, the research evaluator and the strategy runtime each
+# connect as their own role.
 all_roles() {
   for _ in $(seq 1 60); do
-    [ "$(sessions)" = "qs_app,qs_evaluator,qs_research_worker" ] && return 0
+    [ "$(sessions)" = "qs_app,qs_evaluator,qs_research_worker,qs_runtime" ] && return 0
     sleep 2
   done
   echo "sessions: $(sessions)"
@@ -111,6 +113,7 @@ settings = {
     "ENVIRONMENT": "production",
     "POSTGRES_PASSWORD": token(), "REDIS_PASSWORD": token(),
     "DB_APP_PASSWORD": token(), "DB_RESEARCH_WORKER_PASSWORD": token(), "DB_EVALUATOR_PASSWORD": token(),
+    "DB_RUNTIME_PASSWORD": token(),
     "DB_AI_WORKER_PASSWORD": token(),
     "DB_MIGRATOR_PASSWORD": token(), "DB_BACKUP_PASSWORD": token(),
     "REDIS_URL": "redis://:REPLACED_BY_COMPOSE@redis:6379/0",
@@ -191,7 +194,7 @@ echo "sessions: $(sessions)"
 test "$("${NEW[@]}" ps -a --format '{{.ExitCode}}' migrate)" = "0"
 "${NEW[@]}" logs migrate 2>&1 | tail -1
 superuser_password=$(grep '^POSTGRES_PASSWORD=' .env.production | cut -d= -f2-)
-for service in quantumsentinel research-worker research-evaluator migrate; do
+for service in quantumsentinel research-worker research-evaluator strategy-runtime migrate; do
   if "${NEW[@]}" run --rm --no-deps --entrypoint env "$service" | grep -qF "$superuser_password"; then
     echo "$service holds the superuser password"; exit 1
   fi
@@ -199,7 +202,7 @@ done
 if "${NEW[@]}" exec -T quantumsentinel env | grep -qF "$superuser_password"; then
   echo "the running API holds the superuser password"; exit 1
 fi
-echo "the API, research-worker, research-evaluator and migrate containers do not hold the superuser password"
+echo "the API, research-worker, research-evaluator, strategy-runtime and migrate containers do not hold the superuser password"
 python3 .github/scripts/compose_smoke.py verify era-a@example.com
 # The image records the commit it was built from (validation manifests name it).
 commit=$("${NEW[@]}" exec -T research-worker python -c \
@@ -207,16 +210,17 @@ commit=$("${NEW[@]}" exec -T research-worker python -c \
 echo "the research worker records code commit $commit"
 test "$commit" = "$QS_CODE_COMMIT"
 # The jobs ran in the research-worker container (worker ids start with its
-# hostname), none in the research evaluator, which claims only holdout grades.
+# hostname), none in the research evaluator, which claims only holdout grades,
+# and none in the strategy runtime, which no job kind runs in yet.
 worker_host=$("${NEW[@]}" exec -T research-worker python -c "import socket; print(socket.gethostname())" | tr -d '\r')
 ran_on=$("${NEW[@]}" exec -T postgres psql -U quantumsentinel -d quantumsentinel -Atc \
   "SELECT string_agg(DISTINCT split_part(worker_id, ':', 1), ',') FROM research_jobs WHERE status = 'succeeded'")
 echo "research jobs ran on: $ran_on (research-worker container: $worker_host)"
 test "$ran_on" = "$worker_host"
-# The research worker and the research evaluator hold none of the API's
-# secrets, and the worker's job process (alive after those jobs, kept for the
-# next one) holds no secret at all.
-for service in research-worker research-evaluator; do
+# The research worker, the research evaluator and the strategy runtime hold
+# none of the API's secrets, and the worker's job process (alive after those
+# jobs, kept for the next one) holds no secret at all.
+for service in research-worker research-evaluator strategy-runtime; do
   for secret in JWT_PRIVATE_KEY WEBHOOK_ENCRYPTION_KEY PRIVATE_KEY_ENCRYPTION_KEY REFRESH_TOKEN_SECRET \
                 CSRF_SECRET REDIS_PASSWORD; do
     value=$(grep "^$secret=" .env.production | cut -d= -f2-)
@@ -227,13 +231,18 @@ for service in research-worker research-evaluator; do
   done
   echo "$service holds none of the API's secrets"
 done
-# The research evaluator's heartbeat records its role, so a job's view counts
-# only the workers that can run it.
+# The research evaluator's and the strategy runtime's heartbeats record their
+# roles, so a job's view counts only the workers that can run it.
 evaluator_host=$("${NEW[@]}" exec -T research-evaluator python -c "import socket; print(socket.gethostname())" | tr -d '\r')
 evaluator_role=$("${NEW[@]}" exec -T postgres psql -U quantumsentinel -d quantumsentinel -Atc \
   "SELECT string_agg(role, ',') FROM research_workers WHERE split_part(id, ':', 1) = '$evaluator_host'")
 echo "research-evaluator ($evaluator_host) heartbeats as: $evaluator_role"
 test "$evaluator_role" = "research-evaluator"
+runtime_host=$("${NEW[@]}" exec -T strategy-runtime python -c "import socket; print(socket.gethostname())" | tr -d '\r')
+runtime_role=$("${NEW[@]}" exec -T postgres psql -U quantumsentinel -d quantumsentinel -Atc \
+  "SELECT string_agg(role, ',') FROM research_workers WHERE split_part(id, ':', 1) = '$runtime_host'")
+echo "strategy-runtime ($runtime_host) heartbeats as: $runtime_role"
+test "$runtime_role" = "strategy-runtime"
 "${NEW[@]}" exec -T research-worker python - <<'EOF'
 from pathlib import Path
 
@@ -271,9 +280,9 @@ os.close(fd)
 EOF
 echo "planted an unfinished 0600 blob write next to it"
 # Networks: nginx cannot resolve the database; the database has no route out;
-# the API and the research worker reach the internet (market data). Each
-# negative check has a positive control with the same busybox wget, so a
-# missing tool or a TLS problem cannot pass for isolation.
+# the API, the research worker and the strategy runtime reach the internet
+# (market data). Each negative check has a positive control with the same
+# busybox wget, so a missing tool or a TLS problem cannot pass for isolation.
 fetch() {  # service url [wget options]: prints wget's own words, returns its exit code
   "${NEW[@]}" exec -T "$1" wget -q -T 5 -O /dev/null "${@:3}" "$2" 2>&1 | tr -d '\r'
   return "${PIPESTATUS[0]}"
@@ -294,7 +303,7 @@ if out=$(fetch postgres http://example.com); then
 fi
 echo "postgres -> internet: $out"
 echo "postgres has no route to the internet"
-for service in quantumsentinel research-worker; do
+for service in quantumsentinel research-worker strategy-runtime; do
   "${NEW[@]}" exec -T "$service" python -c \
     "import urllib.request; urllib.request.urlopen('https://example.com', timeout=15)"
   echo "$service reaches the internet"
@@ -330,6 +339,23 @@ for directory in (DATASET_ROOT, shard):
         raise SystemExit(f"research-evaluator wrote to {directory}")
 EOF
 echo "research-evaluator reads $dataset_id and cannot write the datasets volume"
+# The strategy runtime reads the same blob and can write the volume (its
+# shadow runs will store the bars they fetch).
+"${NEW[@]}" exec -T -e DATASET_ID="$dataset_id" -e DATASET_SHA="$dataset_sha" strategy-runtime python - <<'EOF'
+import os
+import tempfile
+from backend.config import DATASET_ROOT
+from backend.services.dataset_store import DatasetStore
+
+store = DatasetStore(DATASET_ROOT)
+store.get(os.environ["DATASET_ID"], os.environ["DATASET_SHA"])
+shard = store.path_for(os.environ["DATASET_ID"]).parent
+for directory in (DATASET_ROOT, shard):
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    os.close(fd)
+    os.unlink(name)
+EOF
+echo "strategy-runtime reads $dataset_id and can write the datasets volume"
 # The AI tier. The AI worker connects as qs_ai_worker and loads no env file:
 # it holds no value of .env.production but its own database password.
 ai_role
@@ -366,9 +392,10 @@ def resolves(host):
 
 
 assert resolves("postgres") and resolves("smokescreen")
-for host in ("redis", "quantumsentinel", "nginx", "research-worker"):
+for host in ("redis", "quantumsentinel", "nginx", "research-worker", "strategy-runtime"):
     assert not resolves(host), f"the AI worker resolves {host}"
-print("ai-worker resolves postgres and smokescreen, not redis, the API, nginx or the research worker")
+print("ai-worker resolves postgres and smokescreen, not redis, the API, nginx, the research worker"
+      " or the strategy runtime")
 
 assert os.environ["HTTP_PROXY"] == os.environ["HTTPS_PROXY"] == "http://smokescreen:4750"
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -521,11 +548,11 @@ echo "the backup holds $dataset_id, verified against its hash, and not the unfin
 # Restore drill: lose the datasets volume, restore it from the backup, and
 # the worker reads the blob and can still write next to it. Every container
 # that mounts the volume goes first, or it cannot be removed.
-"${NEW[@]}" --profile backup rm -sf research-worker research-evaluator backup
+"${NEW[@]}" --profile backup rm -sf research-worker research-evaluator strategy-runtime backup
 docker volume rm qsci_datasets
 "${NEW[@]}" --profile restore run --rm restore-datasets 2>&1 | tr -d '\r' | tee "$RUNNER_TEMP/restore.log"
 grep -qE 'restore ok: [1-9][0-9]* dataset blobs copied' "$RUNNER_TEMP/restore.log"
-"${NEW[@]}" up -d --no-deps research-worker research-evaluator
+"${NEW[@]}" up -d --no-deps research-worker research-evaluator strategy-runtime
 "${NEW[@]}" exec -T -e DATASET_ID="$dataset_id" -e DATASET_SHA="$dataset_sha" research-worker python - <<'EOF'
 import os
 import tempfile
@@ -545,8 +572,8 @@ echo "restored $dataset_id onto an empty datasets volume; the worker owns every 
 "${NEW[@]}" --profile backup up -d backup
 echo "::endgroup::"
 
-echo "::group::F. the API, the research and AI workers and the research evaluator restart as their own roles"
-"${NEW[@]}" restart quantumsentinel research-worker research-evaluator ai-worker
+echo "::group::F. the API, the research and AI workers, the research evaluator and the strategy runtime restart as their own roles"
+"${NEW[@]}" restart quantumsentinel research-worker research-evaluator strategy-runtime ai-worker
 ready
 all_roles
 ai_role
@@ -560,6 +587,15 @@ if grep -iE 'permission denied|InsufficientPrivilege|Traceback' "$RUNNER_TEMP/ev
   echo "research-evaluator logged an error"; exit 1
 fi
 echo "research-evaluator restarted cleanly as qs_evaluator"
+# So did the strategy runtime, as qs_runtime.
+"${NEW[@]}" logs --no-log-prefix strategy-runtime 2>&1 | tr -d '\r' > "$RUNNER_TEMP/runtime.log"
+grep -E 'research worker .* (started|stopped)' "$RUNNER_TEMP/runtime.log"
+test "$(grep -cE 'research worker .* started' "$RUNNER_TEMP/runtime.log")" -ge 2
+grep -qE 'research worker .* stopped' "$RUNNER_TEMP/runtime.log"
+if grep -iE 'permission denied|InsufficientPrivilege|Traceback' "$RUNNER_TEMP/runtime.log"; then
+  echo "strategy-runtime logged an error"; exit 1
+fi
+echo "strategy-runtime restarted cleanly as qs_runtime"
 "${NEW[@]}" exec -T research-worker python -c \
   "from backend.config import DATASET_ROOT; from backend.services.dataset_store import DatasetStore; DatasetStore(DATASET_ROOT).get('$dataset_id')"
 echo "the dataset blob survived the restart and still verifies"

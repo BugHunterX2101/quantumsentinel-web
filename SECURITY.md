@@ -13,8 +13,8 @@
   deployment handling real financial assets without a reviewed provider
   such as `liboqs` (via `python-oqs`) or a hardware-backed equivalent.
 - **The production provider setting is a startup gate only.** With
-  `ENVIRONMENT=production` the API, the research worker and the research
-  evaluator refuse to start,
+  `ENVIRONMENT=production` the API, the research worker, the research
+  evaluator and the strategy runtime refuse to start,
   and every PQC operation raises, unless `PQC_PROVIDER` is set to something
   other than `reference` and `PQC_PROVIDER_URL` is set
   (`backend/config.py`, `backend/crypto/pqc.py`). Nothing calls that URL yet:
@@ -31,8 +31,8 @@
   failure refuses the handshake instead of falling back to a per-process
   check.
 - **Server identity pinning**: when `TRUSTED_SERVER_DSA_FINGERPRINT` is set,
-  the API, the research worker and the research evaluator refuse to start
-  unless the server's
+  the API, the research worker, the research evaluator and the strategy
+  runtime refuse to start unless the server's
   ML-DSA-65 key has exactly that fingerprint (SHA-256 of the public key).
   The browser additionally pins the first fingerprint it sees in
   `localStorage`; a later mismatch marks the handshake untrusted (hard
@@ -181,14 +181,15 @@
 
 - Dockerfile runs as non-root `app` user (UID 10001).
 - Production compose: the application services (`quantumsentinel`,
-  `research-worker`, `research-evaluator`, `migrate`, `provision`) share
+  `research-worker`, `research-evaluator`, `strategy-runtime`, `migrate`,
+  `provision`) share
   `read_only: true` (with
   tmpfs for `/tmp` and `/var/run`), `security_opt: ["no-new-privileges:true"]`
   and `cap_drop: ["ALL"]`. `postgres`, `redis`, `nginx` and the backup
   services also run with `no-new-privileges` and every capability dropped;
   nginx adds back only `NET_BIND_SERVICE`, `CHOWN`, `SETUID` and `SETGID`.
 - Memory limits: `mem_limit: 2g` for the API and `1g` each for the research
-  worker and the research evaluator.
+  worker, the research evaluator and the strategy runtime.
 - The database is on an internal network with no route out, and nginx is not
   on it. The research evaluator, which grades strategies on sealed holdout
   data, is on that network alone and mounts the dataset blobs read-only.
@@ -206,6 +207,12 @@
   the API can write it; no worker role can read it. A foreign key ties each
   start to an approval row of the same user and version, and the last row
   of a version is its stop flag.
+- The strategy runtime, which will run approved strategy versions in
+  shadow, connects as `qs_runtime`. It holds no privilege on `trades`,
+  `positions`, `paper_accounts` or `order_security_records`, so the
+  database refuses any order it might place; it claims and finishes only
+  its own tier's jobs, can neither queue nor delete one, and holds none of
+  the API's secrets.
 - The AI tier (`backend/ai`), which will handle untrusted input such as
   paper metadata, runs as `qs_ai_worker`: a role with no privilege on the
   application schema, not even `USAGE`, whose tables are in a schema of

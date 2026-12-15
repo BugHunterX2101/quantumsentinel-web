@@ -131,7 +131,7 @@ def finalize_snapshot_job(db: Session, job: models.ResearchJob, result: dict, au
     return outcome, ("dataset", versions[0].dataset_id if versions else None), audit
 
 
-def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit: dict):
+def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit: dict, *, sealed: bool = True):
     """Account for the prices a research task read (research_tasks.uses_market_data).
 
     Registers the snapshots the task took, then requires every dataset its
@@ -140,10 +140,13 @@ def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit
     requires the task to have cut those datasets at the holdout starts their
     families have now (dataset_holdouts): the worker read the starts before
     the task ran, so a difference means one was set while it ran, and the
-    result, computed on data now held out, is refused. The result and the
-    audit event name the datasets and the starts, and the result keeps what
-    the bar checks found in the bars used (market_data.bar_report). Returns
-    (result, audit).
+    result, computed on data now held out, is refused. A job of a kind that
+    reads past the holdouts (``sealed`` False, research_jobs.JobKind.unsealed)
+    was given none and must report none; the holdouts are not read for it,
+    so the strategy runtime needs no grant on them. The result and the audit
+    event name the datasets and the starts, and the result keeps what the bar
+    checks found in the bars used (market_data.bar_report) and the last
+    session read, if the task set one. Returns (result, audit).
     """
     from . import dataset_holdouts
     from .research_tasks import TaskError
@@ -159,16 +162,24 @@ def record_market_data(db: Session, job: models.ResearchJob, result: dict, audit
     if held != set(used):
         log.error("research job %s used datasets its user does not hold: %s", job.id, sorted(set(used) - held))
         raise TaskError(500, "The research job used market data that is not registered")
-    families = set(db.execute(select(models.DatasetVersion.family).where(
-        models.DatasetVersion.dataset_id.in_(used))).scalars())
-    expected = {family: start.isoformat() for family, start in sorted(dataset_holdouts.current(db).items())
-                if family in families}
     reported = report.get("holdouts")
-    if reported != expected:
-        log.warning("research job %s: holdouts applied %s, now %s", job.id, reported, expected)
-        raise TaskError(409, "A dataset holdout was set while the research job ran; run it again")
+    if not sealed:
+        if reported != {}:
+            log.error("research job %s reads past the holdouts but reported %s", job.id, reported)
+            raise TaskError(500, "The job applied holdouts its kind does not take")
+        expected = {}
+    else:
+        families = set(db.execute(select(models.DatasetVersion.family).where(
+            models.DatasetVersion.dataset_id.in_(used))).scalars())
+        expected = {family: start.isoformat() for family, start in sorted(dataset_holdouts.current(db).items())
+                    if family in families}
+        if reported != expected:
+            log.warning("research job %s: holdouts applied %s, now %s", job.id, reported, expected)
+            raise TaskError(409, "A dataset holdout was set while the research job ran; run it again")
     market = {"source": report.get("source"), "datasets": used, "unavailable": report.get("unavailable", {}),
               "holdouts": expected, "bar_checks": report.get("bar_checks")}
+    if "until" in report:
+        market["until"] = report["until"]
     return {**result, "market_data": market}, {**audit, "datasets": used, "holdouts": expected}
 
 

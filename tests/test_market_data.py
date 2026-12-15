@@ -225,10 +225,12 @@ def correlation(db, user, **fields):
 
 def test_every_kind_that_reads_prices_runs_in_a_market_data_session():
     for name, kind in research_jobs.KINDS.items():
-        task = getattr(research_tasks, kind.target.partition(":")[2])
+        task = research_jobs._resolve(kind.target)
         assert kind.market_data == getattr(task, "uses_market_data", False), name
-        assert ("dataset_ids" in kind.schema.model_fields) == kind.market_data, name
-    assert sum(kind.market_data for kind in research_jobs.KINDS.values()) == 16
+        # A kind that reads past the holdouts reads only a snapshot it takes.
+        assert ("dataset_ids" in kind.schema.model_fields) == (kind.market_data and not kind.unsealed), name
+    assert sum(kind.market_data for kind in research_jobs.KINDS.values()) == 17
+    assert [name for name, kind in research_jobs.KINDS.items() if kind.unsealed] == ["shadow_session"]
 
 
 def test_a_job_registers_its_snapshot_and_names_it_in_the_result_and_audit(db, market):

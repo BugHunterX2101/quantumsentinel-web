@@ -487,9 +487,8 @@ verdict that grade was given on:
 
 The person then starts the approved version in shadow
 ([`strategy_deployments.py`](backend/services/strategy_deployments.py),
-migration 0025). Shadow places no orders, and the runtime that will compute
-its intended orders comes with R7-3, so for now a deployment records the
-decision only:
+migration 0025). Shadow places no orders: a deployment records the
+decision, and the strategy runtime runs its sessions (below):
 
 - **Under the approval in force.** A start names the version's approval in
   force, and a foreign key ties it to an approval row of the same user and
@@ -510,6 +509,44 @@ decision only:
   dataset blobs, so it cannot check currency or instrument type: every start
   lists `instruments_not_determined` until the runtime can.
 - **From a browser session only**, as for approvals.
+
+A started deployment then runs in shadow, one session at a time
+([`shadow_runs.py`](backend/services/shadow_runs.py), migration 0026): a
+`shadow_session` job, which only the strategy runtime claims, continues the
+deployment's book on one new session and records the orders the strategy
+would place, without placing any. No endpoint queues one yet; the scheduler
+that queues each session once its market has closed comes next (R7-3b-4).
+
+- **On a fresh snapshot, past the holdout.** A session takes a snapshot of
+  the universe's prices up to its date and reads past the dataset holdouts:
+  the newest bars are always inside one, and a shadow session judges
+  nothing, so the holdout keeps its use as a seal on research. The runtime
+  cannot read the holdout tables, and a job that applied or reported a
+  holdout is refused.
+- **One book, in date order.** The first session starts flat with the
+  initial capital the deployment was started with, on the period before it
+  as the strategy's history; each later one must act on the session that
+  follows the last one recorded, and continues its book. A session that
+  cannot run yet (its prices are not all published, or an earlier session
+  has not run) fails with `409` and can be queued again; one that can never
+  run as asked (a bar on a day its market was closed, a market with no
+  calendar, an FX universe for now) fails with `422`. A session recorded
+  while another ran refuses the other, and the database refuses two
+  sessions of the same number or date.
+- **What it would do, labelled.** Each order is the strategy's intent for
+  the next session's close (`fill_model` `next_bar_close`,
+  `execution_environment` `SIMULATION`), netted per symbol and, for a
+  long-only strategy, never a sell past what it holds. It carries the
+  session's close and the live quote seen as the job ran, if any. A
+  session's `labels` say what else qualifies it: `single_source`,
+  `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
+- **Late by the database's clock.** The deadline is the earliest close of
+  the next session over the universe's markets; the database stamps each
+  session as it is written and marks it `late` past the deadline.
+- **Only while it runs.** The runtime checks that the deployment still runs
+  when it starts a session and again, under the version's lock, when it
+  records it; a stop in between records nothing. Sessions and their orders
+  are append-only, and each is a signed audit event (`SHADOW_SESSION`).
 
 ### Research Engine
 
@@ -580,6 +617,8 @@ quantumsentinel-web/
 │       ├── holdout_evaluation.py        ← One-shot holdout grade of a passing strategy · research evaluator only
 │       ├── strategy_approvals.py        ← A person approves a version on its passing grade · append-only, session only
 │       ├── strategy_deployments.py      ← A person starts an approved version in shadow · stop flag · canary record
+│       ├── shadow_runs.py               ← A deployment's shadow sessions · one book in date order · intended orders
+│       ├── live_quotes.py               ← The live quote of one asset (yfinance), for paper fills and shadow orders
 │       ├── market_data.py               ← Research prices from frozen datasets · total return · trailing windows
 │       ├── security_service.py          ← server identity · signed audit hash chain · key health
 │       ├── integration_service.py       ← Scoped API keys · SSRF-guarded signed webhooks
@@ -936,7 +975,7 @@ Configuration defaults and production checks live in [`backend/config.py`](backe
 | Variable | Required | Description |
 |---|---|---|
 | `ENVIRONMENT` | No | `development` (default) or `production` |
-| `QS_PROCESS_ROLE` | No | Which process this is: `api` (default), `research-worker`, `research-evaluator`, `strategy-runtime` or `research-job`. In production the API requires every secret below; a research worker, the research evaluator or the strategy runtime only `DATABASE_URL`, the `SERVER_DSA_*` key and the PQC provider; a job process nothing. The role also decides which job kinds a worker claims. Each kind belongs to one tier: the research tier (the API's embedded worker and `research-worker`), the evaluator (`research-evaluator`, which grades strategies on the holdout) or the strategy runtime (`strategy-runtime`, which will run approved strategies in shadow; no kind runs there yet). A worker claims only its tier's kinds, and any other role claims nothing. Only the research tier reaps and purges jobs; the other two touch only the jobs they claim. No worker claims a kind its code does not know; that job stays queued. A worker starts its job processes as `research-job` with only the platform's variables (paths, locale, proxies, CA bundles, thread counts) and `ENVIRONMENT`. The API refuses to run under another role, and a worker refuses `research-job`. The AI tier's roles, `ai-worker` and `ai-job`, are not among them: `backend/config.py` refuses to load under them (see [AI tier](#ai-tier)) |
+| `QS_PROCESS_ROLE` | No | Which process this is: `api` (default), `research-worker`, `research-evaluator`, `strategy-runtime` or `research-job`. In production the API requires every secret below; a research worker, the research evaluator or the strategy runtime only `DATABASE_URL`, the `SERVER_DSA_*` key and the PQC provider; a job process nothing. The role also decides which job kinds a worker claims. Each kind belongs to one tier: the research tier (the API's embedded worker and `research-worker`), the evaluator (`research-evaluator`, which grades strategies on the holdout) or the strategy runtime (`strategy-runtime`, which runs the shadow sessions of started deployments). A worker claims only its tier's kinds, and any other role claims nothing. Only the research tier reaps and purges jobs; the other two touch only the jobs they claim. No worker claims a kind its code does not know; that job stays queued. A worker starts its job processes as `research-job` with only the platform's variables (paths, locale, proxies, CA bundles, thread counts) and `ENVIRONMENT`. The API refuses to run under another role, and a worker refuses `research-job`. The AI tier's roles, `ai-worker` and `ai-job`, are not among them: `backend/config.py` refuses to load under them (see [AI tier](#ai-tier)) |
 | `DATABASE_URL` | Prod | PostgreSQL URL (`postgresql+psycopg://user:password@host:5432/db`; `postgresql://` and `postgres://` are accepted). Any other database is refused at startup. Default: the `docker-compose.yml` dev database |
 | `DB_POOL_SIZE` | No | Connections each process keeps open (default 20) |
 | `DB_MAX_OVERFLOW` | No | Extra connections a process may open for bursts; they are closed when returned, so steady load should fit in `DB_POOL_SIZE` (default 0) |
@@ -1006,7 +1045,7 @@ Connected as the superuser that the `postgres` image creates from `POSTGRES_USER
 | `qs_app` | Yes | The API (and the research worker it embeds, outside Docker production): exactly the table privileges in `APP_TABLE_PRIVILEGES` (`SELECT` only on `alembic_version`). No DDL or `TRUNCATE`; it cannot change roles, ownership or triggers |
 | `qs_research_worker` | Yes | A research worker run as its own service: exactly `WORKER_TABLE_PRIVILEGES`. That covers the job queue, research results, the server signing key, backtest history (insert only) and the audit trail (read and append only). It has nothing on users, accounts, orders, positions, API keys, user keys, refresh tokens or webhooks |
 | `qs_evaluator` | Yes | The research evaluator, which grades strategies on their sealed holdout: exactly `EVALUATOR_TABLE_PRIVILEGES`. It reads and updates jobs (to claim and finish its own) but cannot queue or delete one, registers its heartbeat and the server signing key, and reads and appends to the audit trail. It reads what it grades: the verdict and its manifest, the evaluation, the strategy version and the holdout start. It is the only role that writes `holdout_attempts` and `holdout_evaluations`. It reaches no user, account, order or key table, and writes no strategy, dataset, trial or verdict |
-| `qs_runtime` | Yes | The strategy runtime, which will run approved strategy versions in shadow (R7-3b): exactly `RUNTIME_TABLE_PRIVILEGES`. Today that is only what its worker loop uses: it reads and updates jobs (to claim and finish its own) but cannot queue or delete one, registers its heartbeat and the server signing key, and reads and appends to the audit trail. The tables a shadow run reads and writes are granted with the code that uses them. It holds no privilege on any trading table (`trades`, `positions`, `paper_accounts`, `order_security_records`), so the database refuses any order it might place, and it reaches no user, key, approval, deployment or research table |
+| `qs_runtime` | Yes | The strategy runtime, which runs the shadow sessions of started deployments: exactly `RUNTIME_TABLE_PRIVILEGES`. It reads and updates jobs (to claim and finish its own) but cannot queue or delete one, registers its heartbeat and the server signing key, and reads and appends to the audit trail. It reads deployments and strategy versions, registers the snapshots it takes (`dataset_versions`, `user_datasets`), and reads and appends shadow sessions and orders, which no role can change. It holds no privilege on any trading table (`trades`, `positions`, `paper_accounts`, `order_security_records`), so the database refuses any order it might place, nor on the holdout tables, and it reaches no user, key, approval or research table |
 | `qs_ai_worker` | Yes | The AI tier (see [AI tier](#ai-tier)): exactly `AI_WORKER_TABLE_PRIVILEGES` in the AI schema, and no privilege at all on the application schema, not even `USAGE`. It reads the feature flags, claims, finishes and purges AI jobs but cannot queue one, and keeps its own heartbeat. It records harvested papers in the document registry and moves the harvest cursors and rate slots, but cannot delete any of them. It reaches no job queue, worker registry, audit trail, key, user or trading table of the trusted tier. Its role carries a connection limit of 8 and its statement (30 s), lock (10 s) and idle-in-transaction (60 s) timeouts |
 | `qs_backup` | Yes | `pg_read_all_data`, for `pg_dump` |
 
@@ -1029,7 +1068,7 @@ Running `provision-roles` again restores the intended role attributes, membershi
 - The `research-worker` service runs research jobs as `qs_research_worker`, limited to 1 CPU and 1 GB. Run more with `--scale research-worker=N`.
 - The worker holds only the secrets it uses (`QS_PROCESS_ROLE=research-worker`): its database URL and the server signing key. The API's other secrets, and their `*_FILE` forms, are blanked for it. Its job processes start with no secret at all.
 - The `research-evaluator` service (`QS_PROCESS_ROLE=research-evaluator`) runs only the jobs that grade a strategy on its sealed holdout, as `qs_evaluator`, limited to 1 CPU and 1 GB. It holds the same secrets as the worker, sits only on the `data` network, so it cannot reach the internet, and mounts the `datasets` volume read-only. Research workers never claim its jobs, and it claims no other job.
-- The `strategy-runtime` service (`QS_PROCESS_ROLE=strategy-runtime`) will run approved strategy versions in shadow (R7-3b), as `qs_runtime`, limited to 1 CPU and 1 GB; no job kind runs there yet. It holds the same secrets as the worker, joins `data` and `edge` for the live market data a shadow session needs, and mounts the `datasets` volume read-write, to store the snapshots it uses. Research workers and the evaluator never claim its jobs, and it claims no other job.
+- The `strategy-runtime` service (`QS_PROCESS_ROLE=strategy-runtime`) runs the shadow sessions of started deployments as `qs_runtime`, limited to 1 CPU and 1 GB. It holds the same secrets as the worker, joins `data` and `edge` for the live market data a shadow session needs, and mounts the `datasets` volume read-write, to store the snapshots it uses. Research workers and the evaluator never claim its jobs, and it claims no other job.
 - The `ai-worker` service runs the AI tier's jobs as `qs_ai_worker` (see [AI tier](#ai-tier)), limited to 1 CPU and 1.5 GB. It loads no env file: its environment is its own database URL, its process role and the proxy, nothing else.
 - The `smokescreen` service is the AI tier's only way to the internet: [Stripe's smokescreen](https://github.com/stripe/smokescreen) `v0.1.0`, built from source at a pinned commit ([`deploy/smokescreen`](deploy/smokescreen)).
 - A one-off `migrate` service applies migrations as `qs_migrator`; the API, the workers, the evaluator and the strategy runtime start only once it has succeeded.
@@ -1056,7 +1095,7 @@ The same holds for `qs_evaluator`: a deployment provisioned before it existed ad
 
 Upgrading to migration `0012` (the AI tier) takes the same two commands, `provision` first, after `DB_AI_WORKER_PASSWORD` is added to `.env.production`. `qs_owner` may not create schemas, so `provision` (as the superuser) creates the `ai` schema and `qs_ai_worker`; `migrate` then fills the schema as `qs_owner`. Without the variable Compose refuses to start. Run `up` before `provision` and `migrate` stops with `schema ai does not exist and qs_owner may not create it: run python -m backend.manage provision-roles ...`, so the new API never starts; running `provision` and then `up` restores it.
 
-The same holds for `qs_runtime`: a deployment provisioned before it existed adds `DB_RUNTIME_PASSWORD` to `.env.production` and runs the same two commands, `provision` first. Until then Compose refuses to start, or, with the variable set but before `provision`, the `strategy-runtime` service retries its login every 2 s; no other job waits on it, since no job kind runs there yet.
+The same holds for `qs_runtime`: a deployment provisioned before it existed adds `DB_RUNTIME_PASSWORD` to `.env.production` and runs the same two commands, `provision` first. Until then Compose refuses to start, or, with the variable set but before `provision`, the `strategy-runtime` service retries its login every 2 s; shadow sessions stay queued until it logs in, and no other job waits on it.
 
 The CI job `deploy-compose` checks this end to end on every push. It deploys the stack with Docker and writes data as the superuser. It then provisions while the API runs and brings the stack up again. It checks eight things:
 

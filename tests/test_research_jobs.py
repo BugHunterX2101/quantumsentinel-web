@@ -540,11 +540,11 @@ class TestKindRouting:
         assert state(Session, ids[research_jobs.RESEARCH])["status"] == "succeeded"
         db.close()
 
-    def test_the_runtime_claims_nothing_while_no_kind_is_its_own(self, Session):
-        """No kind of this build runs in the strategy runtime yet (R7-3b adds
-        them): its worker claims nothing, whatever else is queued."""
+    def test_the_runtime_claims_only_shadow_sessions(self, Session):
+        """The strategy runtime's only kind is the shadow session (R7-3b): its
+        worker claims no research or evaluator job, whatever is queued."""
         db = Session()
-        assert research_jobs.claimable_kinds(research_jobs.RUNTIME_ROLE) == ()
+        assert research_jobs.claimable_kinds(research_jobs.RUNTIME_ROLE) == ("shadow_session",)
         research = self.queued(db, "stat_test")
         graded = self.queued(db, "stat_test")
         db.query(models.ResearchJob).filter_by(id=graded).update({"kind": "final_evaluation"})
@@ -553,6 +553,17 @@ class TestKindRouting:
         assert make_worker(Session, role=research_jobs.RUNTIME_ROLE).run_once() is False
         assert untouched(Session, research) and untouched(Session, graded)
         db.close()
+
+    @pytest.mark.parametrize("tier, market_data", [(research_jobs.RESEARCH, True), (research_jobs.EVALUATOR, True),
+                                                   (research_jobs.RUNTIME, False), ("research-worker", True)])
+    def test_only_a_runtime_kind_that_reads_prices_may_read_past_the_holdouts(self, tier, market_data):
+        """The research and evaluator tiers stay sealed whatever a kind says."""
+        with pytest.raises(ValueError, match="read past the holdouts"):
+            research_jobs.JobKind(dict, "research_job_helpers:echo_task", "TEST_JOB", tier=tier,
+                                  market_data=market_data, unsealed=True)
+        assert research_jobs.JobKind(dict, "research_job_helpers:echo_task", "TEST_JOB", tier=research_jobs.RUNTIME,
+                                     market_data=True, unsealed=True).unsealed
+        assert [name for name, kind in research_jobs.KINDS.items() if kind.unsealed] == ["shadow_session"]
 
     @pytest.mark.parametrize("role", ["research-job", "admin", "", "evaluator", "research"])
     def test_any_other_role_claims_nothing(self, Session, kinds, role):

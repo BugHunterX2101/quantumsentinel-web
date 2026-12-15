@@ -821,6 +821,17 @@ class StrategyDeploymentRequest(BaseModel):
         return _trailing_period(value)
 
 
+class ShadowSessionJob(BaseModel):
+    """A queued shadow session (services/shadow_runs.py), which only the
+    runtime's scheduler queues: the started deployment it runs and the
+    session it acts on, whose bar it reads. Everything else is read from the
+    deployment when the job runs."""
+    model_config = ConfigDict(extra="forbid")
+
+    deployment_id: str = Field(min_length=1, max_length=64)
+    as_of: dt.date
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: Alpha Research & Factor Modeling Schemas
 # ---------------------------------------------------------------------------

@@ -261,6 +261,60 @@ def test_a_day_that_is_not_a_session_is_refused_for_good_not_waited_for(client, 
     assert sessions(db) == []
 
 
+def test_a_session_whose_previous_bar_is_gone_from_the_new_snapshot_is_not_run(
+        client, db, market, monkeypatch, tmp_path):
+    """The stored book is restated by the ratio of the closes of the last
+    session in the two snapshots; without that session's bar the ratio would
+    be another day's, so the session waits rather than mis-scale the book."""
+    _, deployment = deployed(client, db, monkeypatch)
+    assert run(db, deployment["id"], "2024-03-26")["status"] == "succeeded"
+    days = pd.bdate_range("2023-01-02", "2024-03-29")
+    rng = np.random.default_rng(23)
+    data = {}
+    for i, t in enumerate(SYMBOLS):
+        data[("Close", t)] = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, len(days))))
+        data[("Volume", t)] = 1e6 + i
+    frame = pd.DataFrame(data, index=days)
+    frame.loc[pd.Timestamp("2024-03-26"), ("Close", "BBB")] = np.nan
+    fake_market(monkeypatch, tmp_path, frame)
+    refused(run(db, deployment["id"], "2024-03-27"), 409,
+            "The prices of 2024-03-26, the deployment's last session, are not all in today's data")
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-26"]
+
+
+def test_the_deadline_is_the_earliest_next_close_over_the_universes_markets():
+    us = {"instrument_type": "equity", "exchange": "NMS", "currency": "USD"}
+    de = {"instrument_type": "equity", "exchange": "GER", "currency": "EUR"}
+    # After Maundy Thursday, NYSE reopens on Easter Monday and XETRA a day later.
+    assert shadow_runs._deadline(["AAA", "SAP.DE"], {"AAA": us, "SAP.DE": de}, dt.date(2024, 3, 28)) == (
+        dt.datetime(2024, 4, 1, 20, tzinfo=dt.timezone.utc), ["US", "XETRA"])
+    assert shadow_runs._deadline(["SAP.DE", "AAA"], {"AAA": us, "SAP.DE": de}, dt.date(2024, 4, 2))[0] == (
+        dt.datetime(2024, 4, 3, 15, 30, tzinfo=dt.timezone.utc))
+    # Easter Monday is no session of the universe: XETRA is closed.
+    with pytest.raises(TaskError) as holiday:
+        shadow_runs._deadline(["AAA", "SAP.DE"], {"AAA": us, "SAP.DE": de}, dt.date(2024, 4, 1))
+    assert (holiday.value.status_code, holiday.value.detail) == (
+        422, "2024-04-01 is not a known XETRA session followed by a known one")
+    with pytest.raises(TaskError) as uncovered:
+        shadow_runs._deadline(["AAA", "X"], {"AAA": us, "X": {**us, "exchange": "XYZ"}}, dt.date(2024, 3, 28))
+    assert (uncovered.value.status_code, uncovered.value.detail) == (
+        422, "No market calendar covers X, so its sessions cannot be known")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("deployment_id", "another"), ("strategy_version_id", "qs-sv-sha256-v1:" + "0" * 64),
+    ("as_of", "2024-02-20"), ("engine_version", "another"), ("end_state", []), ("labels", ["made_up"]),
+    ("deadline_at", "2024-02-22T21:00:00"), ("orders", ["BBB"]), ("bars_sha256", None)])
+def test_the_runtime_records_nothing_a_job_process_misreports(client, db, market, monkeypatch, field, value):
+    """The worker checks the job process's result before it records it."""
+    from test_trial_matrix import MisreportsItsResult
+
+    _, deployment = deployed(client, db, monkeypatch)
+    view = run(db, deployment["id"], "2024-02-21", MisreportsItsResult(lambda result: result.update({field: value})))
+    refused(view, 500, "The shadow session could not be recorded")
+    assert sessions(db) == [] and orders(db) == []
+
+
 def test_an_fx_strategy_is_not_run(client, db, market, monkeypatch):
     _, deployment = deployed(client, db, monkeypatch)
     monkeypatch.setattr(shadow_runs, "REFUSED_FAMILIES", frozenset({"EQUITY_EOD"}))

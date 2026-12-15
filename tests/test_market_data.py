@@ -223,6 +223,20 @@ def correlation(db, user, **fields):
         schemas.CorrelationRequest(assets=ASSETS, period="1y", **fields), user=user, db=db))
 
 
+def test_a_read_until_a_session_cuts_where_a_holdout_from_the_next_day_would():
+    """``until`` (a shadow session's date) and a holdout start cut a dataset
+    at whichever comes first."""
+    cut = market_data._cut
+    day = dt.date(2024, 3, 5)
+    assert cut(None, None) is None
+    assert cut(dt.date(2024, 3, 1), None) == dt.date(2024, 3, 1)
+    assert cut(None, day) == dt.date(2024, 3, 6)
+    assert cut(dt.date(2024, 3, 1), day) == dt.date(2024, 3, 1)
+    assert cut(dt.date(2024, 3, 9), day) == dt.date(2024, 3, 6)
+    with pytest.raises(TypeError, match="until must be a date"):
+        market_data.MarketData(until=dt.datetime(2024, 3, 5))
+
+
 def test_every_kind_that_reads_prices_runs_in_a_market_data_session():
     for name, kind in research_jobs.KINDS.items():
         task = research_jobs._resolve(kind.target)

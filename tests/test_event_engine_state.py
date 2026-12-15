@@ -245,7 +245,8 @@ def fingerprint(result: dict) -> dict:
 def same(actual, expected) -> bool:
     """Integers, strings and flags exactly; floats to a relative 1e-9, far
     finer than any change in what a run trades, and far coarser than the last
-    bits in which numpy's reductions differ between platforms and CPUs."""
+    bits in which one run differs between platforms (Linux and macOS computed
+    other exact digests than Windows from the same code)."""
     if isinstance(expected, float):
         return isinstance(actual, float) and math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-12)
     if isinstance(expected, list):

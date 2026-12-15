@@ -23,6 +23,8 @@ from sqlalchemy.engine import make_url
 # Tests drive research jobs explicitly (tests/test_research_jobs.py); an app
 # started by TestClient must not spawn a real worker process.
 os.environ.setdefault("RESEARCH_WORKER_MODE", "off")
+# Nor queue shadow sessions on its own (tests/test_shadow_scheduler.py ticks it).
+os.environ.setdefault("SHADOW_SCHEDULER_ENABLED", "false")
 
 TEST_DATABASE_URL = make_url(os.environ.get(
     "TEST_DATABASE_URL",

@@ -59,12 +59,14 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      COOKIE_DOMAIN, COOKIE_SECURE, COOKIE_SAMESITE,
                      REFRESH_TOKEN_SECONDS, TRUSTED_SERVER_DSA_FINGERPRINT, OPERATOR_ROLES,
                      PAPER_MAX_POSITION_FRACTION, ORDER_SWEEPER_ENABLED, ORDER_SWEEP_INTERVAL_SECONDS,
+                     SHADOW_SCHEDULER_ENABLED, SHADOW_SCHEDULE_INTERVAL_SECONDS,
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, trading_service, portfolio_service, security_service, integration_service, order_security
 from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
-                       research_sweeps, research_trials, strategy_approvals, strategy_deployments,
-                       strategy_registry, strategy_validation, trial_matrix, validation_manifest)
+                       research_sweeps, research_trials, shadow_scheduler, strategy_approvals,
+                       strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
+                       validation_manifest)
 from .services import walk_forward as walk_forward_service
 from .services import stat_tests as stat_tests_service
 from .services import redis_store
@@ -225,12 +227,15 @@ async def _lifespan(_app: FastAPI):
             if ENVIRONMENT == "production":
                 raise RuntimeError("Redis is required and unavailable") from exc
     sweeper = asyncio.create_task(_order_sweeper()) if ORDER_SWEEPER_ENABLED else None
+    scheduler = asyncio.create_task(_shadow_scheduler()) if SHADOW_SCHEDULER_ENABLED else None
     research_worker = _start_embedded_worker() if RESEARCH_WORKER_MODE == "embedded" else None
     try:
         yield  # ── application runs here ──
     finally:
         if sweeper:
             sweeper.cancel()
+        if scheduler:
+            scheduler.cancel()
         if research_worker:
             await asyncio.to_thread(_stop_embedded_worker, research_worker)
         redis_store.set_app_loop(None)
@@ -315,6 +320,39 @@ def sweep_open_orders_once() -> int:
                 db.close()
         finally:
             lock.execute(select(func.pg_advisory_unlock(_SWEEP_LOCK_KEY)))
+            lock.commit()
+
+
+async def _shadow_scheduler() -> None:
+    """Queue each started deployment's next shadow session as it falls due
+    (services/shadow_scheduler.py)."""
+    while True:
+        await asyncio.sleep(SHADOW_SCHEDULE_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(schedule_shadow_sessions_once)
+        except Exception:
+            log.exception("shadow scheduler iteration failed")
+
+
+_SHADOW_SCHEDULE_LOCK_KEY = 7_316_405_312_120
+
+
+def schedule_shadow_sessions_once() -> int:
+    """One tick of the shadow-session scheduler, by at most one process at a
+    time across the deployment, as ``sweep_open_orders_once``: whichever
+    takes the advisory lock first queues, and the rest skip this tick.
+    Returns how many sessions it queued."""
+    with engine.connect() as lock:
+        if not lock.execute(select(func.pg_try_advisory_lock(_SHADOW_SCHEDULE_LOCK_KEY))).scalar():
+            return 0
+        try:
+            db = SessionLocal()
+            try:
+                return shadow_scheduler.schedule_once(db)
+            finally:
+                db.close()
+        finally:
+            lock.execute(select(func.pg_advisory_unlock(_SHADOW_SCHEDULE_LOCK_KEY)))
             lock.commit()
 
 

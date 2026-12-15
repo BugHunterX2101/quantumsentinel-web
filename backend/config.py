@@ -88,6 +88,13 @@ PAPER_MAX_POSITION_FRACTION = float(os.getenv("PAPER_MAX_POSITION_FRACTION", "0.
 # Resting conditional orders are filled by a background sweeper, never by reads.
 ORDER_SWEEPER_ENABLED = os.getenv("ORDER_SWEEPER_ENABLED", "true").lower() == "true"
 ORDER_SWEEP_INTERVAL_SECONDS = float(os.getenv("ORDER_SWEEP_INTERVAL_SECONDS", "5"))
+# Started deployments' shadow sessions are queued by a scheduler in the API
+# (services/shadow_scheduler.py): every API process ticks it, and an advisory
+# lock lets one of them queue at a time. A session refused for now waits
+# SHADOW_RETRY_PAUSE_SECONDS before it is queued again.
+SHADOW_SCHEDULER_ENABLED = os.getenv("SHADOW_SCHEDULER_ENABLED", "true").lower() == "true"
+SHADOW_SCHEDULE_INTERVAL_SECONDS = float(os.getenv("SHADOW_SCHEDULE_INTERVAL_SECONDS", "300"))
+SHADOW_RETRY_PAUSE_SECONDS = float(os.getenv("SHADOW_RETRY_PAUSE_SECONDS", "1800"))
 # An order only executes against a quote whose last trade is at most this old
 # (by the exchange's own trade timestamp, not when it was fetched). 20 minutes
 # admits exchanges whose feed is delayed ~15 minutes, and excludes a closed

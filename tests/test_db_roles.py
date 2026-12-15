@@ -6,6 +6,7 @@ prefix, on a schema of its own, and drops them when it ends. The privilege
 checks read the catalog for every table in the schema, so a table nobody
 thought about fails them instead of slipping through.
 """
+import datetime as dt
 import json
 import logging
 import secrets
@@ -707,6 +708,28 @@ def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned
         with pytest.raises(errors.InsufficientPrivilege):
             provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".{table}')
     assert provisioned.connect().execute("SELECT count(*) FROM shadow_orders").fetchone() == (1,)
+
+
+def test_the_app_schedules_shadow_sessions_from_what_it_may_read(provisioned, monkeypatch):
+    """The scheduler runs in the API as qs_app (services/shadow_scheduler.py):
+    it reads the running deployments, the markets the last session recorded
+    and the deployment's shadow jobs, and queues the session after it."""
+    from backend.services import market_data, shadow_scheduler
+
+    roles = provisioned.roles
+    api = sessionmaker(bind=provisioned.engine_as(roles.app))()
+    assert api.execute(text("SELECT current_user")).scalar() == roles.app
+    api.add(models.User(id="u", email="scheduler-role@example.com", password_hash="x", role="user"))
+    api.commit()
+    _a_start_past_its_parents(provisioned)
+    provisioned.connect(roles.runtime).execute(SHADOW_SESSION, ("dep",))  # Monday 2026-12-14, on NYSE
+    # Tuesday's bar is final at midnight in New York, 05:00 UTC.
+    monkeypatch.setattr(market_data, "utcnow", lambda: dt.datetime(2026, 12, 16, 6, tzinfo=dt.timezone.utc))
+    assert shadow_scheduler.schedule_once(api) == 1
+    assert shadow_scheduler.schedule_once(api) == 0
+    assert api.execute(text("SELECT kind, params_json::text FROM research_jobs")).all() == [
+        ("shadow_session", '{"deployment_id": "dep", "as_of": "2026-12-15"}')]
+    api.close()
 
 
 def test_the_ai_allow_lists_keep_the_ai_worker_to_its_own_jobs():

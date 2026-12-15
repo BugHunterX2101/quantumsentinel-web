@@ -98,18 +98,17 @@ def test_the_database_refuses_a_session_its_deployment_does_not_run(client, db, 
     refused(labels='{"currency_mixed": true}')
     refused(execution_environment="LIVE")
     refused(fill_model="next_bar_open")
-    refused(late=True)  # written before its deadline
-    refused(deadline_at=hours_from_now(-1))  # written after it, so late
-    # The writer's own clock counts for nothing: a late row backdated is still late.
-    refused(deadline_at=hours_from_now(-1), created_at=hours_from_now(-2))
-    refused(late=None)
+    refused(deadline_at=None)  # no deadline, so no answer to whether it is late
     refused(IntegrityError, execution_environment="LIVE")  # a plain constraint error, not a function's
 
-    insert(db, "shadow_sessions", base)
+    # The database decides lateness by its own clock, whatever the writer
+    # says: a row claiming to be late before its deadline is stored on time,
+    # and one claiming to be on time after it, backdated, is stored late.
+    insert(db, "shadow_sessions", {**base, "late": True})
     db.commit()
     insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, id="s-late", seq=2, follows=1,
                                               as_of="2026-12-15", previous_as_of="2026-12-14",
-                                              deadline_at=hours_from_now(-1), late=True,
+                                              deadline_at=hours_from_now(-1), late=False,
                                               created_at=hours_from_now(-2)))
     db.commit()
     assert sessions(db) == [(deployment_id, 1, dt.date(2026, 12, 14), False),
@@ -265,13 +264,13 @@ def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, m
     db.add(models.ShadowSession(deployment_id=deployment_id, user_id=user.id, strategy_version_id=version_id, seq=1,
                                 as_of=dt.date(2026, 12, 14), engine_version="qs-event-engine-1", end_state=state,
                                 dataset_ids=["ds-1"], bars_sha256="b" * 64, job_id="job-1",
-                                deadline_at=hours_from_now(1), late=False, labels=[],
+                                deadline_at=hours_from_now(1), labels=[],  # late: the trigger's
                                 created_at=hours_from_now(-48)))
     db.commit()
     db.expire_all()
     row = db.execute(select(models.ShadowSession)).scalar_one()
-    assert (row.deployment_action, row.execution_environment, row.fill_model) == (
-        "started", "SIMULATION", "next_bar_close")
+    assert (row.deployment_action, row.execution_environment, row.fill_model, row.late) == (
+        "started", "SIMULATION", "next_bar_close", False)
     assert abs(row.created_at - dt.datetime.now(dt.timezone.utc)) < dt.timedelta(minutes=5)
     assert row.write_txid > 0
     assert row.end_state == state

@@ -22,10 +22,13 @@ Each session stores:
 * the engine version that computed it, the datasets it read, the hash of
   their bars and the job that ran it;
 * when it was due (``deadline_at``: the close of the session that fills its
-  orders) and whether it was written after that (``late``, which a CHECK
-  holds to ``created_at > deadline_at``). ``created_at`` is the database's
-  clock when the row is inserted, which a trigger sets whatever the writer
-  sends, so a late session cannot be stored as on time;
+  orders) and whether it was written after that (``late``).
+  ``created_at`` is the database's clock when the row is inserted, and
+  ``late`` is ``created_at > deadline_at``: a trigger sets both whatever
+  the writer sends, so a late session cannot be stored as on time, and a
+  session that runs out of time between its writer's last look at the clock
+  and its insert is stored late rather than refused. A CHECK holds ``late``
+  to the same rule;
 * the two labels every shadow row carries, constants that CHECKs hold:
   ``execution_environment`` 'SIMULATION' and ``fill_model``
   'next_bar_close'; ``labels`` lists any others.
@@ -73,6 +76,18 @@ def upgrade() -> None:
         BEGIN
             NEW.created_at := clock_timestamp();
             NEW.write_txid := txid_current();
+            RETURN NEW;
+        END
+        $$
+    """)
+    # A session is late by the same clock. With no deadline, late is NULL,
+    # which NOT NULL refuses.
+    op.execute("""
+        CREATE OR REPLACE FUNCTION qs_stamp_shadow_session() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            NEW.created_at := clock_timestamp();
+            NEW.write_txid := txid_current();
+            NEW.late := NEW.created_at > NEW.deadline_at;
             RETURN NEW;
         END
         $$
@@ -167,9 +182,9 @@ def upgrade() -> None:
                            name="ck_shadow_orders_quote"),
         sa.CheckConstraint(LABELS, name="ck_shadow_orders_environment"),
     )
-    for table in TABLES:
+    for table, stamp in zip(TABLES, ("qs_stamp_shadow_session", "qs_stamp_shadow_write")):
         op.execute(f"CREATE TRIGGER {table}_stamp BEFORE INSERT ON {table}"
-                   " FOR EACH ROW EXECUTE FUNCTION qs_stamp_shadow_write()")
+                   f" FOR EACH ROW EXECUTE FUNCTION {stamp}()")
         op.execute(f"CREATE TRIGGER {table}_immutable BEFORE UPDATE OR DELETE ON {table}"
                    " FOR EACH ROW EXECUTE FUNCTION qs_refuse_change()")
         op.execute(f"CREATE TRIGGER {table}_no_truncate BEFORE TRUNCATE ON {table}"
@@ -180,5 +195,6 @@ def downgrade() -> None:
     op.drop_table("shadow_orders")  # its triggers go with it
     op.drop_index("ix_shadow_sessions_user_id", table_name="shadow_sessions")
     op.drop_table("shadow_sessions")
+    op.execute("DROP FUNCTION qs_stamp_shadow_session()")
     op.execute("DROP FUNCTION qs_stamp_shadow_write()")
     op.drop_constraint("uq_strategy_deployments_session", "strategy_deployments", type_="unique")

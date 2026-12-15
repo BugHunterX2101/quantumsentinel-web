@@ -558,8 +558,9 @@ class ShadowSession(Base):
     (``previous_as_of``), so a book is continued once and in date order.
     ``end_state`` is the engine's JSON state, verbatim. ``late`` is whether
     the row was written after ``deadline_at``, the close of the session that
-    fills its orders. A trigger sets ``created_at`` (the database's clock)
-    and ``write_txid`` (the inserting transaction) whatever the writer sends.
+    fills its orders. A trigger sets ``created_at`` (the database's clock),
+    ``late`` by that clock and ``write_txid`` (the inserting transaction)
+    whatever the writer sends.
 
     Append-only (migration 0026's triggers). The CHECKs on the chain, the
     labels and the values live in the migration only.

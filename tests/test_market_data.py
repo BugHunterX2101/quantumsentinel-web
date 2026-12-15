@@ -176,6 +176,26 @@ def test_a_rerun_on_the_snapshots_datasets_sees_the_same_frame(monkeypatch, tmp_
                               "snapshots": [], "holdouts": {}, "bar_checks": record["bar_checks"]}
 
 
+def test_two_datasets_that_disagree_on_what_a_symbol_is_are_refused(monkeypatch, tmp_path):
+    """The same bars, said to trade on two exchanges: which market's calendar
+    a session follows would depend on which dataset was read first."""
+    days = pd.bdate_range("2023-01-02", "2024-03-29")
+    yahoo = fake_market(monkeypatch, tmp_path, pd.DataFrame(
+        {("Close", "AAPL"): np.linspace(100, 150, len(days)), ("Volume", "AAPL"): 5e5}, index=days))
+    with market_data.session() as nasdaq:
+        market_data.download(["AAPL"], "1mo")
+        assert nasdaq.instruments()["AAPL"]["exchange"] == "NMS"
+    yahoo.meta["AAPL"] = {**yahoo.meta["AAPL"], "exchangeName": "NYQ"}
+    with market_data.session() as nyse:
+        market_data.download(["AAPL"], "1mo")
+        assert nyse.instruments()["AAPL"]["exchange"] == "NYQ"
+    with market_data.session(nasdaq.record()["datasets"] + nyse.record()["datasets"]) as both:
+        market_data.download(["AAPL"], "1mo")
+        assert len(both.record()["datasets"]) == 2
+        with pytest.raises(MarketDataError, match="the datasets disagree on what AAPL is"):
+            both.instruments()
+
+
 def test_a_dataset_missing_from_the_store_is_an_error(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATASET_ROOT", tmp_path)
     with market_data.session(["qs-ds-sha256-v1:" + "0" * 64]):

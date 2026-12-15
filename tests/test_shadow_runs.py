@@ -18,8 +18,8 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
 from backend import models, worker
-from backend.services import (dataset_holdouts, dataset_registry, live_quotes, market_data, research_jobs,
-                              shadow_runs)
+from backend.services import (dataset_holdouts, dataset_providers, dataset_registry, live_quotes, market_data,
+                              research_jobs, shadow_runs)
 from backend.services.research_tasks import TaskError
 from market_helpers import fake_market
 from research_job_helpers import InlineJobProcess
@@ -50,6 +50,17 @@ def deployed(client, db, monkeypatch, user=None):
     return user, response.json()
 
 
+def windowed(market):
+    """The fake fetch ``market``, cut to the days asked for (``end``
+    exclusive) as Yahoo cuts them, so reads of two windows store two
+    datasets."""
+    def fetch(symbol, start, end):
+        frame, meta = market(symbol, start, end)
+        days = frame.index.date
+        return frame[(days >= start) & (days < end)], meta
+    return fetch
+
+
 def runtime(db, job_process=None):
     return evaluator(db, job_process, role=research_jobs.RUNTIME_ROLE)
 
@@ -61,8 +72,10 @@ def finish(db, job_id, job_process=None):
 
 
 def run(db, deployment_id, as_of, job_process=None):
-    """Queue the session ``as_of`` and run it on the runtime; its final view."""
-    return finish(db, shadow_runs.queue(db, deployment_id, dt.date.fromisoformat(as_of)).id, job_process)
+    """Queue the session ``as_of`` (None: the deployment's first, on a date
+    the runtime picks) and run it on the runtime; its final view."""
+    day = None if as_of is None else dt.date.fromisoformat(as_of)
+    return finish(db, shadow_runs.queue(db, deployment_id, day).id, job_process)
 
 
 def refused(view, status, detail):
@@ -108,14 +121,18 @@ def test_the_runtime_continues_a_deployments_book_one_session_after_another(clie
     user, deployment = deployed(client, db, monkeypatch)
 
     # BBB's averages cross up on 2024-02-21, so the strategy buys it.
+    market.calls.clear()
     first = run(db, deployment["id"], "2024-02-21")
     assert first["status"] == "succeeded", first
+    # The deployment's period (a year) before the session, cut at the session.
+    assert {(start, end) for _, start, end in market.calls} == {(dt.date(2023, 2, 15), dt.date(2024, 4, 1))}
     one = first["result"]
     assert {k: one[k] for k in ("deployment_id", "strategy_version_id", "seq", "as_of", "previous_as_of",
-                                "deadline_at", "late", "cash", "equity")} == {
+                                "deadline_at", "markets", "late", "cash", "equity")} == {
         "deployment_id": deployment["id"], "strategy_version_id": deployment["strategy_version_id"], "seq": 1,
         "as_of": "2024-02-21", "previous_as_of": None,
         "deadline_at": "2024-02-22T21:00:00+00:00",  # the next NYSE close
+        "markets": ["US"],
         "late": True,  # the database's clock is long past it
         "cash": CAPITAL, "equity": CAPITAL}  # the first session starts flat
     assert one["labels"] == ["single_source"]
@@ -132,9 +149,9 @@ def test_the_runtime_continues_a_deployments_book_one_session_after_another(clie
 
     [row] = sessions(db)
     assert (row.id, row.seq, row.follows, row.as_of, row.previous_as_of, row.deployment_action, row.job_id,
-            row.late, row.execution_environment, row.fill_model, row.labels, row.dataset_ids) == (
+            row.late, row.execution_environment, row.fill_model, row.labels, row.dataset_ids, row.markets) == (
         one["shadow_session"], 1, None, dt.date(2024, 2, 21), None, "started", first["job_id"], True,
-        "SIMULATION", "next_bar_close", ["single_source"], report["datasets"])
+        "SIMULATION", "next_bar_close", ["single_source"], report["datasets"], ["US"])
     assert row.deadline_at == dt.datetime(2024, 2, 22, 21, tzinfo=dt.timezone.utc)
     assert len(row.bars_sha256) == 64 and row.end_state["version"] == 1
     staged = {t: q for t, q in row.end_state["orders"]}
@@ -182,6 +199,118 @@ def test_an_order_with_no_live_quote_is_still_recorded_and_labelled(client, db, 
 
 
 # --------------------------------------------------------------------------
+# A deployment's first session, on a date the runtime picks
+# --------------------------------------------------------------------------
+
+def test_a_deployments_first_session_takes_the_newest_session_it_can_still_act_on(client, db, market, monkeypatch):
+    """"Now" is Sunday 2024-03-31 12:00 UTC: the newest session whose bar is
+    final is Maundy Thursday's (Good Friday's bar is no NYSE session), and it
+    fills at Easter Monday's close, which has not passed."""
+    user, deployment = deployed(client, db, monkeypatch)
+    job = shadow_runs.queue(db, deployment["id"], None)
+    assert shadow_runs.queue(db, deployment["id"], None).id == job.id
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(market))
+    market.calls.clear()
+    done = finish(db, job.id)
+    assert done["status"] == "succeeded", done
+    one = done["result"]
+    assert {k: one[k] for k in ("seq", "as_of", "previous_as_of", "deadline_at", "markets", "cash")} == {
+        "seq": 1, "as_of": "2024-03-28", "previous_as_of": None, "deadline_at": "2024-04-01T20:00:00+00:00",
+        "markets": ["US"], "cash": CAPITAL}
+    # A month read only to learn where the universe trades, then the session's own year, cut at its date.
+    probe = [(t, dt.date(2024, 2, 23), dt.date(2024, 4, 1)) for t in SYMBOLS]
+    own = [(t, dt.date(2023, 3, 22), dt.date(2024, 4, 1)) for t in SYMBOLS]
+    assert sorted(market.calls) == sorted(probe + own)
+    # Both reads are registered with the job, so the session accounts for every read; it ran on its own.
+    db.rollback()
+    registered = dict(db.execute(select(models.DatasetVersion.dataset_id, models.DatasetVersion.coverage_start)
+                                 .join(models.UserDataset,
+                                       models.UserDataset.dataset_id == models.DatasetVersion.dataset_id)
+                                 .where(models.UserDataset.user_id == user.id,
+                                        models.UserDataset.job_id == job.id)).all())
+    assert sorted(registered.values()) == [dt.date(2023, 3, 22), dt.date(2024, 2, 23)]
+    assert [registered[d] for d in one["market_data"]["datasets"]] == [dt.date(2023, 3, 22)]
+    [row] = sessions(db)
+    assert (row.seq, row.as_of, row.previous_as_of, row.markets) == (1, dt.date(2024, 3, 28), None, ["US"])
+    assert [(resource, details["as_of"]) for resource, details in audits(db, user)] == [(row.id, "2024-03-28")]
+
+    # Only the first session is dated by the runtime.
+    refused(run(db, deployment["id"], None), 422, "Only a deployment's first session can be queued without its "
+                                                  "date; this one has run the session of 2024-03-28")
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-28"]
+
+
+@pytest.mark.parametrize("markets, now, expected", [
+    # NYSE's bar of Easter Monday is final at midnight in New York, and fills at Tuesday's close.
+    (["US"], dt.datetime(2024, 4, 2, 4, tzinfo=dt.timezone.utc), dt.date(2024, 4, 1)),
+    (["US"], dt.datetime(2024, 3, 31, 12, tzinfo=dt.timezone.utc), dt.date(2024, 3, 28)),
+    (["US"], dt.datetime(2024, 4, 2, 3, 59, tzinfo=dt.timezone.utc),
+     "The newest session every market shares, 2024-03-28, fills at a close that has passed"),
+    # XETRA is closed on Easter Monday, so the two markets share no session between Thursday and Tuesday.
+    (["US", "XETRA"], dt.datetime(2024, 4, 2, 5, tzinfo=dt.timezone.utc),
+     "The newest session every market shares, 2024-03-28, fills at a close that has passed"),
+    (["US", "XETRA"], dt.datetime(2024, 4, 3, 5, tzinfo=dt.timezone.utc), dt.date(2024, 4, 2)),
+    # Tuesday's bar is final in Frankfurt at 22:00 UTC but not in New York until 04:00: it waits for both.
+    (["US", "XETRA"], dt.datetime(2024, 4, 2, 23, tzinfo=dt.timezone.utc),
+     "The newest session every market shares, 2024-03-28, fills at a close that has passed"),
+    # No reviewed NSE calendar covers 2027 yet.
+    (["INDIA", "US"], dt.datetime(2027, 1, 20, 12, tzinfo=dt.timezone.utc),
+     "No session that every market (INDIA, US) shares is known in the 14 days before 2027-01-20"),
+])
+def test_a_first_session_acts_on_the_newest_shared_session_whose_fill_is_ahead(markets, now, expected):
+    if isinstance(expected, dt.date):
+        assert shadow_runs.first_session(markets, now) == expected
+        return
+    with pytest.raises(TaskError) as waits:
+        shadow_runs.first_session(markets, now)
+    assert waits.value.status_code == 409 and expected in waits.value.detail
+
+
+def test_a_first_session_whose_markets_change_between_its_two_reads_runs_again(client, db, market, monkeypatch):
+    _, deployment = deployed(client, db, monkeypatch)
+    learned = shadow_runs._markets
+    reads = []
+
+    def markets(tickers, instruments):
+        reads.append(tickers)
+        found = learned(tickers, instruments)
+        return found if len(reads) == 1 else sorted({*found, "XETRA"})
+
+    monkeypatch.setattr(shadow_runs, "_markets", markets)
+    refused(run(db, deployment["id"], None), 409,
+            "The universe's markets changed between two reads of its prices; run it again")
+    assert len(reads) == 2 and sessions(db) == [] and orders(db) == []
+
+
+@pytest.mark.parametrize("field, value", [
+    ("previous_as_of", "2024-03-27"), ("as_of", "2024-03-27"), ("markets", ["XETRA"])])
+def test_the_runtime_records_no_first_session_a_job_process_misreports(client, db, market, monkeypatch,
+                                                                      field, value):
+    """A dated session is checked against its date; a first session, which
+    picks its own, against the calendars of the markets it reports, and it
+    continues no book."""
+    from test_trial_matrix import MisreportsItsResult
+
+    _, deployment = deployed(client, db, monkeypatch)
+    view = run(db, deployment["id"], None, MisreportsItsResult(lambda result: result.update({field: value})))
+    refused(view, 500, "The shadow session could not be recorded")
+    assert sessions(db) == [] and orders(db) == []
+
+
+def test_a_first_session_is_never_given_a_book_to_continue(client, db, market, monkeypatch):
+    _, deployment = deployed(client, db, monkeypatch)
+    job = shadow_runs.queue(db, deployment["id"], None)
+    prepared = shadow_runs.inputs(db, job)
+    db.rollback()
+    assert prepared["previous"] is None
+    book = {"seq": 1, "as_of": "2024-03-27", "end_state": {}}
+    with pytest.raises(TaskError) as given:
+        shadow_runs.shadow_session(job.params_json, {**prepared, "previous": book})
+    assert (given.value.status_code, given.value.detail) == (
+        500, "The shadow session was given a book to continue without its date")
+
+
+# --------------------------------------------------------------------------
 # Sessions that cannot run, yet or ever
 # --------------------------------------------------------------------------
 
@@ -191,12 +320,19 @@ def test_a_session_that_cannot_run_yet_is_refused_and_can_be_queued_again(client
     assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
     refused(run(db, deployment["id"], "2024-03-27"), 409,
             "The session of 2024-03-26 comes before 2024-03-27 and has not run")
-    for again in ("2024-03-25", "2024-03-22"):
-        refused(run(db, deployment["id"], again), 409, "already run the session of 2024-03-25")
     assert run(db, deployment["id"], "2024-03-26")["result"]["seq"] == 2
     assert run(db, deployment["id"], "2024-03-27")["result"]["seq"] == 3
     assert [(s.seq, s.as_of.isoformat()) for s in sessions(db)] == [
         (1, "2024-03-25"), (2, "2024-03-26"), (3, "2024-03-27")]
+
+
+def test_a_session_already_run_or_before_the_last_is_refused_for_good(client, db, market, monkeypatch):
+    _, deployment = deployed(client, db, monkeypatch)
+    assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
+    for again in ("2024-03-25", "2024-03-22"):
+        refused(run(db, deployment["id"], again), 422,
+                f"The deployment has already run the session of 2024-03-25, which is not before {again}")
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-25"]
 
 
 def test_a_bar_on_a_day_the_market_was_closed_is_never_a_session(client, db, market, monkeypatch):
@@ -299,18 +435,32 @@ def test_the_deadline_is_the_earliest_next_close_over_the_universes_markets():
         shadow_runs._deadline(["AAA", "X"], {"AAA": us, "X": {**us, "exchange": "XYZ"}}, dt.date(2024, 3, 28))
     assert (uncovered.value.status_code, uncovered.value.detail) == (
         422, "No market calendar covers X, so its sessions cannot be known")
+    # A result's deadline is checked against the one the markets it reports give (finalize_job).
+    for day in (dt.date(2024, 3, 28), dt.date(2024, 4, 2)):
+        assert shadow_runs._deadline_of(["US", "XETRA"], day) == shadow_runs._deadline(
+            ["AAA", "SAP.DE"], {"AAA": us, "SAP.DE": de}, day)[0]
+    assert shadow_runs._deadline_of(["XETRA"], dt.date(2024, 3, 28)) == dt.datetime(2024, 4, 2, 15, 30,
+                                                                                    tzinfo=dt.timezone.utc)
+    for markets in (["XETRA", "US"], ["US", "US"], [], None, "US", [1], ["MARS"]):
+        assert shadow_runs._deadline_of(markets, dt.date(2024, 3, 28)) is None, markets
+    assert shadow_runs._deadline_of(["US", "XETRA"], dt.date(2024, 4, 1)) is None
 
 
-@pytest.mark.parametrize("field, value", [
-    ("deployment_id", "another"), ("strategy_version_id", "qs-sv-sha256-v1:" + "0" * 64),
-    ("as_of", "2024-02-20"), ("engine_version", "another"), ("end_state", []), ("labels", ["made_up"]),
-    ("deadline_at", "2024-02-22T21:00:00"), ("orders", ["BBB"]), ("bars_sha256", None)])
-def test_the_runtime_records_nothing_a_job_process_misreports(client, db, market, monkeypatch, field, value):
+@pytest.mark.parametrize("changes", [
+    {"deployment_id": "another"}, {"strategy_version_id": "qs-sv-sha256-v1:" + "0" * 64},
+    # Another session than the one asked for, with that session's own deadline:
+    {"as_of": "2024-02-20", "deadline_at": "2024-02-21T21:00:00+00:00"},
+    {"engine_version": "another"}, {"end_state": []}, {"labels": ["made_up"]},
+    {"deadline_at": "2024-02-22T21:00:00"}, {"orders": ["BBB"]}, {"bars_sha256": None},
+    # The deadline is checked against the markets it reports, and they against the calendars:
+    {"deadline_at": "2024-02-23T21:00:00+00:00"}, {"markets": []}, {"markets": None}, {"markets": ["MARS"]},
+    {"markets": ["XETRA", "US"]}, {"markets": ["US", "US"]}, {"markets": ["XETRA"]}], ids="-".join)
+def test_the_runtime_records_nothing_a_job_process_misreports(client, db, market, monkeypatch, changes):
     """The worker checks the job process's result before it records it."""
     from test_trial_matrix import MisreportsItsResult
 
     _, deployment = deployed(client, db, monkeypatch)
-    view = run(db, deployment["id"], "2024-02-21", MisreportsItsResult(lambda result: result.update({field: value})))
+    view = run(db, deployment["id"], "2024-02-21", MisreportsItsResult(lambda result: result.update(changes)))
     refused(view, 500, "The shadow session could not be recorded")
     assert sessions(db) == [] and orders(db) == []
 
@@ -335,7 +485,7 @@ def test_only_a_running_deployment_has_sessions_and_a_stop_while_one_runs_record
     # Stopped before the runtime reaches the job,
     job = shadow_runs.queue(db, deployment["id"], dt.date(2024, 3, 26))
     assert stop(client, user, deployment["id"]).status_code == 201
-    refused(finish(db, job.id), 409, "has been stopped")
+    refused(finish(db, job.id), 422, "has been stopped")
     # and none is queued once it is.
     with pytest.raises(shadow_runs.ShadowRunError, match="has been stopped"):
         shadow_runs.queue(db, deployment["id"], dt.date(2024, 3, 26))
@@ -344,7 +494,7 @@ def test_only_a_running_deployment_has_sessions_and_a_stop_while_one_runs_record
     again = start(client, user, deployment["approval_id"]).json()
     db.rollback()
     view = run(db, again["id"], "2024-03-26", Meanwhile(lambda: stop(client, user, again["id"])))
-    refused(view, 409, "has been stopped")
+    refused(view, 422, "has been stopped")
     assert sessions(db) == [] and orders(db) == []
 
 
@@ -389,7 +539,7 @@ def test_a_start_made_before_migration_0027_runs_no_session(client, db, market, 
             mode="shadow", approval_id=approval["id"], approval_action="approved", canary_eligible=False,
             canary_reasons='["instruments_not_determined"]')
     db.commit()
-    refused(run(db, "old", "2024-03-26"), 409, "was started before a start recorded the period and initial capital")
+    refused(run(db, "old", "2024-03-26"), 422, "was started before a start recorded the period and initial capital")
     assert sessions(db) == []
 
 

@@ -529,10 +529,20 @@ that queues each session once its market has closed comes next (R7-3b-4).
   follows the last one recorded, and continues its book. A session that
   cannot run yet (its prices are not all published, or an earlier session
   has not run) fails with `409` and can be queued again; one that can never
-  run as asked (a bar on a day its market was closed, a market with no
-  calendar, an FX universe for now) fails with `422`. A session recorded
-  while another ran refuses the other, and the database refuses two
-  sessions of the same number or date.
+  run as asked fails with `422`: a session already run or before the last
+  one, a stopped deployment, a deployment started before a start recorded
+  its period and capital (stop it and start it again), a bar on a day its
+  market was closed, a market with no calendar, an FX universe for now. A
+  session recorded while another ran refuses the other, and the database
+  refuses two sessions of the same number or date.
+- **A first session the runtime dates.** Only a deployment's first session
+  can be queued without its date. The runtime reads a month of the
+  universe's prices to learn the markets it trades in, then acts on the
+  newest session every one of them holds whose bar is final in each (local
+  midnight after it), if the close it fills at has not passed; if it has,
+  the job fails with `409` and waits for the next session. Both reads are
+  registered with the job, and if the markets differ between them it fails
+  with `409`.
 - **What it would do, labelled.** Each order is the strategy's intent for
   the next session's close (`fill_model` `next_bar_close`,
   `execution_environment` `SIMULATION`), netted per symbol and, for a
@@ -541,8 +551,10 @@ that queues each session once its market has closed comes next (R7-3b-4).
   session's `labels` say what else qualifies it: `single_source`,
   `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
 - **Late by the database's clock.** The deadline is the earliest close of
-  the next session over the universe's markets; the database stamps each
-  session as it is written and marks it `late` past the deadline.
+  the next session over the universe's markets, which each session records
+  (`markets`); the runtime recomputes the deadline from them before it
+  records the session. The database stamps each session as it is written
+  and marks it `late` past the deadline.
 - **Only while it runs.** The runtime checks that the deployment still runs
   when it starts a session and again, under the version's lock, when it
   records it; a stop in between records nothing. Sessions and their orders

@@ -33,7 +33,16 @@ the universe trades in, and continues that session's book restated in the
 new snapshot's units (event_simulator.restate_state). A session that cannot
 run yet (its bar is not published, or an earlier session has not run) is
 refused with 409, so that it can be queued again; one that can never run as
-asked is refused with 422.
+asked (already run, under a stopped deployment) is refused with 422.
+
+Each session records the markets whose calendars judged its date and
+deadline (``markets``), and the scheduler, which cannot read the datasets
+that say where a universe trades, takes the next session from them. Before
+the first session nothing records them, so a deployment's first job may
+leave ``as_of`` out: it then reads a short snapshot only to learn the
+markets (registered with its own), and acts on the newest session every one
+of them shares whose bar is final, if that session's fill session has not
+closed yet (``first_session``); a first session is never late on purpose.
 
 Every session carries the labels ``execution_environment`` SIMULATION and
 ``fill_model`` next_bar_close, and ``labels`` lists what else qualifies it
@@ -64,6 +73,11 @@ QUOTE_SOURCE = "yahoo_quote"
 # How Yahoo dates an FX bar is not settled (market_calendars.run_window), so
 # the deadline of an FX session is not known yet.
 REFUSED_FAMILIES = frozenset({"FX_SPOT_EOD"})
+# How far back a deployment's first session looks for a session every market
+# of its universe shares (a calendar that cannot answer finds none).
+FIRST_SESSION_LOOKBACK_DAYS = 14
+# The window a first session reads only to learn where its universe trades.
+FIRST_SESSION_PROBE_PERIOD = "1mo"
 
 # What qualifies a session beyond its environment and fill model:
 SINGLE_SOURCE = "single_source"    # its prices come from one provider, unconfirmed by another
@@ -84,9 +98,10 @@ def _latest(db: Session, deployment_id: str) -> models.ShadowSession | None:
                       .order_by(models.ShadowSession.seq.desc()).limit(1)).scalar_one_or_none()
 
 
-def queue(db: Session, deployment_id: str, as_of: dt.date) -> models.ResearchJob:
+def queue(db: Session, deployment_id: str, as_of: dt.date | None) -> models.ResearchJob:
     """Queue the session ``as_of`` of a started deployment, for its owner; a
-    queued or running job for the same session is returned instead."""
+    queued or running job for the same session is returned instead. ``None``
+    queues the deployment's first session, on a date the runtime picks."""
     from . import research_jobs, strategy_deployments
 
     try:
@@ -120,7 +135,7 @@ def _running_deployment(db: Session, job: models.ResearchJob,
             or deployment.action != strategy_deployments.STARTED):
         raise TaskError(404, "Deployment not found")
     if not strategy_deployments.is_running(db, deployment):
-        raise TaskError(409, f"The deployment of {deployment.strategy_version_id} has been stopped")
+        raise TaskError(422, f"The deployment of {deployment.strategy_version_id} has been stopped")
     return deployment
 
 
@@ -133,7 +148,7 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
     deployment = _running_deployment(db, job, req)
     version_id = deployment.strategy_version_id
     if deployment.period is None or deployment.initial_capital is None:
-        raise TaskError(409, f"{version_id} was started before a start recorded the period and initial capital "
+        raise TaskError(422, f"{version_id} was started before a start recorded the period and initial capital "
                              "its sessions run with; stop it and start it again")
     version = db.get(models.StrategyVersion, version_id)
     if version is None:
@@ -146,8 +161,11 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
     if spec.universe.family in REFUSED_FAMILIES:
         raise TaskError(422, f"Shadow sessions of {spec.universe.family} strategies are not supported yet")
     previous = _latest(db, deployment.id)
+    if previous is not None and req.as_of is None:
+        raise TaskError(422, "Only a deployment's first session can be queued without its date; this one has run "
+                             f"the session of {previous.as_of.isoformat()}")
     if previous is not None and req.as_of <= previous.as_of:
-        raise TaskError(409, f"The deployment has already run the session of {previous.as_of.isoformat()}, "
+        raise TaskError(422, f"The deployment has already run the session of {previous.as_of.isoformat()}, "
                              f"which is not before {req.as_of.isoformat()}")
     return {"deployment_id": deployment.id, "strategy_version_id": version_id,
             "spec": json.loads(strategy_spec.canonical(spec)),
@@ -164,9 +182,8 @@ def bars_sha256(dates: list[str], closes: dict[str, list[float]]) -> str:
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def _deadline(tickers: list[str], instruments: dict, as_of: dt.date) -> tuple[dt.datetime, list[str]]:
-    """The earliest close of the session after ``as_of`` over the markets
-    the universe trades in (market_calendars.run_window), and the markets."""
+def _markets(tickers: list[str], instruments: dict) -> list[str]:
+    """The markets the universe trades in, sorted (market_calendars.market_for)."""
     from . import market_calendars
 
     markets = set()
@@ -176,13 +193,73 @@ def _deadline(tickers: list[str], instruments: dict, as_of: dt.date) -> tuple[dt
         if market is None:
             raise TaskError(422, f"No market calendar covers {ticker}, so its sessions cannot be known")
         markets.add(market)
+    return sorted(markets)
+
+
+def _deadline(tickers: list[str], instruments: dict, as_of: dt.date) -> tuple[dt.datetime, list[str]]:
+    """The earliest close of the session after ``as_of`` over the markets
+    the universe trades in (market_calendars.run_window), and the markets."""
+    from . import market_calendars
+
+    markets = _markets(tickers, instruments)
     closes = []
-    for market in sorted(markets):
+    for market in markets:
         window = market_calendars.calendar(market).run_window(as_of)
         if window is None:
             raise TaskError(422, f"{as_of.isoformat()} is not a known {market} session followed by a known one")
         closes.append(window[1])
-    return min(closes), sorted(markets)
+    return min(closes), markets
+
+
+def first_session(markets: list[str], now: dt.datetime) -> dt.date:
+    """The session a deployment's first session acts on: the newest that every
+    one of ``markets`` holds and whose bar is final in all of them by ``now``
+    (local midnight after it has passed: market_calendars.run_window).
+    Refused with 409 while that session's fill session has already closed, so
+    that the first session is not late from the start, and when no such
+    session is known in the FIRST_SESSION_LOOKBACK_DAYS before ``now`` (a
+    calendar that cannot answer); either can change as time passes."""
+    from . import market_calendars
+
+    calendars = [market_calendars.calendar(market) for market in markets]
+    day = now.astimezone(dt.timezone.utc).date()
+    for _ in range(FIRST_SESSION_LOOKBACK_DAYS + 1):
+        windows = [c.run_window(day) for c in calendars]
+        if all(w is not None for w in windows) and max(w[0] for w in windows) <= now:
+            if min(w[1] for w in windows) <= now:
+                raise TaskError(409, f"The newest session every market shares, {day.isoformat()}, fills at a "
+                                     "close that has passed; the first session waits for the next one")
+            return day
+        day -= dt.timedelta(days=1)
+    raise TaskError(409, f"No session that every market ({', '.join(markets)}) shares is known in the "
+                         f"{FIRST_SESSION_LOOKBACK_DAYS} days before {now.date().isoformat()}")
+
+
+def _first_as_of(tickers: list[str]) -> tuple[dt.date, list[str], list[dict]]:
+    """The date of a deployment's first session (``first_session``), the
+    markets it was judged by, and the snapshots read to learn them: a short
+    window is read only to learn where the universe trades, and the session
+    then reads its own, cut at that date."""
+    with market_data.session(None) as data:
+        market_data.download(tickers, FIRST_SESSION_PROBE_PERIOD)
+        try:
+            instruments = data.instruments()
+        except market_data.MarketDataError as exc:
+            raise TaskError(422, str(exc)) from exc
+    markets = _markets(tickers, instruments)
+    return first_session(markets, market_data.utcnow()), markets, data.snapshots
+
+
+def _deadline_of(markets, as_of: dt.date) -> dt.datetime | None:
+    """The deadline ``_deadline`` gives a session on ``as_of`` in ``markets``,
+    or None if they are not known markets, sorted, holding it as a session."""
+    from . import market_calendars
+
+    if (not isinstance(markets, list) or not markets or markets != sorted(set(markets))
+            or not all(isinstance(m, str) and m in market_calendars.MARKETS for m in markets)):
+        return None
+    windows = [market_calendars.calendar(m).run_window(as_of) for m in markets]
+    return None if any(w is None for w in windows) else min(w[1] for w in windows)
 
 
 def _intents(end_state: dict, allow_short: bool) -> list[tuple[str, float]]:
@@ -212,7 +289,6 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     from .research_tasks import _strategy_panel
 
     req = schemas.ShadowSessionJob.model_validate(params)
-    as_of = req.as_of
     if prepared.get("deployment_id") != req.deployment_id:
         raise TaskError(500, "The shadow session was given another deployment than the one it names")
     if market_data.active_holdouts():
@@ -223,6 +299,13 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     compiled = strategy_spec.compile_spec(spec)
     tickers = list(compiled.tickers)
     previous = prepared.get("previous")
+    if req.as_of is None and previous is not None:
+        raise TaskError(500, "The shadow session was given a book to continue without its date")
+    probe = None
+    if req.as_of is None:
+        as_of, probe_markets, probe = _first_as_of(tickers)
+    else:
+        as_of = req.as_of
     with market_data.session(None, until=as_of) as data:
         panel = _strategy_panel(tickers, prepared["period"])
         for ticker in tickers:
@@ -240,10 +323,16 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         # holiday) never gets one, since the panel keeps only the sessions
         # where every symbol has a price, so it is refused for good.
         deadline, markets = _deadline(tickers, instruments, as_of)
+        if probe is not None and markets != probe_markets:
+            raise TaskError(409, "The universe's markets changed between two reads of its prices; run it again")
         dates = panel.date_strings()
         if dates[-1] != as_of.isoformat():
             raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
         record = data.record()
+    if probe is not None:
+        # Registered with the session's own (dataset_registry.record_market_data), so a recorded session
+        # accounts for every read it made. A refused one registers none (research_jobs.complete).
+        record["snapshots"] = [*probe, *record["snapshots"]]
     closes = {t: [float(c) for c in panel.close[t].to_numpy(dtype=float)] for t in tickers}
     last = len(dates) - 1
     start_state = None
@@ -321,11 +410,16 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
         orders = list(result["orders"])
         labels = sorted(result["labels"])
         deadline = dt.datetime.fromisoformat(result["deadline_at"])
-        ok = (result["deployment_id"] == deployment.id and result["as_of"] == req.as_of.isoformat()
+        as_of = dt.date.fromisoformat(result["as_of"])
+        markets = result["markets"]
+        # A first session (no as_of asked) picked its date, and continued no book.
+        ok = (result["deployment_id"] == deployment.id and result["as_of"] == as_of.isoformat()
+              and (as_of == req.as_of if req.as_of is not None else result["previous_as_of"] is None)
               and result["strategy_version_id"] == deployment.strategy_version_id
               and result["engine_version"] == event_simulator.ENGINE_VERSION
               and isinstance(result["end_state"], dict) and set(labels) <= LABELS
-              and deadline.tzinfo is not None and isinstance(result["bars_sha256"], str)
+              and _deadline_of(markets, as_of) == deadline  # aware, so never equal to a naive one
+              and isinstance(result["bars_sha256"], str)
               and all(isinstance(o, dict) for o in orders))
     except (KeyError, TypeError, ValueError) as exc:
         log.error("shadow session %s: malformed result: %s", job_id, exc)
@@ -338,17 +432,17 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
     session = models.ShadowSession(
         deployment_id=deployment.id, user_id=deployment.user_id, strategy_version_id=deployment.strategy_version_id,
         deployment_action=deployment.action, seq=previous.seq + 1 if previous else 1,
-        follows=previous.seq if previous else None, as_of=req.as_of,
+        follows=previous.seq if previous else None, as_of=as_of,
         previous_as_of=previous.as_of if previous else None, engine_version=result["engine_version"],
         end_state=result["end_state"], dataset_ids=list(result["market_data"]["datasets"]),
-        bars_sha256=result["bars_sha256"], job_id=job_id, deadline_at=deadline, labels=labels)
+        bars_sha256=result["bars_sha256"], job_id=job_id, deadline_at=deadline, markets=markets, labels=labels)
     try:
         db.add(session)
         db.flush()
         for order in orders:
             quote = order.get("quote")
             db.add(models.ShadowOrder(
-                deployment_id=deployment.id, as_of=req.as_of, symbol=order["symbol"], quantity=order["quantity"],
+                deployment_id=deployment.id, as_of=as_of, symbol=order["symbol"], quantity=order["quantity"],
                 reference_close=order["reference_close"], quote_price=quote["price"] if quote else None,
                 quote_at=dt.datetime.fromisoformat(quote["at"]) if quote else None,
                 quote_source=quote["source"] if quote else None))
@@ -362,8 +456,8 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
     db.refresh(session, ["late", "created_at"])
     summary = {"shadow_session": session.id, "deployment_id": deployment.id,
                "strategy_version_id": deployment.strategy_version_id, "seq": session.seq,
-               "as_of": req.as_of.isoformat(), "previous_as_of": result["previous_as_of"],
-               "deadline_at": deadline.isoformat(), "late": session.late, "labels": labels,
+               "as_of": as_of.isoformat(), "previous_as_of": result["previous_as_of"],
+               "deadline_at": deadline.isoformat(), "markets": markets, "late": session.late, "labels": labels,
                "orders": [{k: o[k] for k in ("symbol", "quantity", "reference_close", "quote")} for o in orders],
                "equity": result["end_state"].get("equity"), "cash": result["end_state"].get("cash"),
                "market_data": result["market_data"]}

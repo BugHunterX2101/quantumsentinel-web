@@ -7,6 +7,9 @@ The versions are validated, graded and approved end to end as in
 test_strategy_approvals (verdict and grade forced to pass on the synthetic
 market; every row, manifest and signature is the real one).
 """
+import importlib.util
+import math
+import pathlib
 import threading
 import time
 
@@ -31,8 +34,14 @@ def approved(client, db, monkeypatch, user=None):
     return user, version_id, response.json()
 
 
+PERIOD, CAPITAL = "1y", 100_000.0  # what test_holdout_evaluation validates with
+
+
 def start(client, user, approval_id, **extra):
-    return client.post(URL, json={"approval_id": approval_id, **extra}, headers=session(client, user))
+    """Start under ``approval_id`` with the validation's period and capital,
+    unless ``extra`` changes them (None leaves a field out)."""
+    body = {"approval_id": approval_id, "period": PERIOD, "initial_capital": CAPITAL, **extra}
+    return client.post(URL, json={k: v for k, v in body.items() if v is not None}, headers=session(client, user))
 
 
 def stop(client, user, deployment_id):
@@ -74,10 +83,10 @@ def test_a_person_starts_an_approved_version_in_shadow_and_stops_it(client, db, 
     reasons = strategy_deployments.canary_reasons(db, db.get(models.StrategyApproval, approval["id"]))
     assert {k: deployment[k] for k in ("strategy_version_id", "seq", "action", "mode", "running", "stopped_by",
                                        "stops", "approval_id", "canary_eligible", "canary_reasons",
-                                       "stop_reason")} == {
+                                       "period", "initial_capital", "stop_reason")} == {
         "strategy_version_id": version_id, "seq": 1, "action": "started", "mode": "shadow", "running": True,
         "stopped_by": None, "stops": None, "approval_id": approval["id"], "canary_eligible": False,
-        "canary_reasons": reasons, "stop_reason": None}
+        "canary_reasons": reasons, "period": PERIOD, "initial_capital": CAPITAL, "stop_reason": None}
     assert "instruments_not_determined" in reasons
     assert strategy_deployments.is_running(db, db.get(models.StrategyDeployment, deployment["id"]))
     db.rollback()
@@ -89,16 +98,16 @@ def test_a_person_starts_an_approved_version_in_shadow_and_stops_it(client, db, 
     assert (action, resource) == ("STRATEGY_DEPLOYMENT_STARTED", version_id)
     assert details == {"deployment_id": deployment["id"], "seq": 1, "mode": "shadow",
                        "approval_id": approval["id"], "validation_manifest_id": approval["validation_manifest_id"],
-                       "holdout_manifest_id": approval["holdout_manifest_id"], "canary_eligible": False,
-                       "canary_reasons": reasons}
+                       "holdout_manifest_id": approval["holdout_manifest_id"], "period": PERIOD,
+                       "initial_capital": CAPITAL, "canary_eligible": False, "canary_reasons": reasons}
 
     # Stopping is a new row; the start stays, no longer running.
     gone = stop(client, user, deployment["id"])
     assert gone.status_code == 201, gone.text
     stopped = gone.json()
     assert (stopped["seq"], stopped["action"], stopped["stops"], stopped["running"], stopped["stop_reason"],
-            stopped["approval_id"], stopped["canary_reasons"]) == \
-        (2, "stopped", deployment["id"], False, "owner_stopped", None, None)
+            stopped["approval_id"], stopped["canary_reasons"], stopped["period"], stopped["initial_capital"]) == \
+        (2, "stopped", deployment["id"], False, "owner_stopped", None, None, None, None)
     assert not strategy_deployments.is_running(db, db.get(models.StrategyDeployment, deployment["id"]))
     db.rollback()
     assert stop(client, user, deployment["id"]).json() == stopped
@@ -117,6 +126,31 @@ def test_a_person_starts_an_approved_version_in_shadow_and_stops_it(client, db, 
         ("STRATEGY_DEPLOYMENT_STARTED", None), ("STRATEGY_DEPLOYMENT_STOPPED", "owner_stopped"),
         ("STRATEGY_DEPLOYMENT_STARTED", None)]
     assert security_service.verify_audit_chain(db)
+
+
+def test_a_start_runs_with_the_period_and_capital_its_version_was_validated_with(client, db, market,
+                                                                                monkeypatch):
+    """The evaluation keeps only their hash, so a start states them and is
+    refused unless they hash to the evaluation's trial; nothing is written."""
+    user, version_id, approval = approved(client, db, monkeypatch)
+    for wrong in ({"period": "2y"}, {"period": "12mo"},  # the same span, another trial
+                  {"initial_capital": CAPITAL + 1}, {"period": "2y", "initial_capital": 50_000.0}):
+        response = start(client, user, approval["id"], **wrong)
+        assert response.status_code == 422, (wrong, response.text)
+        assert "was not validated with" in response.json()["detail"]
+    for invalid in ({"period": None}, {"initial_capital": None}, {"period": "1Y"}, {"period": "100y"},
+                    {"initial_capital": 999.0}, {"initial_capital": 100_000_001.0}, {"initial_capital": "1e5x"}):
+        assert start(client, user, approval["id"], **invalid).status_code == 422, invalid
+    assert rows(db) == [] and audits(db, user) == []
+
+    response = start(client, user, approval["id"])
+    assert response.status_code == 201, response.text
+    row = db.get(models.StrategyDeployment, response.json()["id"])
+    assert (row.period, row.initial_capital) == (PERIOD, CAPITAL)
+    # Running, it is the same start again only with the same figures.
+    assert start(client, user, approval["id"]).status_code == 200
+    assert start(client, user, approval["id"], period="2y").status_code == 422
+    assert len(rows(db)) == 1
 
 
 def test_withdrawing_the_approval_stops_its_deployment(client, db, market, monkeypatch):
@@ -269,11 +303,11 @@ def test_concurrent_starts_are_serialised_into_one_row(client, db, market, monke
     result = {}
 
     def other():
-        change = strategy_deployments.start(second, user.id, approval["id"])
+        change = strategy_deployments.start(second, user.id, approval["id"], PERIOD, CAPITAL)
         result.update(created=change.created, id=change.row.id)
         second.commit()
     try:
-        made = strategy_deployments.start(first, user.id, approval["id"])
+        made = strategy_deployments.start(first, user.id, approval["id"], PERIOD, CAPITAL)
         made_id = made.row.id
         assert made.created
         thread = threading.Thread(target=other)
@@ -299,7 +333,7 @@ def test_a_start_behind_an_unfinished_withdrawal_waits_for_it_and_is_refused(cli
 
     def other():
         try:
-            strategy_deployments.start(second, user.id, approval["id"])
+            strategy_deployments.start(second, user.id, approval["id"], PERIOD, CAPITAL)
         except strategy_deployments.NotDeployable as exc:
             result["refused"] = str(exc)
         second.rollback()
@@ -360,7 +394,7 @@ def test_a_start_that_loses_the_race_for_its_number_returns_the_winner(client, d
     """Past the lock (as if it had not been taken), the unique row number
     keeps one start and the later one returns it."""
     user, _, approval = approved(client, db, monkeypatch)
-    winner_id = strategy_deployments.start(db, user.id, approval["id"]).row.id
+    winner_id = strategy_deployments.start(db, user.id, approval["id"], PERIOD, CAPITAL).row.id
     db.commit()
     real, calls = strategy_deployments.latest, []
 
@@ -370,7 +404,7 @@ def test_a_start_that_loses_the_race_for_its_number_returns_the_winner(client, d
     monkeypatch.setattr(strategy_deployments, "latest", miss_once)
     other = Session()
     try:
-        lost = strategy_deployments.start(other, user.id, approval["id"])
+        lost = strategy_deployments.start(other, user.id, approval["id"], PERIOD, CAPITAL)
         assert (lost.created, lost.row.id) == (False, winner_id)
     finally:
         other.close()
@@ -394,7 +428,7 @@ def test_a_start_that_loses_its_number_to_another_approval_is_refused(client, db
     other = Session()
     try:
         with pytest.raises(strategy_deployments.NotDeployable, match="changed while this one was made"):
-            strategy_deployments.start(other, user.id, renewed["id"])
+            strategy_deployments.start(other, user.id, renewed["id"], PERIOD, CAPITAL)
     finally:
         other.close()
     assert [row.id for row in rows(db)] == [winner["id"]]
@@ -434,9 +468,10 @@ def test_the_database_refuses_a_deployment_its_approval_does_not_support(client,
     withdraw_past_the_service(db, user, version_id)
     base = {"id": "d1", "user_id": user.id, "strategy_version_id": version_id, "seq": 1, "follows": None,
             "action": "started", "mode": "shadow", "approval_id": approval["id"], "approval_action": "approved",
-            "canary_eligible": False, "canary_reasons": '["instruments_not_determined"]', "stop_reason": None}
+            "canary_eligible": False, "canary_reasons": '["instruments_not_determined"]', "stop_reason": None,
+            "period": PERIOD, "initial_capital": CAPITAL}
     stop_nulls = {"mode": None, "approval_id": None, "approval_action": None, "canary_eligible": None,
-                  "canary_reasons": None}
+                  "canary_reasons": None, "period": None, "initial_capital": None}
 
     def refused(**changes):
         with pytest.raises(DBAPIError):  # IntegrityError, or a JSON function's error on a non-array
@@ -456,6 +491,13 @@ def test_the_database_refuses_a_deployment_its_approval_does_not_support(client,
     refused(canary_eligible=None)
     refused(canary_reasons='{"a": 1}')  # an array
     refused(stop_reason="owner_stopped")  # a start has no stop reason
+    refused(period=None)  # a start since migration 0027 says what it runs with
+    refused(initial_capital=None)
+    refused(period=None, initial_capital=None)
+    for period in ("", "1Y", "0y", "100y", "1d", " 1y", "1y "):
+        refused(period=period)
+    for capital in (999.0, 100_000_000.5, math.nan, math.inf, -math.inf):
+        refused(initial_capital=capital)
     refused(action="stopped")  # an odd row starts
     refused(action="stopped", stop_reason="owner_stopped", **stop_nulls)
     refused(seq=2, follows=1, action="stopped", stop_reason="owner_stopped", **stop_nulls)  # nothing to follow
@@ -475,7 +517,43 @@ def test_the_database_refuses_a_deployment_its_approval_does_not_support(client,
     refused(**{**stopped, "stop_reason": None})  # a stop says why
     refused(**{**stopped, "stop_reason": "demoted"})
     refused(**{**stopped, "approval_id": approval["id"], "approval_action": "approved"})  # a stop has no start fields
+    refused(**{**stopped, "period": PERIOD, "initial_capital": CAPITAL})
+    refused(**{**stopped, "period": PERIOD})
     refused(**{**stopped, "follows": None})  # a gap in the chain
     _insert(db, **stopped)
     db.commit()
     assert [(r.seq, r.action) for r in rows(db)] == [(1, "started"), (2, "stopped")]
+
+
+def test_starts_made_before_migration_0027_stay_as_they_are(client, db, market, monkeypatch):
+    """The table is append-only, so a start made before the deployments
+    recorded their period and capital can never be given them: the CHECK
+    that requires them binds new rows only. Proved by adding it again, as
+    the migration does, over such a start."""
+    path = pathlib.Path(__file__).parents[1] / "backend/migrations/versions/0027_deployment_run.py"
+    loaded = importlib.util.spec_from_file_location("migration_0027", path)
+    migration = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(migration)
+    user, version_id, approval = approved(client, db, monkeypatch)
+    db.rollback()
+    db.execute(text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_run"))
+    _insert(db, id="old", user_id=user.id, strategy_version_id=version_id, seq=1, follows=None, action="started",
+            mode="shadow", approval_id=approval["id"], approval_action="approved", canary_eligible=False,
+            canary_reasons='["instruments_not_determined"]')
+    db.execute(text("ALTER TABLE strategy_deployments ADD CONSTRAINT ck_strategy_deployments_run "
+                    f"CHECK ({migration.RUN}) NOT VALID"))
+    db.commit()
+    [old] = rows(db)
+    assert (old.id, old.period, old.initial_capital) == ("old", None, None)
+    # Its stop, and every start after it, are held to the rule.
+    assert stop(client, user, "old").status_code == 201
+    response = start(client, user, approval["id"])
+    assert response.status_code == 201, response.text
+    assert [(r.seq, r.period, r.initial_capital) for r in rows(db)] == [
+        (1, None, None), (2, None, None), (3, PERIOD, CAPITAL)]
+    assert stop(client, user, response.json()["id"]).status_code == 201
+    db.rollback()
+    with pytest.raises(IntegrityError, match="ck_strategy_deployments_run"):
+        _insert(db, id="new", user_id=user.id, strategy_version_id=version_id, seq=5, follows=4, action="started",
+                mode="shadow", approval_id=approval["id"], approval_action="approved", canary_eligible=False,
+                canary_reasons='["instruments_not_determined"]')

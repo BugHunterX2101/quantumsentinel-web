@@ -509,7 +509,9 @@ class StrategyDeployment(Base):
     runs under (a foreign key holds it to an approval row of this user and
     version; ``approval_action`` is always 'approved'), its mode, and
     whether a canary could run the version unchanged, with the reasons it
-    could not. A stop names why it stopped.
+    could not, and the period and initial capital the version was validated
+    with (migration 0027), which its sessions run with. A stop names why it
+    stopped.
 
     Append-only (migration 0025's triggers). The CHECKs on the numbering and
     the fields live in the migration only.
@@ -544,6 +546,10 @@ class StrategyDeployment(Base):
     approval_action = Column(String(16), nullable=True)
     canary_eligible = Column(Boolean, nullable=True)
     canary_reasons = Column(JSON, nullable=True)
+    # What the version was validated with (starts only; migration 0027 holds
+    # starts made since to having both, and starts before it have neither).
+    period = Column(String(8), nullable=True)
+    initial_capital = Column(Float, nullable=True)
     stop_reason = Column(String(32), nullable=True)  # owner_stopped | approval_withdrawn (stops only)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 

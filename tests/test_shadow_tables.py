@@ -230,8 +230,10 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
     refused(id="o5", symbol="MSFT")
     refused(id="o5", symbol="MSFT", write_txid=written)
     db.rollback()
-    assert db.execute(select(models.ShadowOrder.symbol, models.ShadowOrder.quantity)
-                      .order_by(models.ShadowOrder.symbol)).all() == [
+    # Sorted here, not by ORDER BY: the database's collation decides where
+    # "^GSPC" falls, and ICU and most OS locales put it first.
+    assert sorted(tuple(row) for row in db.execute(
+        select(models.ShadowOrder.symbol, models.ShadowOrder.quantity))) == [
         ("AAPL", 10.0), ("VOD.L", -25.5), ("^GSPC", 1e-4)]
 
 

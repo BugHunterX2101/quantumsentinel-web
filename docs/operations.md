@@ -78,7 +78,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 
 PostgreSQL 16+ is the only supported database.
 
-- **Migrations.** Alembic, [`backend/migrations`](../backend/migrations) (`0001`-`0027`). Each API process applies pending revisions at startup, serialised by a database lock and atomic through transactional DDL. Workers wait until the schema reaches their code's revision.
+- **Migrations.** Alembic, [`backend/migrations`](../backend/migrations). Each API process applies pending revisions at startup, serialised by a database lock and atomic through transactional DDL. Workers wait until the schema reaches their code's revision.
 - **From SQLite** (releases before 1.3): `python -m backend.manage import-sqlite path/to/quantumsentinel.db` copies every row into an empty PostgreSQL database in one transaction, verifying row counts and the audit hash chain before commit. It refuses a non-empty database.
 - **Duplicate positions** (upgrades from earlier releases): concurrent fills could leave several `positions` rows per asset. Fills now rebuild positions in their own transaction; `python -m backend.manage repair-positions` fixes every user at once and is safe under live order traffic.
 - **Audit chain.**

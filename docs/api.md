@@ -9,7 +9,7 @@ Every route the FastAPI app serves, grouped by area. The interactive schema is a
 | **User** | The `qs_access` HttpOnly cookie, or `Authorization: Bearer <access JWT>` (RS256, `JWT_EXPIRE_SECONDS`, default 900). The cookie wins when both are sent. A cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` also needs this session's `X-CSRF-Token` header; the `qs_csrf` cookie alone is refused (`403`) | `get_current_user` |
 | **Session** | A browser session only: the cookie plus `X-CSRF-Token`. A valid bearer token or API key is refused (`401`), so a script holding a credential cannot take the action. A script driving the user's own browser still passes | `get_session_user` |
 | **Operator** | **User**, and `users.role` is `admin` or `risk_admin` (set with `python -m backend.manage set-role`; never derived from the email). Otherwise `403` | `_is_admin` |
-| **API key** | `X-QS-API-KEY: <key>`, or an HMAC-signed request: `X-QS-Key-ID`, `X-QS-Timestamp` (within ±30 s), `X-QS-Nonce` (single use) and `X-QS-Signature` = HMAC-SHA256 over `METHOD‖path‖timestamp‖nonce‖sha256(body)`. Keys carry `read` and/or `trade` scope | `require_api_scope` |
+| **API key** | `X-QS-API-KEY: <key>`, or an HMAC-signed request: `X-QS-Key-ID`, `X-QS-Timestamp` (within ±30 s), `X-QS-Nonce` (single use) and `X-QS-Signature` = hex HMAC-SHA256, keyed with the key's HMAC secret, of `f"{METHOD}\|\|{path}\|\|{timestamp}\|\|{nonce}\|\|{sha256_hex(body)}"` (literal `\|\|`; `path` without the query string; `timestamp` in integer Unix seconds). Keys carry `read` and/or `trade` scope | `require_api_scope` |
 | **Public** | Nothing | — |
 
 - Login returns `{"token_type": "cookie", "expires_in", "csrf_token", "user"}`; the JWT itself is set only as the `qs_access` HttpOnly cookie.
@@ -196,7 +196,7 @@ All **User**.
 | `GET` | `/api/security/compliance-report` | User | FIPS 203/204 evidence bundle for the caller; states it is not a certification |
 | `POST` | `/api/risk/kill-switch` | User / **Operator** | `user` scope is self-service for the caller's own trading; `global`, `asset` and other users need Operator. Audited |
 | `GET` | `/api/risk/kill-switch` | User | Active switches; non-operators see only those that affect them |
-| `GET` `POST` | `/api/integrations/api-keys` | User | List / create a key with `read` and/or `trade` scope |
+| `GET` `POST` | `/api/integrations/api-keys` | User | List / create a key with `read` and/or `trade` scope. Creation returns the raw `api_key`, its `id` (the `X-QS-Key-ID`) and the `hmac_secret`, once; only a hash and an encrypted secret are stored |
 | `DELETE` | `/api/integrations/api-keys/{key_id}` | User | Revoke, audited |
 | `GET` `POST` | `/api/integrations/webhooks` | User | HTTPS endpoints only; each delivery carries `X-QS-Event` and `X-QS-Signature: sha256=<HMAC-SHA256>` |
 | `DELETE` | `/api/integrations/webhooks/{hook_id}` | User | Remove |

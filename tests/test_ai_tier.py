@@ -164,6 +164,18 @@ def test_in_production_the_ai_worker_refuses_every_trusted_secret(name):
     assert ai_settings.load(_settings(**{name: "x"})).environment == "development"
 
 
+def test_every_trusted_database_password_is_a_trusted_secret():
+    """Every database password the production compose file keeps from the
+    services that load its env file, but the AI worker's own, is one the AI
+    worker refuses: a role added later cannot be left out."""
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "docker-compose.production.yml").read_text(encoding="utf-8"))
+    passwords = set(compose["x-no-db-passwords"]) - {"DB_AI_WORKER_PASSWORD"}
+    assert {"POSTGRES_PASSWORD", "DB_APP_PASSWORD", "DB_RUNTIME_PASSWORD"} <= passwords
+    assert passwords <= set(ai_settings.TRUSTED_SECRETS)
+
+
 def test_the_worker_will_not_start_in_production_with_a_trusted_secret():
     result = subprocess.run(
         [sys.executable, "-E", "-s", "-m", "backend.ai.worker"], cwd=ROOT, capture_output=True, text=True,

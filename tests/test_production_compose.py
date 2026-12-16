@@ -2,8 +2,9 @@
 """docker-compose.production.yml: which service holds which database credential.
 
 The API connects as qs_app, research workers as qs_research_worker, the
-research evaluator as qs_evaluator, the AI worker as qs_ai_worker, migrations
-run as qs_migrator, backups as qs_backup; only postgres and the one-off provision service see the bootstrap
+research evaluator as qs_evaluator, the strategy runtime as qs_runtime, the
+AI worker as qs_ai_worker, migrations run as qs_migrator, backups as
+qs_backup; only postgres and the one-off provision service see the bootstrap
 superuser's password. Services that load the production env file blank every
 database password variable, so the file cannot leak one into them.
 """
@@ -20,10 +21,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = ROOT / "docker-compose.production.yml"
 PASSWORDS = ("POSTGRES_PASSWORD", "DB_APP_PASSWORD", "DB_RESEARCH_WORKER_PASSWORD", "DB_EVALUATOR_PASSWORD",
-             "DB_AI_WORKER_PASSWORD",
+             "DB_RUNTIME_PASSWORD", "DB_AI_WORKER_PASSWORD",
              "DB_MIGRATOR_PASSWORD", "DB_BACKUP_PASSWORD")
-# Secrets only the API uses (backend/config.py); a research worker or the
-# research evaluator holds none.
+# Secrets only the API uses (backend/config.py); a research worker, the
+# research evaluator or the strategy runtime holds none.
 API_SECRETS = ("JWT_PRIVATE_KEY", "JWT_PUBLIC_KEY", "WEBHOOK_ENCRYPTION_KEY", "PRIVATE_KEY_ENCRYPTION_KEY",
                "REFRESH_TOKEN_SECRET", "CSRF_SECRET", "REDIS_URL")
 # The services allowed to receive each password.
@@ -32,6 +33,7 @@ HOLDERS = {
     "DB_APP_PASSWORD": {"quantumsentinel", "provision"},
     "DB_RESEARCH_WORKER_PASSWORD": {"research-worker", "provision"},
     "DB_EVALUATOR_PASSWORD": {"research-evaluator", "provision"},
+    "DB_RUNTIME_PASSWORD": {"strategy-runtime", "provision"},
     "DB_AI_WORKER_PASSWORD": {"ai-worker", "provision"},
     "DB_MIGRATOR_PASSWORD": {"migrate", "provision"},
     "DB_BACKUP_PASSWORD": {"backup", "provision"},
@@ -54,6 +56,7 @@ def test_each_service_connects_as_its_own_role(services):
     assert url("research-worker").startswith(
         "postgresql+psycopg://qs_research_worker:${DB_RESEARCH_WORKER_PASSWORD")
     assert url("research-evaluator").startswith("postgresql+psycopg://qs_evaluator:${DB_EVALUATOR_PASSWORD")
+    assert url("strategy-runtime").startswith("postgresql+psycopg://qs_runtime:${DB_RUNTIME_PASSWORD")
     assert url("migrate").startswith("postgresql+psycopg://qs_migrator:${DB_MIGRATOR_PASSWORD")
     assert url("provision").startswith("postgresql+psycopg://quantumsentinel:${POSTGRES_PASSWORD")
     assert services["ai-worker"]["environment"]["AI_DATABASE_URL"].startswith(
@@ -73,7 +76,7 @@ def test_services_that_load_the_env_file_blank_every_password_variable(services)
     """Their own password reaches them inside DATABASE_URL; the variables
     themselves would otherwise come straight from the env file."""
     loading = [name for name, service in services.items() if "env_file" in service and name != "provision"]
-    assert loading == ["migrate", "quantumsentinel", "research-worker", "research-evaluator"]
+    assert loading == ["migrate", "quantumsentinel", "research-worker", "research-evaluator", "strategy-runtime"]
     for name in loading:
         for password in PASSWORDS:
             assert services[name]["environment"].get(password) == "", (name, password)
@@ -99,7 +102,7 @@ def test_every_service_can_start_with_every_capability_dropped(services):
     assert set(services["nginx"]["cap_add"]) == {"NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"}
 
 
-@pytest.mark.parametrize("name", ["research-worker", "research-evaluator"])
+@pytest.mark.parametrize("name", ["research-worker", "research-evaluator", "strategy-runtime"])
 def test_research_runs_in_its_own_services(services, name):
     assert services["quantumsentinel"]["environment"]["RESEARCH_WORKER_MODE"] == "external"
     assert services[name]["command"] == ["python", "-m", "backend.worker"]
@@ -107,7 +110,22 @@ def test_research_runs_in_its_own_services(services, name):
     assert services[name]["restart"] == "unless-stopped"
 
 
-@pytest.mark.parametrize("name", ["research-worker", "research-evaluator"])
+def test_the_database_pools_fit_within_postgres_connections(services):
+    """PostgreSQL allows 100 connections by default and keeps 3 for
+    superusers. Each API process and worker has a pool of DB_POOL_SIZE
+    (default 20, no overflow); the AI worker's role is limited to 8."""
+    assert "max_connections" not in str(services["postgres"])
+    pools = {name: int(services[name]["environment"].get("DB_POOL_SIZE", 20))
+             for name in ("quantumsentinel", "research-worker", "research-evaluator", "strategy-runtime")}
+    assert pools["strategy-runtime"] == 5
+    assert "DB_MAX_OVERFLOW" not in str(services)
+    api_processes = int(services["quantumsentinel"]["environment"]["WEB_CONCURRENCY"].split(":-")[1].rstrip("}"))
+    total = pools["quantumsentinel"] * api_processes + sum(
+        size for name, size in pools.items() if name != "quantumsentinel") + 8
+    assert total == 93 and total <= 100 - 3
+
+
+@pytest.mark.parametrize("name", ["research-worker", "research-evaluator", "strategy-runtime"])
 def test_research_services_hold_none_of_the_apis_secrets(services, name):
     environment = services[name]["environment"]
     assert environment["QS_PROCESS_ROLE"] == name
@@ -127,14 +145,15 @@ def test_the_database_has_no_route_out_and_no_route_from_nginx():
         assert services[name]["networks"] == ["data"], name
     assert services["postgres"]["networks"] == ["data", "ai_db"]
     assert services["nginx"]["networks"] == ["edge"]
-    for name in ("quantumsentinel", "research-worker"):
+    # The strategy runtime fetches the bars its paper strategies trade on.
+    for name in ("quantumsentinel", "research-worker", "strategy-runtime"):
         assert services[name]["networks"] == ["data", "edge"], name
 
 
 def test_backups_include_the_dataset_blobs_and_cannot_change_them(services):
     """deploy/backup.sh dumps the database, then copies the blobs; the API
-    reads no blob, so only the worker and a restore write the volume; the
-    research evaluator reads it."""
+    reads no blob, so only the worker, the strategy runtime and a restore
+    write the volume; the research evaluator reads it."""
     assert services["backup"]["entrypoint"] == ["/bin/sh", "/backup.sh", "backup"]
     assert "command" not in services["backup"]
     assert set(services["backup"]["volumes"]) == {
@@ -143,6 +162,7 @@ def test_backups_include_the_dataset_blobs_and_cannot_change_them(services):
                 if volume.startswith("datasets:")}
     assert mounting == {"research-worker": "datasets:/data/datasets", "backup": "datasets:/data/datasets:ro",
                         "research-evaluator": "datasets:/data/datasets:ro",
+                        "strategy-runtime": "datasets:/data/datasets",
                         "restore-datasets": "datasets:/data/datasets"}
 
 
@@ -282,10 +302,10 @@ def test_resolved_configuration_confines_each_password(tmp_path):
         held = {password for password, mark in marks.items() if mark in text}
         allowed = {password for password, holders in HOLDERS.items() if name in holders}
         assert held <= allowed, (name, held - allowed)
-        if name in ("research-worker", "research-evaluator", "ai-worker"):
+        if name in ("research-worker", "research-evaluator", "strategy-runtime", "ai-worker"):
             assert "apimark" not in text and "markredis" not in text
         if name == "quantumsentinel":  # the env file does reach the services that load it
             assert all(api_marks[secret] in text for secret in API_SECRETS if secret != "REDIS_URL")
         seen.add(name)
-    assert {"quantumsentinel", "research-worker", "research-evaluator", "ai-worker", "migrate", "provision",
-            "backup"} <= seen
+    assert {"quantumsentinel", "research-worker", "research-evaluator", "strategy-runtime", "ai-worker",
+            "migrate", "provision", "backup"} <= seen

@@ -1,0 +1,216 @@
+# API reference
+
+Every route the FastAPI app serves, grouped by area. The interactive schema is at `/docs` (Swagger UI) and `/redoc`; the source is [`backend/main.py`](../backend/main.py).
+
+## Authentication
+
+| Auth | What the request carries | Enforced by |
+|---|---|---|
+| **User** | The `qs_access` HttpOnly cookie, or `Authorization: Bearer <access JWT>` (RS256, `JWT_EXPIRE_SECONDS`, default 900). The cookie wins when both are sent. A cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` also needs this session's `X-CSRF-Token` header; the `qs_csrf` cookie alone is refused (`403`) | `get_current_user` |
+| **Session** | A browser session only: the cookie plus `X-CSRF-Token`. A valid bearer token or API key is refused (`401`), so a script holding a credential cannot take the action. A script driving the user's own browser still passes | `get_session_user` |
+| **Operator** | **User**, and `users.role` is `admin` or `risk_admin` (set with `python -m backend.manage set-role`; never derived from the email). Otherwise `403` | `_is_admin` |
+| **API key** | `X-QS-API-KEY: <key>`, or an HMAC-signed request: `X-QS-Key-ID`, `X-QS-Timestamp` (within ±30 s), `X-QS-Nonce` (single use) and `X-QS-Signature` = HMAC-SHA256 over `METHOD‖path‖timestamp‖nonce‖sha256(body)`. Keys carry `read` and/or `trade` scope | `require_api_scope` |
+| **Public** | Nothing | — |
+
+- Login returns `{"token_type": "cookie", "expires_in", "csrf_token", "user"}`; the JWT itself is set only as the `qs_access` HttpOnly cookie.
+- `POST /api/auth/refresh` rotates the refresh token (the `qs_refresh` cookie, scoped to `/api/auth/`). Replaying a used refresh token revokes its whole family.
+- The WebSocket authenticates from the `qs_access` cookie only (never a subprotocol token) and checks `Origin`.
+
+## Research jobs
+
+Research never runs in the request. Every route marked **job** below validates its input, queues a job and answers **`202 Accepted`** with the job and `Location: /api/research/jobs/{job_id}`.
+
+- **Poll** `GET /api/research/jobs/{job_id}` until `status` is `succeeded` (`result` is set), `failed` (`error` holds `status_code` and `detail`) or `cancelled`.
+- **Invalid input** is refused at once (`400`/`422`) and queues nothing.
+- **Limit:** `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` (default 3) queued or running jobs per user; one more is `429`.
+- **Visibility:** a job and its result are visible only to the user who queued it.
+- **Retention:** finished jobs are deleted after `RESEARCH_JOB_RETENTION_DAYS` (default 7).
+- **Cancel:** `POST /api/research/jobs/{job_id}/cancel` dequeues a queued job or kills a running job's process.
+
+### `Idempotency-Key`
+
+- 8 to 128 characters of `A-Z a-z 0-9 _ -`; anything else is `400`.
+- The same request (same endpoint, same JSON body) under the same key returns the first job, whatever its status, and spends nothing.
+- A different request under a used key is `409`.
+- A key is freed when its job is deleted after `RESEARCH_JOB_RETENTION_DAYS`.
+- Exception: when the answer is a job an identical request already queued (a dataset snapshot, or an experiment's run or validation, still queued or running), that job keeps its own key. Once it finishes, a retry under the new key queues a new job.
+
+### `X-Research-Pipeline`
+
+- Names a research pipeline (a budget fixed in advance, `max_jobs` 1 to 10,000); the job spends one place of it.
+- A job spends its place whatever becomes of it: failed, cancelled and deleted jobs still count.
+- A closed or spent pipeline is `409`; someone else's pipeline is `404`.
+- Across all pipelines, a user may queue `RESEARCH_PIPELINE_DAILY_JOBS` (default 100) pipeline jobs per UTC day; one more is `429`.
+- Why: bounding a search before it runs keeps the trial count, and so the Deflated Sharpe discount, honest. See [Trials, pipelines and sweeps](research-lifecycle.md#5-trials-pipelines-and-sweeps).
+
+## Research engine
+
+All **User**, all **job**.
+
+| Method | Endpoint | Computes |
+|---|---|---|
+| `POST` | `/api/research/backtest` | Event-driven backtest with commission, spread, slippage and execution delay |
+| `POST` | `/api/research/event-backtest` | Event-driven backtest with leverage and short-borrow accounting |
+| `POST` | `/api/research/walk-forward` | Rolling or expanding out-of-sample folds, per-fold Sharpe, degradation flag |
+| `POST` | `/api/research/alpha` | IC, rank IC, ICIR, hit rate, IC decay, quantile returns |
+| `POST` | `/api/research/factor-model` | Fama-MacBeth regression with Newey-West t-statistics |
+| `POST` | `/api/research/correlation` | Ledoit-Wolf / OAS shrinkage and PCA-denoised correlation |
+| `POST` | `/api/research/optimize` | Mean-variance, turnover-aware MVO, risk parity, minimum variance, efficient frontier |
+| `POST` | `/api/research/regime` | 2-state Gaussian HMM, Viterbi path, volatility and trend regimes |
+| `POST` | `/api/research/stat-test` | Newey-West and OLS t-tests, bootstrap Sharpe CI (`n_bootstrap`), sign-flip permutation p-value (`n_permutations`), Ljung-Box, Deflated Sharpe; on `returns` (5 to 10,000 finite values) or a stored backtest's returns |
+| `POST` | `/api/research/pairs-trading` | Engle-Granger cointegration (residual ADF), Kalman hedge ratio, z-score signal |
+| `POST` | `/api/research/neutral-strategy` | Dollar-neutral long/short portfolio |
+| `POST` | `/api/research/latency-benchmark` | Per-stage p50/p99 latency, C++ vs Python speedup |
+| `POST` | `/api/research/report` | The 7-section report (keys below) |
+| `GET` | `/api/research/cpp-status` | C++ extension load status, kernel names, active mode (not a job) |
+
+**Report sections:** `executive_summary` · `walk_forward_table` · `factor_premia_table` · `regime_statistics` · `statistical_validation` · `risk_decomposition` · `efficient_frontier`.
+
+## Datasets, strategies and validation
+
+Lifecycle and rules: [research-lifecycle.md](research-lifecycle.md).
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `POST` | `/api/research/datasets` | User · **job** | Snapshot daily bars (`symbols`, `start`, `end` exclusive) as frozen, content-addressed datasets, one per family |
+| `GET` | `/api/research/datasets` | User | The caller's datasets: identity, licence, coverage, blob hashes (`?limit=` ≤ 200) |
+| `GET` | `/api/research/datasets/{dataset_id}` | User | One dataset |
+| `POST` | `/api/research/strategies` | User | Register a strategy spec as a version (`201`); the same spec returns the same version |
+| `GET` | `/api/research/strategies` | User | The caller's versions |
+| `GET` | `/api/research/strategies/{ref}` | User | One version, by id or tag |
+| `POST` | `/api/research/strategies/{version_id}/tags` | User | Tag a version; `409` if the tag names another version |
+| `POST` | `/api/research/strategy-backtest` | User · **job** | Backtest a version on frozen datasets; a tag is resolved at queue time; counts as a trial |
+| `POST` | `/api/research/validation-matrix` | User · **job** | Trial matrix of an evaluation: every version evaluated in its family re-runs on its own datasets, period and capital (T sessions × N trials); the candidate's re-run must reproduce its evaluation (`409`); records no trial |
+| `POST` | `/api/research/strategy-validation` | User · **job** | Build the matrix and judge the candidate against the validation policy: a pre-holdout verdict with every gate's figures and a signed manifest; records no trial |
+| `GET` | `/api/research/strategy-validations` | User | The caller's verdicts |
+| `GET` | `/api/research/strategy-validations/{job_id}` | User | One verdict |
+| `GET` | `/api/research/strategy-validations/{job_id}/manifest` | User | The signed manifest; the signature is verified and names the verdict |
+| `GET` | `/api/research/strategy-validations/{job_id}/matrix` | User | The verdict's trial matrix |
+| `GET` | `/api/research/holdout-evaluations` | User | The caller's holdout attempts and whether each graded one passed; no holdout figure (`?limit=` ≤ 100) |
+
+## Pipelines, sweeps and AI proposals
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `POST` | `/api/research/pipelines` | User | Open a pipeline: `name`, `max_jobs` (`201`) |
+| `GET` | `/api/research/pipelines` | User | The caller's pipelines, with jobs queued and remaining |
+| `GET` | `/api/research/pipelines/{pipeline_id}` | User | One pipeline and its kept jobs |
+| `POST` | `/api/research/pipelines/{pipeline_id}/close` | User | Queue no more jobs; queued jobs still run |
+| `POST` | `/api/research/pipelines/{pipeline_id}/sweeps` | User | Sweep a version over a parameter grid (`201`, `Location: /api/research/sweeps/{sweep_id}`); `409` past the MinBTL bound or the budget, `429` past the daily cap; an `X-Research-Pipeline` header must name the same pipeline (`422`) |
+| `GET` | `/api/research/sweeps/{sweep_id}` | User | MinBTL bound and each candidate with its job and result |
+| `POST` | `/api/research/sweeps/{sweep_id}/advance` | User | Queue the next candidates the active-job limit allows; call until `n_unqueued` is 0 |
+| `GET` | `/api/research/proposals` | User | Model-proposed signals with hypothesis and paper (`?status=`, default `proposed`; `?all=true`; `?before=<created_at>`; `?limit=` ≤ 200) |
+| `GET` | `/api/research/proposals/{proposal_id}` | User | One proposal |
+| `POST` | `/api/research/proposals/{proposal_id}/accept` | **Session** | Accept with the caller's universe, sizing, costs, leverage and risk limits (`201`; `200` for the same choice again; a spec the DSL refuses is `422` and counts as a trial). See [Accepting an AI proposal](research-lifecycle.md#accepting-an-ai-proposal) |
+
+Rationale, statement and quote fields of a proposal are model output: render them as text, never as markup.
+
+## Approval and deployment
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `POST` | `/api/research/strategy-approvals` | **Session** | `{"holdout_evaluation": <job id>}` approves the version a passing grade names (`201`; `200` for the approval in force on the same grade; `409` if the evidence does not allow it or another approval is in force) |
+| `POST` | `/api/research/strategy-approvals/{approval_id}/withdraw` | **Session** | Withdraw, as a new row (`201`; `200` again) |
+| `GET` | `/api/research/strategy-approvals` | User | Approvals and withdrawals; an approval is `in_force` until withdrawn (`?limit=` ≤ 200) |
+| `GET` | `/api/research/strategy-approvals/{approval_id}` | User | One row |
+| `POST` | `/api/research/strategy-deployments` | **Session** | `{"approval_id", "period", "initial_capital"}` starts a shadow deployment (`"mode": "shadow"` is the only mode; `201`; `200` again; `422` if period or capital differ from the validation's; `409` if the approval is not in force or the version already runs) |
+| `POST` | `/api/research/strategy-deployments/{deployment_id}/stop` | **Session** | Stop, as a new row (`201`; `200` again) |
+| `GET` | `/api/research/strategy-deployments` | User | Starts and stops; a start is `running` until stopped (`?limit=` ≤ 200) |
+| `GET` | `/api/research/strategy-deployments/{deployment_id}` | User | One row |
+
+## Jobs and queue
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/api/research/jobs` | User | Recent jobs, newest first, without results (`?limit=` ≤ 100) |
+| `GET` | `/api/research/jobs/{job_id}` | User | Status and queue position; result or error once finished |
+| `POST` | `/api/research/jobs/{job_id}/cancel` | User | Cancel queued, kill running |
+| `GET` | `/api/research/queue` | **Operator** | Queued and running counts, oldest queued age, `workers_online`, `evaluators_online`, `runtimes_online` |
+
+## Microstructure, paper exchange and experiments
+
+> Order-book data here is **synthetic L2** generated from OHLCV bars (`data_source: "synthetic"`), not venue depth. The generator keeps prices on the tick grid, never crosses the book, and trades or cancels only against resting liquidity. External L2 loads through `L2EventStream.from_csv` / `from_records`, which validate the same invariants. Live paper trading (`/api/trading/orders`) is separate and fills at real market prices.
+
+All **User**.
+
+| Method | Endpoint | Notes |
+|---|---|---|
+| `GET` | `/api/microstructure/snapshot/{ticker}` | Synthetic book with OBI, microprice, spread |
+| `POST` | `/api/microstructure/analytics` | Features from supplied bid/ask data |
+| `POST` | `/api/microstructure/replay` | Replay synthetic L2 through the OBI-momentum strategy; `execute` trades through the paper exchange (latency preset, FIFO queue position) |
+| `POST` | `/api/exchange/order` | One order against a synthetic book; deterministic per seed; never touches the paper account |
+| `GET` | `/api/exchange/book/{ticker}` | Synthetic book seeded at the latest price |
+| `POST` | `/api/execution/analysis` | Implementation shortfall: delay + spread + impact + fees |
+| `POST` | `/api/execution/capacity` | Capacity across capital sizes |
+| `GET` | `/api/latency/presets` | `zero`, `colocated`, `datacenter`, `regional`, `cloud`, `cross_region`, `retail` |
+| `POST` | `/api/experiments/create` | Records dataset, parameter and strategy-code hashes, code commit and dependency-lock hash |
+| `GET` | `/api/experiments/{experiment_id}` | One experiment |
+| `POST` | `/api/experiments/{experiment_id}/run` | **job**: run `obi_momentum` on the stored inputs; ML-DSA-signed manifest; a repeat while queued or running returns the same job |
+| `GET` | `/api/experiments/{experiment_id}/manifest` | The manifest as signed, verified with the key that signed it (valid after rotation) |
+| `POST` | `/api/experiments/{experiment_id}/replay` | **job**: verify inputs by hash; re-execute and compare the result hash |
+| `POST` | `/api/experiments/{experiment_id}/validate` | **job**: integrity gates (signature, manifest, inputs, reproduction) plus deployment gates |
+| `POST` | `/api/experiments/{experiment_id}/approve` | **Operator**: four-eyes approval of a validated experiment, audited |
+
+## Trading, portfolio and market data
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
+| `GET` | `/api/trading/orders` | User | Order history |
+| `DELETE` | `/api/trading/orders/{order_id}` | User | Cancel a pending order |
+| `GET` | `/api/portfolio/positions` | User | Mark-to-market positions |
+| `GET` | `/api/portfolio/account` | User | Cash, reserved cash, buying power, equity, exposure |
+| `GET` | `/api/portfolio/risk-metrics` | User | Sharpe, Sortino, Calmar, Omega, VaR and CVaR 95/99, max drawdown, beta, alpha, tracking error, information ratio |
+| `GET` | `/api/portfolio/export` | User | CSV |
+| `GET` | `/api/price/{ticker}` | User | Live price, 5 s cache |
+| `GET` | `/api/asset/info/{ticker}` | User | Instrument type, exchange, market open/closed, 30 s cache |
+| `GET` | `/api/signals/latest` | User | 20 preloaded assets, 20 s cache |
+| `GET` | `/api/signals/asset/{ticker}` | User | Any ticker, 15 s cache |
+| `GET` | `/api/signals/search` | User | `?q=`: matching preloaded tickers, plus the raw query as any world ticker |
+| `POST` | `/api/signals/refresh` | User | Force a recompute |
+| `WS` | `/api/signals/stream` | Cookie | At most 3 sockets per user; sequence-numbered pushes; closes `4401` on expiry or deactivation, `4429` over the limit, `1009` on messages over 64 KB |
+| `GET` `PUT` | `/api/watchlist` | User | Read / replace |
+| `POST` `DELETE` | `/api/watchlist/{ticker}` | User | Add / remove |
+| `GET` `PUT` | `/api/preferences` | User | `preferred_exchanges`, `user_timezone`, `watchlist` |
+| `PATCH` | `/api/user/settings` | User | `beginner_mode` |
+| `GET` `POST` | `/api/strategies` | User | MA-crossover strategies (audited `STRATEGY_CREATED`) |
+| `GET` | `/api/strategies/templates` | Public | `ma-crossover` 20/50 |
+| `POST` | `/api/backtests` | User · **job** | Queue an MA-crossover backtest |
+| `GET` | `/api/backtests` | User | Last 20 |
+
+## Security, risk and integrations
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `POST` | `/api/auth/register` | Public | Argon2id; constant work whether or not the email exists |
+| `POST` | `/api/auth/login` | Public | Sets `qs_access`, `qs_refresh`, `qs_csrf` cookies |
+| `POST` | `/api/auth/refresh` | `qs_refresh` cookie | Rotate refresh token, new access cookie |
+| `POST` | `/api/auth/logout` | `qs_refresh` cookie | Revoke this refresh token, clear cookies |
+| `POST` | `/api/auth/logout-all` | User | Revoke every refresh family |
+| `POST` | `/api/auth/pqc-handshake` | User | Hybrid X25519 + ML-KEM-768; client nonce single-use for 300 s |
+| `GET` | `/api/security/health` | User | The caller's key ages and rotation status, server key age |
+| `POST` | `/api/security/rotate-keys` | User | New ML-KEM-768 or ML-DSA-65 key pair for the caller; old one revoked; audited and webhooked |
+| `GET` | `/api/security/server-keys` | User | Current and historical server signing-key fingerprints, and the pinned `TRUSTED_SERVER_DSA_FINGERPRINT` |
+| `GET` | `/api/security/audit-log` | User | The caller's audit events, each ML-DSA-65 signature verified (`?limit=`, default 50) |
+| `GET` | `/api/security/audit-chain` | **Operator** | Verify the hash chain: links since the last check, or all with `?full=true` |
+| `GET` | `/api/security/compliance-report` | User | FIPS 203/204 evidence bundle for the caller; states it is not a certification |
+| `POST` | `/api/risk/kill-switch` | User / **Operator** | `user` scope is self-service for the caller's own trading; `global`, `asset` and other users need Operator. Audited |
+| `GET` | `/api/risk/kill-switch` | User | Active switches; non-operators see only those that affect them |
+| `GET` `POST` | `/api/integrations/api-keys` | User | List / create a key with `read` and/or `trade` scope |
+| `DELETE` | `/api/integrations/api-keys/{key_id}` | User | Revoke, audited |
+| `GET` `POST` | `/api/integrations/webhooks` | User | HTTPS endpoints only; each delivery carries `X-QS-Event` and `X-QS-Signature: sha256=<HMAC-SHA256>` |
+| `DELETE` | `/api/integrations/webhooks/{hook_id}` | User | Remove |
+| `GET` | `/api/sdk/portfolio` | API key `read` | Positions, account, risk metrics |
+| `POST` | `/api/sdk/orders` | API key `trade` | Same pipeline as `/api/trading/orders` |
+
+## Platform
+
+| Method | Endpoint | Auth | Notes |
+|---|---|---|---|
+| `GET` | `/health/live` | Public | Liveness |
+| `GET` | `/health/ready` | Public | Readiness: `SELECT 1` on PostgreSQL, `PING` on Redis when configured |
+| `GET` | `/metrics` | User | Prometheus exposition |
+| `GET` | `/api/meta` | Public | Product, version, FIPS flags, tracked assets, exchanges |
+| `GET` | `/api/exchanges` | Public | Exchanges with market-hours status |
+| `GET` | `/api/algorithms` | Public | The PQC algorithm registry |
+| `GET` | `/docs`, `/redoc`, `/openapi.json` | Public | Generated API schema |

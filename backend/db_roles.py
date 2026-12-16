@@ -116,6 +116,11 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "research_trial_evaluations": ("SELECT", "INSERT"),
     "research_workers": DML,
     "server_signing_keys": DML,
+    # Shadow sessions and the orders they intend, which only the strategy
+    # runtime writes (RUNTIME_TABLE_PRIVILEGES); the API reads them.
+    # Append-only (migration 0026's triggers).
+    "shadow_orders": ("SELECT",),
+    "shadow_sessions": ("SELECT",),
     "signals": DML,
     "strategies": DML,
     # A person's approvals of strategy versions and their withdrawals
@@ -234,10 +239,11 @@ EVALUATOR_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
 
 # The strategy runtime's privileges: the worker loop (backend/worker.py) as
 # QS_PROCESS_ROLE strategy-runtime, which claims only the runtime tier's job
-# kinds and does no housekeeping. Only what that loop uses: the tables a
-# shadow run reads and writes are added with the code that reads and writes
-# them (R7-3b). It holds no privilege on trades, positions, paper_accounts or
-# order_security_records, so the database refuses any order it might place.
+# kinds and does no housekeeping. Only what that loop uses, and the shadow
+# tables it alone writes; what a shadow run reads (its deployment, version and
+# datasets) is added with the code that reads it (R7-3b-3). It holds no
+# privilege on trades, positions, paper_accounts or order_security_records,
+# so the database refuses any order it might place.
 RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # The worker waits at startup until the schema is at its code's revision.
     "alembic_version": ("SELECT",),
@@ -251,6 +257,10 @@ RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "research_workers": DML,
     # The worker registers the server key it signs audit events with.
     "server_signing_keys": ("SELECT", "INSERT"),
+    # Each session's book and its intended orders, append-only (migration
+    # 0026): it reads the book it continues and adds the next session.
+    "shadow_orders": ("SELECT", "INSERT"),
+    "shadow_sessions": ("SELECT", "INSERT"),
 }
 
 # The AI tier's tables, in the AI schema (migration 0012). The AI worker runs

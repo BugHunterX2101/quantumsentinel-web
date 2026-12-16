@@ -67,7 +67,8 @@ class TestMigrations:
             conn.execute(text("ALTER TABLE research_workers DROP COLUMN role"))
             # Revision 0024's approvals reference the holdout and validation
             # tables, so they go first, after 0025's deployments that
-            # reference them.
+            # reference them and 0026's shadow tables that reference those.
+            conn.execute(text("DROP TABLE shadow_orders, shadow_sessions"))
             conn.execute(text("DROP TABLE strategy_deployments, strategy_approvals"))
             # And revision 0011 these; then 0009's; then 0008's; then 0007's; then 0006's.
             conn.execute(text("DROP TABLE holdout_evaluations, holdout_attempts"))

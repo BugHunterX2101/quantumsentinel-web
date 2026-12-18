@@ -71,9 +71,17 @@ so taken is stored and registered as a one-bar dataset of provider
 provenance names, with status ``provisional``, and it is checked against the
 second sources as any close is. The next session, whose snapshot holds the
 history API's close of that day, records each provisional close it replaces
-(``replaced``: the history dataset, its close and the difference) and
-continues the book restated as usual: a replacement is recorded, and is not a
-trigger (design decision 7). If the history API never publishes the day,
+(``replaced``: the history dataset, its close and the difference), and a
+replacement is recorded, not a trigger (design decision 7). It continues the
+book restated in its snapshot's units, but a provisional close is not a bar
+of the earlier snapshot: restated by it, a holding would be scaled by the
+revision to keep its provisional value. So the fallback also records the
+symbol's close of the session before (``anchor``), a final bar in both
+snapshots, and the next session restates that holding by the change of that
+close alone (``_restatable``): the revision moves the book's value at the
+next session's first bar, as a price move does, never its share count. An
+order filled at a provisional close stays filled at it; ``replaced`` gives
+the difference. If the history API never publishes the day,
 the next session waits for it, as before the fallback; carrying a
 provisional close into later sessions is a follow-up.
 
@@ -235,7 +243,8 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
             "period": deployment.period, "initial_capital": deployment.initial_capital,
             "previous": None if previous is None else {"seq": previous.seq, "as_of": previous.as_of.isoformat(),
                                                        "end_state": previous.end_state,
-                                                       "provisional": _provisional_closes(previous.provenance)}}
+                                                       "provisional": _provisional_closes(previous.provenance),
+                                                       "anchors": _anchors(previous.provenance)}}
 
 
 def _provisional_closes(provenance) -> dict[str, float]:
@@ -244,6 +253,16 @@ def _provisional_closes(provenance) -> dict[str, float]:
     if not (isinstance(provenance, dict) and provenance.get("scheme") == PROVENANCE_SCHEME):
         return {}
     return {entry["symbol"]: entry["close"] for entry in provenance["symbols"] if entry["status"] == PROVISIONAL}
+
+
+def _anchors(provenance) -> dict[str, list]:
+    """The anchor of each close a recorded session took from the quote API,
+    {symbol: [day, close]}: the symbol's close of the session before, in that
+    session's snapshot (``_fallback``); none as in _provisional_closes."""
+    if not (isinstance(provenance, dict) and provenance.get("scheme") == PROVENANCE_SCHEME):
+        return {}
+    return {entry["symbol"]: [entry["fallback"]["anchor"]["as_of"], entry["fallback"]["anchor"]["close"]]
+            for entry in provenance["symbols"] if entry["status"] == PROVISIONAL}
 
 
 def bars_sha256(dates: list[str], closes: dict[str, list[float]]) -> str:
@@ -522,7 +541,7 @@ def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str
         raise TaskError(409, f"{waiting} ({', '.join(lacking)}); a close from the quote API is taken from "
                              f"{opens.isoformat()}")
     sources = data.datasets_used()
-    closes, quotes = [], {}
+    closes, quotes, anchors = [], {}, {}
     for ticker in lacking:
         listing = _listing(sources, ticker)
         market = (market_calendars.market_for(listing[1]["instrument_type"], listing[1]["exchange"])
@@ -541,6 +560,7 @@ def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str
             raise TaskError(409, f"{waiting}, and the quote API gives no close of it for {ticker}: {reason}")
         identity, instrument = listing
         quotes[ticker] = quote
+        anchors[ticker] = {"as_of": before.isoformat(), "close": float(raw[("Close", ticker)][pd.Timestamp(before)])}
         closes.append(dataset_providers.QuoteClose(ticker, as_of, quote.previous_close, identity.family,
                                                    identity.session_boundary, instrument))
     request = dataset_providers.SnapshotRequest(tuple(lacking), as_of, as_of + dt.timedelta(days=1))
@@ -554,7 +574,8 @@ def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str
     return ({ticker: found[ticker][1] for ticker in lacking},
             {ticker: {"source": FALLBACK_SOURCE, "dataset_id": found[ticker][0],
                       "quote_time": _utc_iso(quotes[ticker].market_time),
-                      "period_start": _utc_iso(quotes[ticker].period_start)} for ticker in lacking})
+                      "period_start": _utc_iso(quotes[ticker].period_start),
+                      "anchor": anchors[ticker]} for ticker in lacking})
 
 
 def _spliced(raw: pd.DataFrame, as_of: dt.date, closes: dict[str, float]) -> pd.DataFrame:
@@ -566,6 +587,34 @@ def _spliced(raw: pd.DataFrame, as_of: dt.date, closes: dict[str, float]) -> pd.
     for ticker, close in closes.items():
         frame.loc[day, ("Close", ticker)] = close
     return frame
+
+
+def _restatable(end_state: dict, anchors: dict[str, list], raw: pd.DataFrame, closes: dict[str, float]) -> dict:
+    """``end_state`` ready for event_simulator.restate_state(..., ``closes``),
+    the new snapshot's closes of the session it ended on. restate_state
+    scales each holding by the state's close over the new one: for a final
+    bar, the change of units since the earlier snapshot (a split, or a
+    dividend in the total-return series). A provisional close differs from
+    the history API's by its revision as well, so for each symbol of
+    ``anchors`` (_anchors: the day and close of a bar final in the earlier
+    snapshot) the state's close is replaced by the one that scales its
+    holding by the change of that bar's close alone, read from ``raw``, the
+    new snapshot (module docstring)."""
+    if not anchors:
+        return end_state
+    restated = []
+    for ticker, close in end_state["closes"]:
+        if ticker in anchors:
+            day, earlier = anchors[ticker]
+            column = raw[("Close", ticker)] if ("Close", ticker) in raw.columns else pd.Series(dtype=float)
+            later = column.get(pd.Timestamp(day), float("nan"))
+            later = None if pd.isna(later) else float(later)
+            if not _positive(later):
+                raise TaskError(409, f"The close of {ticker} on {day}, from which its provisional close is "
+                                     "restated, is not in today's data")
+            close = closes[ticker] * earlier / later
+        restated.append([ticker, close])
+    return {**end_state, "closes": restated}
 
 
 def _intents(end_state: dict, allow_short: bool) -> list[tuple[str, float]]:
@@ -614,6 +663,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         as_of = req.as_of
     # The last session's closes that came from the quote API: this session records their replacement.
     provisional = (previous.get("provisional") or {}) if previous is not None else {}
+    anchors = (previous.get("anchors") or {}) if previous is not None else {}
     with market_data.session(None, until=as_of) as data:
         try:
             raw = market_data.download(tickers, prepared["period"])
@@ -682,9 +732,10 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
             provenance["replaced"].append({
                 "symbol": ticker, "as_of": previous["as_of"], "provisional": provisional[ticker],
                 "dataset_id": dataset_id, "close": close, "diff_bp": _diff_bp(close, provisional[ticker])})
+        restated = {t: closes[t][last - 1] for t in tickers}
+        book = _restatable(previous["end_state"], anchors, raw, restated)
         try:
-            start_state = event_simulator.restate_state(previous["end_state"],
-                                                        {t: closes[t][last - 1] for t in tickers})
+            start_state = event_simulator.restate_state(book, restated)
         except ValueError as exc:
             log.error("shadow session of %s on %s: the stored book could not be restated: %s",
                       req.deployment_id, as_of, exc)
@@ -738,8 +789,21 @@ def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
 
 _PROVENANCE_KEYS = {"scheme", "primary", "tolerance_bp", "symbols", "replaced"}
 _ENTRY_KEYS = {"symbol", "close", "status", "checks", "fallback"}
-_FALLBACK_KEYS = {"source", "dataset_id", "quote_time", "period_start"}
+_FALLBACK_KEYS = {"source", "dataset_id", "quote_time", "period_start", "anchor"}
 _REPLACED_KEYS = {"symbol", "as_of", "provisional", "dataset_id", "close", "diff_bp"}
+
+
+def _anchor_ok(anchor, as_of: dt.date) -> bool:
+    """Whether a fallback's ``anchor`` is a positive close of a day before
+    ``as_of``. Its close is the job process's, as its end state is: the next
+    session restates the holding by it (``_restatable``)."""
+    if not (isinstance(anchor, dict) and set(anchor) == {"as_of", "close"} and isinstance(anchor["as_of"], str)
+            and _positive(anchor["close"])):
+        return False
+    try:
+        return dt.date.fromisoformat(anchor["as_of"]) < as_of
+    except ValueError:
+        return False
 
 
 def _aware_time(value) -> bool:
@@ -827,7 +891,8 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
         if fallback is not None:
             if not (isinstance(fallback, dict) and set(fallback) == _FALLBACK_KEYS
                     and fallback["source"] == FALLBACK_SOURCE and cite(fallback["dataset_id"], FALLBACK_SOURCE)
-                    and _aware_time(fallback["quote_time"]) and _aware_time(fallback["period_start"])):
+                    and _aware_time(fallback["quote_time"]) and _aware_time(fallback["period_start"])
+                    and _anchor_ok(fallback["anchor"], as_of)):
                 return False
             reads.append((fallback["dataset_id"], as_of, entry["symbol"], entry["close"]))
         if entry["status"] != (PROVISIONAL if fallback is not None else _status(entry["checks"])):

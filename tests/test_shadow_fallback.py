@@ -11,6 +11,7 @@ close of a day not published (its row there, with no close, as Yahoo serves
 LSE and XETRA stocks the morning after), and fakes the quote API's answer
 (conftest blocks the network).
 """
+import copy
 import datetime as dt
 
 import numpy as np
@@ -19,7 +20,7 @@ import pytest
 from sqlalchemy import select
 
 from backend import models
-from backend.services import live_quotes, shadow_runs
+from backend.services import live_quotes, shadow_runs, strategy_spec
 from backend.services.live_quotes import SessionQuote
 from market_helpers import fake_market
 from test_shadow_runs import deployed, orders, quotes, refused, run, sessions  # noqa: F401
@@ -55,7 +56,7 @@ def serve(monkeypatch, tmp_path, until: str, now: dt.datetime, unpublished: dict
           rowless: dict[str, str] | None = None):
     """Serve the market to ``until`` as the history API does at ``now``,
     with the close of each {day: symbol} of ``unpublished`` not published,
-    and no row at all for each {day: symbol} of ``rowless``."""
+    and no row at all for each {day: symbol} of ``rowless``; the fake fetch."""
     frame = prices()
     frame = frame[frame.index <= pd.Timestamp(until)].copy()
     for day, symbol in (unpublished or {}).items():
@@ -64,6 +65,7 @@ def serve(monkeypatch, tmp_path, until: str, now: dt.datetime, unpublished: dict
     for day, symbol in (rowless or {}).items():
         history = fake.frames[symbol]
         fake.frames[symbol] = history[history.index.date != dt.date.fromisoformat(day)]
+    return fake
 
 
 def quoting(monkeypatch, answers: dict[str, SessionQuote | None]) -> list[str]:
@@ -101,7 +103,7 @@ def entry(view, symbol):
 
 
 # The session of 2024-03-26 (a Tuesday) fills at the close of the 27th, 20:00 UTC: its deadline.
-T, FILL = "2024-03-26", "2024-03-27"
+BEFORE, T, FILL = "2024-03-25", "2024-03-26", "2024-03-27"
 
 
 def provisional_session(client, db, monkeypatch, tmp_path, previous_close: float):
@@ -228,7 +230,8 @@ def test_a_close_the_history_api_has_not_published_comes_from_the_quote_api_near
     assert (bbb["status"], bbb["close"], bbb["checks"]) == ("provisional", previous_close, [])
     assert bbb["fallback"] == {"source": "yahoo_quote", "dataset_id": bbb["fallback"]["dataset_id"],
                                "quote_time": "2024-03-27T18:55:00+00:00",
-                               "period_start": "2024-03-27T13:30:00+00:00"}
+                               "period_start": "2024-03-27T13:30:00+00:00",
+                               "anchor": {"as_of": BEFORE, "close": close_of("BBB", BEFORE)}}
     # The other closes are the history API's, with no fallback.
     assert [(e["symbol"], e["status"], e["fallback"]) for e in result["provenance"]["symbols"] if e is not bbb] == [
         ("AAA", "single_source", None), ("CCC", "single_source", None)]
@@ -333,6 +336,79 @@ def test_a_provisional_close_the_history_api_never_publishes_holds_the_next_sess
     assert [s.as_of.isoformat() for s in sessions(db)] == [T]
 
 
+def engine_starts(monkeypatch) -> list:
+    """The start state each engine run is given, in order."""
+    starts, engine = [], strategy_spec.run_event_backtest
+
+    def run_event_backtest(*args, **kwargs):
+        starts.append(copy.deepcopy(kwargs.get("start_state")))
+        return engine(*args, **kwargs)
+
+    monkeypatch.setattr(strategy_spec, "run_event_backtest", run_event_backtest)
+    return starts
+
+
+def _book(state) -> dict:
+    return {key: dict(state[key]) for key in ("positions", "avg_costs", "orders", "closes")}
+
+
+# BBB's closes, shaped so that the moving averages cross on BEFORE: the session
+# of BEFORE stages a buy, which fills at the close of T.
+CROSSING = {**{d.date(): 100 * 0.995 ** i for i, d in enumerate(pd.bdate_range("2024-02-12", "2024-03-22"))},
+            **{dt.date.fromisoformat(d): c for d, c in
+               {BEFORE: 130.0, T: 131.0, FILL: 132.0, "2024-03-28": 133.0}.items()}}
+
+
+def crossing(fake, dividend: float = 0.0):
+    """Serve BBB's prices as CROSSING (a price left out stays out), with
+    ``dividend`` going ex on FILL."""
+    frame = fake.frames["BBB"].copy()
+    days = frame.index.date
+    for column in ("Open", "High", "Low", "Close", "Adj Close"):
+        frame[column] = [v if pd.isna(v) else CROSSING.get(d, v) for d, v in zip(days, frame[column])]
+    frame.loc[days == dt.date.fromisoformat(FILL), "Dividends"] = dividend
+    fake.frames["BBB"] = frame
+
+
+@pytest.mark.parametrize("dividend", [0.0, 1.5], ids=["no-corporate-action", "a-dividend-ex-the-next-day"])
+def test_a_revised_provisional_close_moves_the_books_value_and_never_its_holdings(
+        client, db, market, monkeypatch, tmp_path, dividend):
+    """The next session restates the book by the change of units alone,
+    measured on the close of the session before T (a final bar in both
+    snapshots), so the revision of a provisional close reaches the book's
+    value, as a price move would, and never its share count. Restating by
+    the symbol's own close of T, as for a final bar, would scale its holding
+    by 1.02 to keep the provisional value for good."""
+    _, deployment = deployed(client, db, monkeypatch)
+    crossing(serve(monkeypatch, tmp_path, BEFORE, at(T, 12)))
+    quoting(monkeypatch, {})
+    assert run(db, deployment["id"], BEFORE)["status"] == "succeeded"
+    history = CROSSING[dt.date.fromisoformat(T)]
+    crossing(serve(monkeypatch, tmp_path, T, at(FILL, 19), unpublished={T: "BBB"}))
+    quoting(monkeypatch, {"BBB": quote(history * 1.02, FILL)})
+    assert run(db, deployment["id"], T)["status"] == "succeeded"
+    recorded = sessions(db)[-1]
+    assert recorded.provenance["symbols"][SYMBOLS.index("BBB")]["status"] == "provisional"
+    ended = _book(recorded.end_state)
+    assert ended["positions"]["BBB"] > 0  # bought at the provisional close
+    crossing(serve(monkeypatch, tmp_path, FILL, at("2024-03-28", 12)), dividend)
+    starts = engine_starts(monkeypatch)
+    view = run(db, deployment["id"], FILL)
+
+    assert view["status"] == "succeeded", view
+    [start] = starts
+    started = _book(start)
+    # A dividend going ex on FILL lowers every earlier close by one factor (CRSP), the close of T included.
+    units = 1 - dividend / history
+    assert started["closes"]["BBB"] == pytest.approx(history * units, rel=1e-12)
+    assert started["positions"]["BBB"] == pytest.approx(ended["positions"]["BBB"] / units, rel=1e-12)
+    assert started["avg_costs"]["BBB"] == pytest.approx(ended["avg_costs"]["BBB"] * units, rel=1e-12)
+    if "BBB" in ended["orders"]:
+        assert started["orders"]["BBB"] == pytest.approx(ended["orders"]["BBB"] / units, rel=1e-12)
+    # Cash and equity are money: the provisional value stands until the session's first bar marks the book.
+    assert (start["cash"], start["equity"]) == (recorded.end_state["cash"], recorded.end_state["equity"])
+
+
 # --------------------------------------------------------------------------
 # What the worker checks before it records a session
 # --------------------------------------------------------------------------
@@ -354,6 +430,10 @@ FALLBACK_MISREPORTS = {
     "fallback-dataset-of-the-primary": lambda r: _bbb(r)["fallback"].update(dataset_id=_primary_dataset(r)),
     "fallback-time-without-offset": lambda r: _bbb(r)["fallback"].update(quote_time="2024-03-27T18:55:00"),
     "fallback-extra-field": lambda r: _bbb(r)["fallback"].update(note="trust me"),
+    "anchor-dropped": lambda r: _bbb(r)["fallback"].pop("anchor"),
+    "anchor-not-before-the-session": lambda r: _bbb(r)["fallback"]["anchor"].update(as_of=T),
+    "anchor-close-not-positive": lambda r: _bbb(r)["fallback"]["anchor"].update(close=0.0),
+    "anchor-extra-field": lambda r: _bbb(r)["fallback"]["anchor"].update(note="trust me"),
     "provisional-close-moved": lambda r: _bbb(r).update(close=_bbb(r)["close"] * 1.01),
     "provisional-unlabelled": lambda r: r.update(labels=[x for x in r["labels"] if x != "provisional_close"]),
     "replaced-made-up": lambda r: r["provenance"]["replaced"].append(
@@ -374,7 +454,6 @@ def test_the_runtime_records_no_session_whose_fallback_a_job_process_misreports(
     assert sessions(db) == []
 
 
-
 def test_the_runtime_records_no_session_passing_a_history_close_off_as_the_quote_apis(
         client, db, market, monkeypatch, tmp_path):
     """BBB's close of T is published; the job process reports it as taken
@@ -386,7 +465,8 @@ def test_the_runtime_records_no_session_passing_a_history_close_off_as_the_quote
     def passed_off(result):
         _bbb(result).update(status="provisional", fallback={
             "source": "yahoo_quote", "dataset_id": _primary_dataset(result),
-            "quote_time": "2024-03-27T18:55:00+00:00", "period_start": "2024-03-27T13:30:00+00:00"})
+            "quote_time": "2024-03-27T18:55:00+00:00", "period_start": "2024-03-27T13:30:00+00:00",
+            "anchor": {"as_of": BEFORE, "close": close_of("BBB", BEFORE)}})
         result["labels"] = sorted({*result["labels"], "provisional_close"})
 
     _, deployment = deployed(client, db, monkeypatch)

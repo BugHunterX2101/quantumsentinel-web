@@ -244,7 +244,9 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
     - each comparison is recomputed;
     - each status and label follows from its checks;
     - each order is sized at the recorded close;
-    - the owner holds each cited dataset, from that source.
+    - the owner holds each cited dataset, from that source;
+    - each compared close is read back from the dataset it cites, for that symbol and day.
+  - So a `verified` or `disagree` status rests on stored bars. A check that says why nothing was compared is the job process's word: the job process does the fetching, so it can leave a symbol `single_source` but cannot make one `verified`. The close a session ran on is the job process's, as its orders and end state are.
   - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none.
 - **Late by the database's clock.**
   - The deadline is the earliest close of the next session across the universe's markets, which each session records (`markets`).

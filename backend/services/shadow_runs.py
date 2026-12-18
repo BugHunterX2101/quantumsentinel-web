@@ -73,7 +73,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from . import dataset_providers, market_data
+from . import dataset_format, dataset_providers, dataset_store, market_data
 from .research_tasks import TaskError, TaskOutput
 
 log = logging.getLogger(__name__)
@@ -308,6 +308,20 @@ def _status(checks: list[dict]) -> str:
     return VERIFIED if compared else UNCONFIRMED
 
 
+def _closes_on(sources, as_of: dt.date) -> dict[str, tuple[str, float, str | None]]:
+    """Each symbol's bar of ``as_of`` in ``sources``, (dataset id, Dataset)
+    pairs: {symbol: (dataset id, close, quote currency)}."""
+    found: dict[str, tuple[str, float, str | None]] = {}
+    for dataset_id, dataset in sources:
+        listed = dataset.table("instruments").columns
+        currency = dict(zip(listed["symbol"].tolist(), listed["currency"].tolist()))
+        bars = dataset.table("bars").columns
+        for symbol, day, close in zip(bars["symbol"].tolist(), bars["session_date"].tolist(), bars["close"].tolist()):
+            if day == as_of:
+                found[symbol] = (dataset_id, float(close), currency.get(symbol))
+    return found
+
+
 def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: dict, as_of: dt.date,
                  closes: dict[str, float]) -> dict:
     """Each symbol's close on ``as_of`` (``closes``) checked against its
@@ -329,15 +343,7 @@ def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: 
             sources, unavailable = data.cross_check(provider, request)
         except dataset_providers.ProviderError as exc:
             sources, unavailable = [], {ticker: str(exc) for ticker in symbols}
-        found: dict[str, tuple[str, float, str]] = {}
-        for dataset_id, dataset in sources:
-            listed = dataset.table("instruments").columns
-            currency = dict(zip(listed["symbol"].tolist(), listed["currency"].tolist()))
-            bars = dataset.table("bars").columns
-            for symbol, day, close in zip(bars["symbol"].tolist(), bars["session_date"].tolist(),
-                                          bars["close"].tolist()):
-                if day == as_of:
-                    found[symbol] = (dataset_id, float(close), currency.get(symbol))
+        found = _closes_on(sources, as_of)
         for ticker in symbols:
             check = {"source": provider.name}
             if ticker not in found:
@@ -516,15 +522,21 @@ def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
     return list(strategy_spec.compile_spec(strategy_registry.spec_of(version)).tickers)
 
 
-def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], labels: list[str],
+def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as_of: dt.date, labels: list[str],
                    orders: list[dict]) -> bool:
-    """Whether a job process's ``provenance`` is one ``_cross_check`` could
-    have given: one entry per symbol of the universe, in its order, each
-    check either compared (its difference recomputed, its agreement held to
-    the tolerance, its dataset one the owner holds from that provider) or
-    explained; each status the one its checks give; the labels single_source
-    and sources_disagree exactly as the statuses give them; and each order
-    sized at its symbol's close."""
+    """Whether a job process's ``provenance`` holds together: one entry per
+    symbol of the universe, in its order, each check either compared (its
+    dataset one the owner holds from that provider, read back here to hold
+    that very close for the symbol on ``as_of``, its difference recomputed,
+    its agreement held to the tolerance) or explained; each status the one
+    its checks give; the labels single_source and sources_disagree exactly
+    as the statuses give them; and each order sized at its symbol's close.
+
+    So a verified or disagree status rests on bars the runtime read back.
+    A check that explains why nothing was compared is taken on the job
+    process's word: it does the fetching, so it can always leave a symbol
+    single_source, never make one verified. The close a symbol ran on is
+    the job process's, as its orders and end state are."""
     if not (isinstance(provenance, dict) and set(provenance) == {"scheme", "primary", "tolerance_bp", "symbols"}
             and provenance["scheme"] == PROVENANCE_SCHEME and provenance["primary"] == PRIMARY_SOURCE
             and provenance["tolerance_bp"] == CROSS_CHECK_TOLERANCE_BP and isinstance(provenance["symbols"], list)):
@@ -566,7 +578,18 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], la
         select(models.DatasetVersion.dataset_id, models.DatasetVersion.provider)
         .join(models.UserDataset, models.UserDataset.dataset_id == models.DatasetVersion.dataset_id)
         .where(models.UserDataset.user_id == user_id, models.DatasetVersion.dataset_id.in_(list(datasets)))).all())
-    return held == datasets
+    if held != datasets:
+        return False
+    # Read back, as dataset_registry._register_snapshot reads every blob a job process stored.
+    from ..config import DATASET_ROOT
+    store = dataset_store.DatasetStore(DATASET_ROOT)
+    try:
+        found = {dataset_id: _closes_on([(dataset_id, store.get(dataset_id))], as_of) for dataset_id in datasets}
+    except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
+        log.error("shadow provenance: a cited dataset could not be read back: %s", exc)
+        return False
+    return all(found[check["dataset_id"]].get(entry["symbol"], (None, None))[1] == check["close"]
+               for entry in entries for check in entry["checks"] if "dataset_id" in check)
 
 
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):
@@ -595,8 +618,8 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
               and _deadline_of(markets, as_of) == deadline  # aware, so never equal to a naive one
               and isinstance(result["bars_sha256"], str)
               and all(isinstance(o, dict) for o in orders)
-              and _provenance_ok(db, deployment.user_id, result["provenance"], _universe(db, deployment), labels,
-                                 orders))
+              and _provenance_ok(db, deployment.user_id, result["provenance"], _universe(db, deployment), as_of,
+                                 labels, orders))
     except (KeyError, TypeError, ValueError) as exc:
         log.error("shadow session %s: malformed result: %s", job_id, exc)
         ok = False

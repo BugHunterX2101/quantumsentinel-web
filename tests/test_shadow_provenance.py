@@ -168,6 +168,18 @@ def _primary_dataset(result):
     return result["market_data"]["datasets"][0]
 
 
+def _second_close_made_up(result, symbol, close):
+    """Report ``close`` as the second source's for ``symbol``, with the
+    difference, agreement, status and labels it would give: a misreport
+    every rule but the read-back holds together."""
+    entry, check = _entry(result, symbol), _check(result, symbol)
+    diff = shadow_runs._diff_bp(close, entry["close"])
+    check.update(close=close, diff_bp=diff, agrees=diff <= shadow_runs.CROSS_CHECK_TOLERANCE_BP)
+    entry["status"] = shadow_runs._status(entry["checks"])
+    result["labels"] = sorted({*result["labels"]} - {"single_source", "sources_disagree"}
+                              | shadow_runs._provenance_labels(result["provenance"]))
+
+
 MISREPORTS = {
     "no-provenance": lambda r: r.pop("provenance"),
     "not-an-object": lambda r: r.update(provenance=[]),
@@ -187,6 +199,9 @@ MISREPORTS = {
     "agreement-flipped": lambda r: _check(r, "BBB").update(agrees=True),
     "diff-not-a-float": lambda r: _check(r, "AAA").update(diff_bp=0),
     "second-close-moved": lambda r: _check(r, "AAA").update(close=_check(r, "AAA")["close"] * 1.02),
+    "disagreement-hidden-by-a-made-up-close": lambda r: _second_close_made_up(r, "BBB", _entry(r, "BBB")["close"]),
+    "agreeing-close-moved-and-recomputed": lambda r: _second_close_made_up(
+        r, "AAA", _check(r, "AAA")["close"] * 1.001),
     "dataset-not-held": lambda r: _check(r, "AAA").update(dataset_id="ds-" + "0" * 60),
     "dataset-of-the-primary": lambda r: _check(r, "AAA").update(dataset_id=_primary_dataset(r)),
     "check-explained-away": lambda r: _entry(r, "BBB").update(checks=[{"source": SECOND, "reason": ""}]),
@@ -200,7 +215,8 @@ MISREPORTS = {
 def test_the_runtime_records_no_session_whose_provenance_a_job_process_misreports(
         client, db, market, monkeypatch, change):
     """BBB disagrees with the second source, AAA and CCC agree: each
-    change makes the reported provenance one _cross_check could not give."""
+    change makes the reported provenance one _cross_check could not give
+    from the datasets it cites."""
     from test_trial_matrix import MisreportsItsResult
 
     second_source(monkeypatch, market, factors={"BBB": 1.03})

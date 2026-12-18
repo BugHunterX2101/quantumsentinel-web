@@ -430,15 +430,31 @@ class MarketData:
             snapshot = (self._provider or default_provider()).snapshot(request)
         except ProviderError as exc:
             raise MarketDataError(str(exc)) from exc
+        for symbol, why in snapshot.unavailable.items():
+            self.unavailable.setdefault(symbol, why)
+        return self._kept(snapshot, request)
+
+    def _kept(self, snapshot, request: SnapshotRequest) -> list[tuple[str, Dataset]]:
+        """Store ``snapshot``'s datasets and record it for the worker to register."""
         stored = [self._store.put(dataset) for dataset in snapshot.datasets]
         self.snapshots.append({
             "provider": snapshot.provider, "provider_client": snapshot.client,
             "retrieved_at": snapshot.retrieved_at.isoformat(), "request": request.as_dict(),
             "stored": [{"dataset_id": s.dataset_id, "sha256": s.sha256} for s in stored],
             "unavailable": dict(snapshot.unavailable)})
-        for symbol, why in snapshot.unavailable.items():
-            self.unavailable.setdefault(symbol, why)
         return [(s.dataset_id, d) for s, d in zip(stored, snapshot.datasets)]
+
+    def cross_check(self, provider, request: SnapshotRequest) -> tuple[list[tuple[str, Dataset]], dict[str, str]]:
+        """A snapshot of ``request`` from a second ``provider``, which a task
+        compares with the prices it read (a shadow session: shadow_runs).
+        It is stored and recorded with the task's own snapshots, so the
+        worker registers it, but never read into a frame: it is not
+        ``used``, its bars are not checked here, and the symbols it lacks
+        are not ``unavailable``. Returns the stored datasets and the symbols
+        it holds none for, with why. The provider's ProviderError passes
+        through."""
+        snapshot = provider.snapshot(request)
+        return self._kept(snapshot, request), dict(snapshot.unavailable)
 
     def record(self) -> dict:
         """What the task's result says about its data, before the worker

@@ -8,12 +8,21 @@ different families (equities, crypto, ...) become separate datasets: their
 sessions are defined differently, and the plan's rule is one family per
 dataset.
 
-``YahooProvider`` (yfinance) is the only provider for now. It is a
+``YahooProvider`` (yfinance) is the provider research reads. It is a
 personal-use prototype source: the yfinance README says Yahoo's API "is
 intended for personal use only", and Yahoo's terms prohibit automated
 collection and commercial reuse. Its datasets carry licence
 ``yahoo-personal-use`` so they can be found and quarantined when a licensed
 vendor replaces it.
+
+``CoinbaseProvider`` (Coinbase Exchange's public REST API) is a second
+source for crypto pairs only: the strategy runtime checks each shadow
+session's closes against it (shadow_runs), and research never reads it: its
+datasets hold the prints as they traded (adjustment "raw"), which
+market_data refuses. Its terms (https://www.coinbase.com/legal/market_data)
+could not be read when it was added (the page refused automated requests),
+so its licence ``coinbase-market-data`` is marked personal use only, with no
+redistribution, until someone reviews them.
 
 What Yahoo serves, measured with yfinance 1.5.2 (2026-10-11):
 
@@ -77,6 +86,10 @@ LICENCES: dict[str, Licence] = {
     "yahoo-personal-use": Licence(
         "yahoo-personal-use", personal_use_only=True, redistribution_allowed=False,
         terms_url="https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html"),
+    # Not reviewed: the terms page refused automated requests (module docstring).
+    "coinbase-market-data": Licence(
+        "coinbase-market-data", personal_use_only=True, redistribution_allowed=False,
+        terms_url="https://www.coinbase.com/legal/market_data"),
 }
 
 
@@ -211,27 +224,27 @@ class YahooProvider:
         groups: dict[tuple[str, str], list[_Symbol]] = {}
         for item in parsed:
             groups.setdefault((item.family, item.session_boundary), []).append(item)
-        datasets = tuple(self._dataset(family, boundary, items)
+        datasets = tuple(_dataset(DatasetIdentity(family=family, provider=self.name,
+                                                  licence_id=self.licence.licence_id, frequency="1d",
+                                                  session_boundary=boundary, adjustment="split",
+                                                  survivorship="current_listings"), items)
                          for (family, boundary), items in sorted(groups.items()))
         return Snapshot(request, self.name, self._client or _yahoo_client(), retrieved_at,
                         datasets, unavailable)
 
-    def _dataset(self, family: str, boundary: str, items: list[_Symbol]) -> Dataset:
-        identity = DatasetIdentity(family=family, provider=self.name,
-                                   licence_id=self.licence.licence_id, frequency="1d",
-                                   session_boundary=boundary, adjustment="split",
-                                   survivorship="current_listings")
 
-        def merged(part: str, schema) -> Table:
-            data = {c.name: [] for c in schema.columns}
-            for item in items:
-                for name, values in getattr(item, part).items():
-                    data[name].extend(values)
-            return Table.build(schema, data)
+def _dataset(identity: DatasetIdentity, items: list[_Symbol]) -> Dataset:
+    """One dataset of ``identity`` holding every symbol of ``items``."""
+    def merged(part: str, schema) -> Table:
+        data = {c.name: [] for c in schema.columns}
+        for item in items:
+            for name, values in getattr(item, part).items():
+                data[name].extend(values)
+        return Table.build(schema, data)
 
-        return Dataset(identity, (merged("bars", BARS_V1), merged("actions", CORPORATE_ACTIONS_V1),
-                                  merged("instrument", INSTRUMENTS_V1), merged("checks", BAR_CHECKS_V1),
-                                  merged("findings", BAR_FINDINGS_V1)))
+    return Dataset(identity, (merged("bars", BARS_V1), merged("actions", CORPORATE_ACTIONS_V1),
+                              merged("instrument", INSTRUMENTS_V1), merged("checks", BAR_CHECKS_V1),
+                              merged("findings", BAR_FINDINGS_V1)))
 
 
 def _parse_yahoo(symbol: str, frame, metadata: Mapping, retrieved_at: dt.datetime) -> _Symbol:
@@ -326,3 +339,163 @@ def _column(frame, name: str) -> np.ndarray:
         return frame[name].to_numpy(dtype=float).reshape(-1)
     except (TypeError, ValueError) as exc:
         raise ProviderError(f"{name} is not numeric") from exc
+
+
+# --------------------------------------------------------------------------
+# Coinbase Exchange (public market data): a second source for crypto
+# --------------------------------------------------------------------------
+#
+# What Coinbase serves, measured 2026-12-16 with no key (GET
+# /products/{BASE-QUOTE}/candles?granularity=86400&start=...&end=...): rows
+# [time, low, high, open, close, volume], newest first, one per UTC day
+# starting at its midnight, both ends of the range included, at most 300
+# rows a request (a longer range is refused with 400), the day still trading
+# included; an unlisted product is a 404. Volume is in the base asset, where
+# Yahoo's crypto volume is in the quote currency. Its closes agreed with
+# Yahoo's within 54 bp on each of 289 days for six pairs (BTC-USD, ETH-USD,
+# SOL-USD, BTC-EUR, DOGE-USD, XRP-USD; medians 1.5 to 5.5 bp over the last
+# 39 days).
+
+COINBASE_CANDLES = "https://api.exchange.coinbase.com/products/{product}/candles"
+# A pair as Yahoo and Coinbase both spell it: BASE-QUOTE (BTC-USD).
+COINBASE_PRODUCT = re.compile(r"([A-Z0-9]{2,10})-([A-Z]{3,5})")
+COINBASE_EXCHANGE = "Coinbase Exchange"
+_COINBASE_PAGE_DAYS = 300        # the most candles one request returns
+_COINBASE_TIMEOUT = (5.0, 10.0)  # connect and read, seconds, per request
+_COINBASE_BUDGET_SECONDS = 30.0  # a whole snapshot; symbols not reached by then are unavailable
+_DAY_SECONDS = 86400
+_EPOCH = dt.date(1970, 1, 1)
+
+CoinbaseFetch = Callable[[str, dt.date, dt.date], list]
+
+
+def _coinbase_fetch(product: str, start: dt.date, end: dt.date) -> list:
+    """The daily candles Coinbase serves for ``product`` (a COINBASE_PRODUCT,
+    checked by the caller: it is part of the URL's path) over the UTC days
+    from ``start`` to ``end`` (exclusive), as it serves them."""
+    import requests
+
+    rows: list = []
+    day = start
+    while day < end:
+        last = min(end - dt.timedelta(days=1), day + dt.timedelta(days=_COINBASE_PAGE_DAYS - 1))
+        try:
+            response = requests.get(
+                COINBASE_CANDLES.format(product=product), timeout=_COINBASE_TIMEOUT,
+                headers={"User-Agent": "quantumsentinel", "Accept": "application/json"},
+                params={"granularity": _DAY_SECONDS, "start": f"{day.isoformat()}T00:00:00Z",
+                        "end": f"{last.isoformat()}T00:00:00Z"})
+        except requests.RequestException as exc:
+            log.warning("coinbase fetch of %s failed: %r", product, exc)
+            raise ProviderError(f"the provider failed ({type(exc).__name__})") from exc
+        if response.status_code == 404:
+            raise ProviderError("the provider lists no such pair")
+        if response.status_code != 200:
+            raise ProviderError(f"the provider answered HTTP {response.status_code}")
+        try:
+            page = response.json()
+        except ValueError as exc:
+            raise ProviderError("the provider's answer is not JSON") from exc
+        if not isinstance(page, list):
+            raise ProviderError("the provider's answer is not a list of candles")
+        rows.extend(page)
+        day = last + dt.timedelta(days=1)
+    return rows
+
+
+def _coinbase_client() -> str:
+    import requests
+
+    return f"coinbase-exchange-rest requests {requests.__version__}"
+
+
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _parse_coinbase(symbol: str, rows, request: SnapshotRequest, retrieved_at: dt.datetime) -> _Symbol:
+    """One pair's bars and instrument row from the candles Coinbase served:
+    the UTC days of the request completed before the retrieval date."""
+    if not isinstance(rows, list):
+        raise ProviderError("the provider's answer is not a list of candles")
+    today = retrieved_at.astimezone(dt.timezone.utc).date()
+    found: dict[dt.date, tuple] = {}
+    for row in rows:
+        if not (isinstance(row, list) and len(row) == 6 and all(_number(v) for v in row)):
+            raise ProviderError("a candle is not six numbers")
+        time, low, high, open_, close, volume = row
+        if time != int(time) or int(time) % _DAY_SECONDS:
+            raise ProviderError("a candle does not start at a UTC midnight")
+        day = _EPOCH + dt.timedelta(days=int(time) // _DAY_SECONDS)
+        if day in found:
+            raise ProviderError(f"the provider served {day.isoformat()} twice")
+        if close <= 0:
+            raise ProviderError(f"the close of {day.isoformat()} is not positive")
+        found[day] = (float(open_), float(high), float(low), float(close), float(volume))
+    # A day still trading (or not yet settled) on the retrieval date is left out.
+    days = sorted(d for d in found if request.start <= d < min(request.end, today))
+    if not days:
+        raise ProviderError("no completed sessions in the requested range")
+    sessions = np.array(days, dtype="datetime64[D]")
+    open_, high, low, close, volume = (list(column) for column in zip(*(found[d] for d in days)))
+    bars = {"symbol": [symbol] * len(days), "session_date": sessions, "open": open_, "high": high,
+            "low": low, "close": close, "volume": volume}
+    actions = {c.name: [] for c in CORPORATE_ACTIONS_V1.columns}
+    actions["ex_date"] = np.array([], dtype="datetime64[D]")
+    instrument = {"symbol": [symbol], "instrument_type": ["crypto"], "exchange": [COINBASE_EXCHANGE],
+                  "timezone": ["UTC"], "currency": [COINBASE_PRODUCT.fullmatch(symbol).group(2)]}
+    try:  # validate this symbol alone, so one bad symbol fails only itself
+        Table.build(BARS_V1, bars)
+        checked = bar_checks.check(symbol, "crypto", COINBASE_EXCHANGE, sessions, bars, today)
+        bars = _kept(bars, checked.keep)
+        Table.build(INSTRUMENTS_V1, instrument)
+        Table.build(BAR_CHECKS_V1, checked.checks)
+        Table.build(BAR_FINDINGS_V1, checked.findings)
+    except DatasetError as exc:
+        raise ProviderError(f"unusable data: {exc}") from exc
+    return _Symbol(symbol, "CRYPTO_SPOT_EOD", "utc-00:00", instrument, bars, actions, checked.checks,
+                   checked.findings)
+
+
+class CoinbaseProvider:
+    """Coinbase Exchange's daily candles for the crypto pairs it lists under
+    the symbol Yahoo uses (BTC-USD): one CRYPTO_SPOT_EOD dataset of UTC days,
+    unadjusted. Every request has a timeout and a snapshot a time budget, so
+    a slow provider costs a shadow session seconds, not its deadline."""
+    name = "coinbase"
+    licence = LICENCES["coinbase-market-data"]
+
+    def __init__(self, fetch: CoinbaseFetch | None = None, client: str | None = None,
+                 clock: Callable[[], dt.datetime] | None = None,
+                 monotonic: Callable[[], float] | None = None, budget_seconds: float = _COINBASE_BUDGET_SECONDS):
+        import time
+
+        self._fetch = fetch or _coinbase_fetch
+        self._client = client
+        self._clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
+        self._monotonic = monotonic or time.monotonic
+        self._budget = budget_seconds
+
+    def snapshot(self, request: SnapshotRequest) -> Snapshot:
+        retrieved_at = self._clock().astimezone(dt.timezone.utc)
+        started = self._monotonic()
+        parsed, unavailable = [], {}
+        for symbol in request.symbols:
+            if not COINBASE_PRODUCT.fullmatch(symbol):
+                unavailable[symbol] = "not a pair the provider could list (BASE-QUOTE)"
+            elif self._monotonic() - started > self._budget:
+                unavailable[symbol] = "the provider's time budget ran out"
+            else:
+                try:
+                    parsed.append(_parse_coinbase(symbol, self._fetch(symbol, request.start, request.end),
+                                                  request, retrieved_at))
+                except ProviderError as exc:
+                    unavailable[symbol] = str(exc)
+        if not parsed:
+            raise ProviderError("no data for any requested symbol: "
+                                + "; ".join(f"{s}: {r}" for s, r in unavailable.items()))
+        identity = DatasetIdentity(family="CRYPTO_SPOT_EOD", provider=self.name, licence_id=self.licence.licence_id,
+                                   frequency="1d", session_boundary="utc-00:00", adjustment="raw",
+                                   survivorship="current_listings")
+        return Snapshot(request, self.name, self._client or _coinbase_client(), retrieved_at,
+                        (_dataset(identity, parsed),), unavailable)

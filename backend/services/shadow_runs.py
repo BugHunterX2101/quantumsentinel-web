@@ -44,6 +44,17 @@ markets (registered with its own), and acts on the newest session every one
 of them shares whose bar is final, if that session's fill session has not
 closed yet (``first_session``); a first session is never late on purpose.
 
+Each session checks the close it acts on of every symbol against a second
+source where one covers the symbol's instrument type (SECOND_SOURCES:
+Coinbase for crypto pairs) and records what it found (``provenance``,
+migration 0028): per symbol, the close it ran on, each second source's
+close with the dataset that holds it or why there was none, and a status:
+``verified`` when they agree within CROSS_CHECK_TOLERANCE_BP, ``disagree``
+when one differs by more, ``single_source`` when none could be compared.
+The second source's snapshot is registered with the session's own but never
+read into its prices, and a second source that fails or is slow leaves its
+symbols single_source without failing the session.
+
 Every session carries the labels ``execution_environment`` SIMULATION and
 ``fill_model`` next_bar_close, and ``labels`` lists what else qualifies it
 (LABELS). Nothing here can place an order: the runtime's database role holds
@@ -55,13 +66,14 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from . import market_data
+from . import dataset_format, dataset_providers, dataset_store, market_data
 from .research_tasks import TaskError, TaskOutput
 
 log = logging.getLogger(__name__)
@@ -80,12 +92,27 @@ FIRST_SESSION_LOOKBACK_DAYS = 14
 FIRST_SESSION_PROBE_PERIOD = "1mo"
 
 # What qualifies a session beyond its environment and fill model:
-SINGLE_SOURCE = "single_source"    # its prices come from one provider, unconfirmed by another
-CURRENCY_MIXED = "currency_mixed"  # its universe is quoted in more than one currency
-BARS_UNCHECKED = "bars_unchecked"  # some bars it read were not checked against a calendar
-BAR_GAPS = "bar_gaps"              # a symbol has no bar on a session of its market in the window
-NO_QUOTE = "no_quote"              # an order it stages has no live quote
-LABELS = frozenset({SINGLE_SOURCE, CURRENCY_MIXED, BARS_UNCHECKED, BAR_GAPS, NO_QUOTE})
+SINGLE_SOURCE = "single_source"        # a symbol's close is not confirmed by a second source (provenance)
+SOURCES_DISAGREE = "sources_disagree"  # a second source's close differs from it by more than the tolerance
+CURRENCY_MIXED = "currency_mixed"      # its universe is quoted in more than one currency
+BARS_UNCHECKED = "bars_unchecked"      # some bars it read were not checked against a calendar
+BAR_GAPS = "bar_gaps"                  # a symbol has no bar on a session of its market in the window
+NO_QUOTE = "no_quote"                  # an order it stages has no live quote
+LABELS = frozenset({SINGLE_SOURCE, SOURCES_DISAGREE, CURRENCY_MIXED, BARS_UNCHECKED, BAR_GAPS, NO_QUOTE})
+
+# Where a session's closes came from (``provenance``, migration 0028).
+PROVENANCE_SCHEME = "qs-shadow-provenance-v1"
+PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
+# The provider each instrument type's closes are checked against; a type
+# with none stays single_source.
+SECOND_SOURCES = {"crypto": dataset_providers.CoinbaseProvider}
+# The most two closes may differ by and still confirm each other, in basis
+# points. Coinbase's closes were within 54 bp of Yahoo's on each of 289 days
+# for six pairs (dataset_providers), so this leaves room for venues that
+# close a little apart; it cannot tell a bar from the next day's on a day the
+# price moved less than this.
+CROSS_CHECK_TOLERANCE_BP = 100.0
+VERIFIED, DISAGREE, UNCONFIRMED = "verified", "disagree", "single_source"
 
 
 class ShadowRunError(ValueError):
@@ -262,6 +289,95 @@ def _deadline_of(markets, as_of: dt.date) -> dt.datetime | None:
     return None if any(w is None for w in windows) else min(w[1] for w in windows)
 
 
+def _positive(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _diff_bp(close: float, primary: float) -> float:
+    """How far a second source's close is from the one a session ran on, in basis points."""
+    return abs(close / primary - 1.0) * 1e4
+
+
+def _status(checks: list[dict]) -> str:
+    """A symbol's status from its checks: disagree if a compared close
+    differs by more than the tolerance, verified if every compared close
+    agrees and there is one, single_source if none could be compared."""
+    compared = [check for check in checks if "agrees" in check]
+    if any(not check["agrees"] for check in compared):
+        return DISAGREE
+    return VERIFIED if compared else UNCONFIRMED
+
+
+def _closes_on(sources, as_of: dt.date) -> dict[str, tuple[str, float, str | None]]:
+    """Each symbol's bar of ``as_of`` in ``sources``, (dataset id, Dataset)
+    pairs: {symbol: (dataset id, close, quote currency)}."""
+    found: dict[str, tuple[str, float, str | None]] = {}
+    for dataset_id, dataset in sources:
+        listed = dataset.table("instruments").columns
+        currency = dict(zip(listed["symbol"].tolist(), listed["currency"].tolist()))
+        bars = dataset.table("bars").columns
+        for symbol, day, close in zip(bars["symbol"].tolist(), bars["session_date"].tolist(), bars["close"].tolist()):
+            if day == as_of:
+                found[symbol] = (dataset_id, float(close), currency.get(symbol))
+    return found
+
+
+def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: dict, as_of: dt.date,
+                 closes: dict[str, float]) -> dict:
+    """Each symbol's close on ``as_of`` (``closes``) checked against its
+    instrument type's second source (SECOND_SOURCES), the session's
+    ``provenance``. The second source's snapshot covers ``as_of`` alone; it
+    is stored and registered with the session's (MarketData.cross_check).
+    A provider that fails, or has no bar of ``as_of`` for a symbol, says why
+    in the symbol's check, which leaves it single_source."""
+    checks: dict[str, list[dict]] = {}
+    groups: dict[type, list[str]] = {}
+    for ticker in tickers:
+        provider = SECOND_SOURCES.get(instruments[ticker]["instrument_type"])
+        if provider is not None:
+            groups.setdefault(provider, []).append(ticker)
+    for provider_type, symbols in groups.items():
+        provider = provider_type()
+        request = dataset_providers.SnapshotRequest(tuple(symbols), as_of, as_of + dt.timedelta(days=1))
+        try:
+            sources, unavailable = data.cross_check(provider, request)
+        except dataset_providers.ProviderError as exc:
+            sources, unavailable = [], {ticker: str(exc) for ticker in symbols}
+        found = _closes_on(sources, as_of)
+        for ticker in symbols:
+            check = {"source": provider.name}
+            if ticker not in found:
+                check["reason"] = unavailable.get(ticker) or f"no bar of {as_of.isoformat()}"
+            elif found[ticker][2] != instruments[ticker]["currency"]:
+                check["reason"] = f"quoted in {found[ticker][2]}, not {instruments[ticker]['currency']}"
+            elif not _positive(closes[ticker]):
+                check["reason"] = "no positive close to compare with"
+            else:
+                dataset_id, close, _ = found[ticker]
+                diff = _diff_bp(close, closes[ticker])
+                check.update(dataset_id=dataset_id, close=close, diff_bp=diff,
+                             agrees=diff <= CROSS_CHECK_TOLERANCE_BP)
+            checks[ticker] = [check]
+    entries = []
+    for ticker in tickers:
+        found_checks = checks.get(ticker, [])
+        entries.append({"symbol": ticker, "close": closes[ticker], "status": _status(found_checks),
+                        "checks": found_checks})
+    return {"scheme": PROVENANCE_SCHEME, "primary": PRIMARY_SOURCE, "tolerance_bp": CROSS_CHECK_TOLERANCE_BP,
+            "symbols": entries}
+
+
+def _provenance_labels(provenance: dict) -> set[str]:
+    """The labels a session's provenance gives it."""
+    statuses = {entry["status"] for entry in provenance["symbols"]}
+    labels = set()
+    if statuses != {VERIFIED}:
+        labels.add(SINGLE_SOURCE)
+    if DISAGREE in statuses:
+        labels.add(SOURCES_DISAGREE)
+    return labels
+
+
 def _intents(end_state: dict, allow_short: bool) -> list[tuple[str, float]]:
     """The orders an end state stages, netted per symbol (in the order first
     staged), as far as their fill is known now: a long-only strategy's sell
@@ -328,6 +444,9 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         dates = panel.date_strings()
         if dates[-1] != as_of.isoformat():
             raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
+        # The panel's last session is as_of (just checked), so these are the closes of as_of.
+        provenance = _cross_check(data, tickers, instruments, as_of,
+                                  {t: float(panel.close[t].to_numpy(dtype=float)[-1]) for t in tickers})
         record = data.record()
     if probe is not None:
         # Registered with the session's own (dataset_registry.record_market_data), so a recorded session
@@ -370,7 +489,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
                        "quote": None if quote is None else {
                            "price": quote[0], "source": QUOTE_SOURCE,
                            "at": dt.datetime.fromtimestamp(quote[1], dt.timezone.utc).isoformat()}})
-    labels = {SINGLE_SOURCE}
+    labels = _provenance_labels(provenance)
     if len({instruments[t]["currency"] for t in tickers}) > 1:
         labels.add(CURRENCY_MIXED)
     if any(t not in data.checks or not data.checks[t].checked for t in tickers):
@@ -383,7 +502,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
               "as_of": as_of.isoformat(), "previous_as_of": previous["as_of"] if previous else None,
               "engine_version": event_simulator.ENGINE_VERSION, "end_state": end_state,
               "bars_sha256": bars_sha256(dates, closes), "deadline_at": deadline.isoformat(),
-              "markets": markets, "labels": sorted(labels), "orders": orders,
+              "markets": markets, "labels": sorted(labels), "orders": orders, "provenance": provenance,
               "sessions": {"first": dates[0], "last": dates[-1], "count": len(dates)},
               "market_data": record}
     audit = {"deployment_id": req.deployment_id, "strategy_version_id": prepared["strategy_version_id"],
@@ -393,6 +512,84 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
 
 # The worker checks a market-data kind's target reads in a market-data session.
 shadow_session.uses_market_data = True
+
+
+def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
+    """The symbols a deployment's version trades, in the order its sessions list them."""
+    from . import strategy_registry, strategy_spec
+
+    version = db.get(models.StrategyVersion, deployment.strategy_version_id)
+    return list(strategy_spec.compile_spec(strategy_registry.spec_of(version)).tickers)
+
+
+def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as_of: dt.date, labels: list[str],
+                   orders: list[dict]) -> bool:
+    """Whether a job process's ``provenance`` holds together: one entry per
+    symbol of the universe, in its order, each check either compared (its
+    dataset one the owner holds from that provider, read back here to hold
+    that very close for the symbol on ``as_of``, its difference recomputed,
+    its agreement held to the tolerance) or explained; each status the one
+    its checks give; the labels single_source and sources_disagree exactly
+    as the statuses give them; and each order sized at its symbol's close.
+
+    So a verified or disagree status rests on bars the runtime read back.
+    A check that explains why nothing was compared is taken on the job
+    process's word: it does the fetching, so it can always leave a symbol
+    single_source, never make one verified. The close a symbol ran on is
+    the job process's, as its orders and end state are."""
+    if not (isinstance(provenance, dict) and set(provenance) == {"scheme", "primary", "tolerance_bp", "symbols"}
+            and provenance["scheme"] == PROVENANCE_SCHEME and provenance["primary"] == PRIMARY_SOURCE
+            and provenance["tolerance_bp"] == CROSS_CHECK_TOLERANCE_BP and isinstance(provenance["symbols"], list)):
+        return False
+    entries = provenance["symbols"]
+    if not all(isinstance(e, dict) and set(e) == {"symbol", "close", "status", "checks"} for e in entries):
+        return False
+    if [e["symbol"] for e in entries] != tickers:
+        return False
+    sources = {provider.name for provider in SECOND_SOURCES.values()}
+    datasets: dict[str, str] = {}
+    for entry in entries:
+        if not (_positive(entry["close"]) and isinstance(entry["checks"], list)):
+            return False
+        for check in entry["checks"]:
+            if not (isinstance(check, dict) and check.get("source") in sources):
+                return False
+            if set(check) == {"source", "reason"}:
+                if not (isinstance(check["reason"], str) and check["reason"]):
+                    return False
+            elif set(check) == {"source", "dataset_id", "close", "diff_bp", "agrees"}:
+                if not (isinstance(check["dataset_id"], str) and _positive(check["close"])
+                        and isinstance(check["agrees"], bool) and isinstance(check["diff_bp"], float)
+                        and math.isclose(check["diff_bp"], _diff_bp(check["close"], entry["close"]),
+                                         rel_tol=1e-12, abs_tol=1e-12)
+                        and check["agrees"] == (check["diff_bp"] <= CROSS_CHECK_TOLERANCE_BP)
+                        and datasets.setdefault(check["dataset_id"], check["source"]) == check["source"]):
+                    return False
+            else:
+                return False
+        if entry["status"] != _status(entry["checks"]):
+            return False
+    if {SINGLE_SOURCE, SOURCES_DISAGREE} & set(labels) != _provenance_labels(provenance):
+        return False
+    closes = {entry["symbol"]: entry["close"] for entry in entries}
+    if any(order["reference_close"] != closes.get(order["symbol"]) for order in orders):
+        return False
+    held = dict(db.execute(
+        select(models.DatasetVersion.dataset_id, models.DatasetVersion.provider)
+        .join(models.UserDataset, models.UserDataset.dataset_id == models.DatasetVersion.dataset_id)
+        .where(models.UserDataset.user_id == user_id, models.DatasetVersion.dataset_id.in_(list(datasets)))).all())
+    if held != datasets:
+        return False
+    # Read back, as dataset_registry._register_snapshot reads every blob a job process stored.
+    from ..config import DATASET_ROOT
+    store = dataset_store.DatasetStore(DATASET_ROOT)
+    try:
+        found = {dataset_id: _closes_on([(dataset_id, store.get(dataset_id))], as_of) for dataset_id in datasets}
+    except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
+        log.error("shadow provenance: a cited dataset could not be read back: %s", exc)
+        return False
+    return all(found[check["dataset_id"]].get(entry["symbol"], (None, None))[1] == check["close"]
+               for entry in entries for check in entry["checks"] if "dataset_id" in check)
 
 
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):
@@ -420,7 +617,9 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
               and isinstance(result["end_state"], dict) and set(labels) <= LABELS
               and _deadline_of(markets, as_of) == deadline  # aware, so never equal to a naive one
               and isinstance(result["bars_sha256"], str)
-              and all(isinstance(o, dict) for o in orders))
+              and all(isinstance(o, dict) for o in orders)
+              and _provenance_ok(db, deployment.user_id, result["provenance"], _universe(db, deployment), as_of,
+                                 labels, orders))
     except (KeyError, TypeError, ValueError) as exc:
         log.error("shadow session %s: malformed result: %s", job_id, exc)
         ok = False
@@ -435,7 +634,8 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
         follows=previous.seq if previous else None, as_of=as_of,
         previous_as_of=previous.as_of if previous else None, engine_version=result["engine_version"],
         end_state=result["end_state"], dataset_ids=list(result["market_data"]["datasets"]),
-        bars_sha256=result["bars_sha256"], job_id=job_id, deadline_at=deadline, markets=markets, labels=labels)
+        bars_sha256=result["bars_sha256"], job_id=job_id, deadline_at=deadline, markets=markets, labels=labels,
+        provenance=result["provenance"])
     try:
         db.add(session)
         db.flush()
@@ -460,5 +660,5 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
                "deadline_at": deadline.isoformat(), "markets": markets, "late": session.late, "labels": labels,
                "orders": [{k: o[k] for k in ("symbol", "quantity", "reference_close", "quote")} for o in orders],
                "equity": result["end_state"].get("equity"), "cash": result["end_state"].get("cash"),
-               "market_data": result["market_data"]}
+               "provenance": result["provenance"], "market_data": result["market_data"]}
     return summary, ("shadow_session", session.id), {**audit, "seq": session.seq, "late": session.late}

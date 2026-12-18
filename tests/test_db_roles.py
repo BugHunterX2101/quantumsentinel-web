@@ -660,9 +660,10 @@ def _a_start_past_its_parents(c: Cluster) -> None:
 # created_at and write_txid are set by migration 0026's trigger.
 SHADOW_SESSION = ("INSERT INTO shadow_sessions (id, deployment_id, user_id, strategy_version_id, deployment_action,"
                   " seq, as_of, engine_version, end_state, dataset_ids, bars_sha256, job_id, deadline_at, late,"
-                  " markets, execution_environment, fill_model, labels) VALUES ('s1', %s, 'u', 'v', 'started', 1,"
-                  " '2026-12-14', 'qs-event-engine-1', '{\"version\": 1}', '[\"ds\"]', repeat('a', 64), 'job',"
-                  " now() + interval '1 hour', false, '[\"US\"]', 'SIMULATION', 'next_bar_close', '[]')")
+                  " markets, execution_environment, fill_model, labels, provenance) VALUES ('s1', %s, 'u', 'v',"
+                  " 'started', 1, '2026-12-14', 'qs-event-engine-1', '{\"version\": 1}', '[\"ds\"]', repeat('a', 64),"
+                  " 'job', now() + interval '1 hour', false, '[\"US\"]', 'SIMULATION', 'next_bar_close', '[]',"
+                  " '{\"symbols\": []}')")
 SHADOW_ORDER = ("INSERT INTO shadow_orders (id, deployment_id, as_of, symbol, quantity, reference_close,"
                 " execution_environment, fill_model) VALUES ('o1', 'dep', '2026-12-14', 'AAPL', 10, 150.5,"
                 " 'SIMULATION', 'next_bar_close')")

@@ -58,6 +58,7 @@
 - **A person decides.** Approving a strategy and starting its deployment need a browser session (cookie + CSRF). Bearer tokens and API keys get `401`.
 - **Shadow runtime.**
   - A dedicated `strategy-runtime` tier runs each deployment's sessions on fresh snapshots and records the intended orders (`next_bar_close`, `SIMULATION`).
+  - Each session records where its closes came from. Crypto closes are checked against Coinbase, and a session is labelled `single_source` unless every close is confirmed.
   - Its database role holds no privilege on any trading table, so the database refuses any order.
 
 **Defence in depth**
@@ -112,6 +113,7 @@ flowchart LR
     API -->|"edge"| Y["Yahoo Finance"]
     W -->|"edge"| Y
     RT -->|"edge"| Y
+    RT -->|"edge"| CB["Coinbase Exchange<br/>crypto cross-check"]
     DS[("datasets volume<br/>write-once blobs")]
     W -- "read-write" --> DS
     RT -- "read-write" --> DS

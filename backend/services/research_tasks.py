@@ -327,11 +327,17 @@ def strategy_trial_config(req: schemas.StrategyBacktestJob) -> dict:
 def _strategy_panel(symbols: list[str], period: str):
     """A strategy universe's closes over the trailing ``period``, aligned on
     the sessions where every symbol has a price."""
-    from . import historical_data
     try:
         raw = market_data.download(symbols, period)
     except market_data.MarketDataError as exc:
         raise TaskError(422, str(exc)) from exc
+    return _aligned_strategy_panel(raw, symbols)
+
+
+def _aligned_strategy_panel(raw, symbols: list[str]):
+    """``raw`` (market_data.download's frame) aligned on the sessions where
+    every symbol has a price, refused if too short to run a strategy on."""
+    from . import historical_data
     panel = historical_data.aligned_panel(raw, symbols, min_rows=STRATEGY_MIN_SESSIONS)
     missing = [s for s in symbols if s not in panel.tickers]
     if missing:

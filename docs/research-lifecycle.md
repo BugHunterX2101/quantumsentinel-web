@@ -233,14 +233,15 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Each order is the strategy's intent for the next session's close (`fill_model` `next_bar_close`, `execution_environment` `SIMULATION`), netted per symbol.
   - A long-only strategy never sells past what it holds.
   - Each order carries the session's close and the live quote seen as the job ran, if any.
-  - A session's `labels` qualify it: `single_source`, `sources_disagree`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
+  - A session's `labels` qualify it: `single_source`, `sources_disagree`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`, `provisional_close`, `provisional_revised`.
 - **Where its closes came from (`provenance`).**
   - Each session checks the close it acts on, for every symbol, against each second source that covers the symbol's instrument type. For now that means Coinbase and Kraken for crypto pairs. It asks each for the session's day only.
   - For each symbol it records the close it ran on, each second source's close with the dataset holding it (or why there was none), and a status:
     - `verified`: every second source was compared and agrees within 100 bp;
     - `disagree`: one differs by more;
-    - `single_source`: otherwise. Either no second source covers the symbol, or one could not be compared (the source failed or ran out of its 30 s budget, it had no bar, or the quote currency differs). One source confirming a close does not verify it while another could not check it.
-  - `single_source` labels the session unless every symbol is `verified`; `sources_disagree` labels it if any symbol disagrees. A disagreement only labels the session: the session still runs on the primary close and is recorded.
+    - `single_source`: otherwise. Either no second source covers the symbol, or one could not be compared (the source failed or ran out of its 30 s budget, it had no bar, or the quote currency differs). One source confirming a close does not verify it while another could not check it;
+    - `provisional`: the close came from Yahoo's quote API (below), whatever its checks found.
+  - `single_source` labels the session unless every symbol's checks verify it; `sources_disagree` labels it if any symbol's checks disagree. A disagreement only labels the session: the session still runs on the primary close and is recorded.
   - The second sources' snapshots are registered with the session's own data but never read into its prices.
   - The runtime checks the provenance before recording it:
     - each symbol's checks name either no source or all of an instrument type's second sources, in their order, so a job process cannot pick which of them a symbol is checked against;
@@ -248,9 +249,21 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
     - each status and label follows from its checks;
     - each order is sized at the recorded close;
     - the owner holds each cited dataset, from that source;
-    - each compared close is read back from the dataset it cites, for that symbol and day.
+    - each compared close is read back from the dataset it cites, for that symbol and day;
+    - each provisional close is read back from its quote-API dataset, and the session's replacements are exactly the last session's provisional closes, each read back from a history dataset the session read.
   - So a `verified` or `disagree` status rests on stored bars. A check that says why nothing was compared is the job process's word: the job process does the fetching, so it can leave a symbol `single_source` but cannot make one `verified`. The close a session ran on is the job process's, as its orders and end state are.
-  - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none.
+  - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none. Scheme `qs-shadow-provenance-v2` adds each symbol's `fallback` and the session's `replaced`; earlier sessions keep v1.
+- **A close from the quote API (the fallback).**
+  - Yahoo's history API can publish a session's close late: at 07:30 UTC on 2026-12-18, LSE and XETRA stocks still had a row for the 17th with no close. A session waits for it (`409`), and the scheduler retries.
+  - Within the last two hours before the session's deadline (`FALLBACK_LEAD`), a symbol whose history API still has no close takes the quote API's previous close instead. That close is the session's close once the next session has opened and traded; before that it is the close of the day before. So it is taken only when:
+    - the symbol's history reaches the session before;
+    - the quote's trading period is the next session of the symbol's market, in its time zone;
+    - that session has opened, and the quote's last trade is from it. Before the open the period already names the new session while the previous close is still the old one, and a pre-open trade can be timed before the open (both measured on 2026-12-18).
+  - Otherwise the session keeps waiting. Each close taken is stored and registered as a one-bar dataset of provider `yahoo_quote`, named in the symbol's provenance (`fallback`), with status `provisional`, and the session is labelled `provisional_close`.
+  - **Replacement.** The next session reads the history API's close of that day and records each provisional close it replaces (`replaced`: the history dataset, its close and the difference). A replacement is recorded, not a trigger. A difference over 100 bp labels the session `provisional_revised`.
+  - **The book after a replacement.** A session continues the book restated in its snapshot's units, by the ratio of each symbol's close of the last session in the two snapshots. A provisional close is not a bar of the earlier snapshot: restated by it, a holding would be scaled by the revision and keep its provisional value for good. So the fallback also records the symbol's close of the session before (`anchor`), a final bar in both snapshots, and the next session restates that holding by the change of that close alone (a split, or a dividend in the total-return series). The revision then moves the book's value at the next session's first bar, as a price move does, and never its share count. An order filled at a provisional close stays filled at that price; `replaced` gives the difference.
+  - **Not yet covered.** If the history API never publishes the day (VOD.L skipped 2026-07-30), the next session cannot continue the book and keeps waiting, as it did before the fallback. Carrying the provisional close into later sessions is a follow-up.
+  - A row Yahoo serves with no close can still carry a dividend going ex that day, which adjusts every earlier close. So a provider snapshot keeps the corporate actions of every completed row, with a close or not.
 - **Late by the database's clock.**
   - The deadline is the earliest close of the next session across the universe's markets, which each session records (`markets`).
   - The runtime recomputes it before recording. The database stamps each session as it is written and marks it `late` past the deadline.

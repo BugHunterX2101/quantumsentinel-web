@@ -456,6 +456,11 @@ class MarketData:
         snapshot = provider.snapshot(request)
         return self._kept(snapshot, request), dict(snapshot.unavailable)
 
+    def datasets_used(self) -> list[tuple[str, Dataset]]:
+        """The datasets that supplied a frame (``used``), as (id, dataset)
+        pairs in id order."""
+        return [(dataset_id, self._sources[dataset_id]) for dataset_id in sorted(self.used)]
+
     def record(self) -> dict:
         """What the task's result says about its data, before the worker
         registers ``snapshots`` (dataset_registry.record_market_data).

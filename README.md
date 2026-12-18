@@ -59,6 +59,7 @@
 - **Shadow runtime.**
   - A dedicated `strategy-runtime` tier runs each deployment's sessions on fresh snapshots and records the intended orders (`next_bar_close`, `SIMULATION`).
   - Each session records where its closes came from. Crypto closes are checked against Coinbase and Kraken. A close is confirmed only when both were compared and agree, and a session is labelled `single_source` unless every close is confirmed.
+  - When Yahoo's history API has not published a close by two hours before the session's deadline, the session takes the quote API's previous close once the next session has opened and traded. That close is stored as its own dataset, marked `provisional`, and the next session records the history API's close that replaces it.
   - Its database role holds no privilege on any trading table, so the database refuses any order.
 
 **Defence in depth**
@@ -212,6 +213,10 @@ sequenceDiagram
     R->>P: run shadow_session
     P->>Y: snapshot daily bars up to the session
     P->>P: calendar checks: the bar is final, no bar on a closed day
+    opt a close not published, within 2 h of the deadline
+        P->>Y: quote API: previous close, once the next session has opened and traded
+        P->>P: store it as a yahoo_quote dataset · status provisional
+    end
     opt crypto symbols
         P->>C: snapshot of the same day (unadjusted, UTC days)
         P->>K: snapshot of the same day (unadjusted, UTC days)
@@ -224,7 +229,8 @@ sequenceDiagram
 ```
 
 - A session refused as not ready (`409`, for example a bar not yet published) is queued again by the scheduler, not retried by the worker.
-- A session's labels say what it ran on, for example `single_source`, `sources_disagree`, `bar_gaps` or `no_quote`.
+- A session's labels say what it ran on, for example `single_source`, `sources_disagree`, `bar_gaps`, `no_quote` or `provisional_close`.
+- The session after a provisional close records the history API's close that replaced it, and is labelled `provisional_revised` if the two differ by more than 100 bp.
 - Both tables are append-only, and each session names the one before it.
 
 ### Hybrid handshake

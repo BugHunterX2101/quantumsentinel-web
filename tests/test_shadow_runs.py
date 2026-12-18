@@ -35,9 +35,11 @@ QUOTE = {"price": 123.45, "source": "yahoo_quote", "at": "2024-02-21T21:00:00+00
 @pytest.fixture(autouse=True)
 def quotes(monkeypatch):
     """Every symbol is quoted at 123.45 as of QUOTED_AT, but those a test
-    adds to the returned set."""
+    adds to the returned set. The quote API gives no previous close (a test
+    of the fallback fakes live_quotes.session_quote itself)."""
     missing = set()
     monkeypatch.setattr(live_quotes, "live_quote", lambda asset: None if asset in missing else (123.45, QUOTED_AT))
+    monkeypatch.setattr(live_quotes, "session_quote", lambda asset: None)
     return missing
 
 

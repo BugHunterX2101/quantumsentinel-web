@@ -29,6 +29,11 @@ pairs, used exactly as Coinbase is. Its terms could not be read either (its
 legal pages refused automated requests), so ``kraken-market-data`` is marked
 the same way.
 
+``YahooQuoteCloses`` serves the closes the strategy runtime took from
+Yahoo's quote API when its history API had not published a session's close
+yet (shadow_runs), as datasets of provider ``yahoo_quote``, so a session
+cites them as it cites every bar it ran on.
+
 What Yahoo serves, measured with yfinance 1.5.2 (2026-10-11):
 
 * No raw prices. "Open"/"High"/"Low"/"Close"/"Volume" are split-adjusted as
@@ -50,8 +55,8 @@ Each symbol's bars are checked against its market's calendar when the
 snapshot is taken (bar_checks): a phantom bar on a closed day is dropped,
 and the dataset records what was dropped, the bars on closed days that were
 kept, the bars no calendar could check and the sessions with no bar.
-Corporate actions are read from every row Yahoo served, dropped bars
-included.
+Corporate actions are read from every row of a completed session Yahoo
+served, dropped bars and rows with no close included.
 """
 from __future__ import annotations
 
@@ -291,10 +296,17 @@ def _parse_yahoo(symbol: str, frame, metadata: Mapping, retrieved_at: dt.datetim
     today = np.datetime64(retrieved_at.astimezone(zone).date(), "D")
     close = _column(frame, "Close")
     # A session still trading (or not yet settled) on the retrieval date is
-    # left out, and so is a row without a close.
-    keep = (sessions < today) & np.isfinite(close)
+    # left out, and so is the bar of a row without a close. That row's
+    # corporate actions are kept: Yahoo serves a completed session with no
+    # close until it publishes one (LSE and XETRA stocks, the morning after,
+    # measured 2026-12-18), and a dividend going ex on it still adjusts every
+    # earlier close, which matters once a close for it comes from elsewhere
+    # (shadow_runs' quote fallback).
+    completed = sessions < today
+    keep = completed & np.isfinite(close)
     if not keep.any():
         raise ProviderError("no completed sessions in the requested range")
+    action_sessions = sessions[completed]
     sessions = sessions[keep]
 
     def prices(name: str) -> list:
@@ -307,8 +319,8 @@ def _parse_yahoo(symbol: str, frame, metadata: Mapping, retrieved_at: dt.datetim
     for column, action in _ACTIONS:
         if column not in frame.columns:
             continue
-        values = _column(frame, column)[keep]
-        for session, value in zip(sessions, values):
+        values = _column(frame, column)[completed]
+        for session, value in zip(action_sessions, values):
             if math.isfinite(value) and value != 0.0:
                 actions["symbol"].append(symbol)
                 actions["ex_date"].append(session)
@@ -348,6 +360,83 @@ def _column(frame, name: str) -> np.ndarray:
         return frame[name].to_numpy(dtype=float).reshape(-1)
     except (TypeError, ValueError) as exc:
         raise ProviderError(f"{name} is not numeric") from exc
+
+
+# --------------------------------------------------------------------------
+# Yahoo's quote API: a session's close before its history API has one
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class QuoteClose:
+    """A symbol's close of ``session`` as Yahoo's quote API gave it, with
+    where the symbol trades as its history dataset says: the dataset's
+    ``family`` and ``session_boundary``, and the symbol's instruments row
+    ``instrument`` (instrument_type, exchange, timezone, currency)."""
+    symbol: str
+    session: dt.date
+    close: float
+    family: str
+    session_boundary: str
+    instrument: Mapping[str, str]
+
+
+class YahooQuoteCloses:
+    """Closes the strategy runtime took from Yahoo's quote API, for a session
+    whose close the history API had not published yet (shadow_runs), served
+    as a snapshot: one bar per symbol, with a close and nothing else, and no
+    corporate actions, checked against the market's calendar as every bar
+    is. The quote API is Yahoo's, so the licence is its history's."""
+    name = "yahoo_quote"
+    licence = LICENCES["yahoo-personal-use"]
+
+    def __init__(self, closes: list[QuoteClose], retrieved_at: dt.datetime, client: str | None = None):
+        self._closes = {close.symbol: close for close in closes}
+        self._retrieved_at = retrieved_at
+        self._client = client
+
+    def snapshot(self, request: SnapshotRequest) -> Snapshot:
+        retrieved_at = self._retrieved_at.astimezone(dt.timezone.utc)
+        parsed, unavailable = [], {}
+        for symbol in request.symbols:
+            close = self._closes.get(symbol)
+            if close is None or not request.start <= close.session < request.end:
+                unavailable[symbol] = "no quote close in the requested range"
+                continue
+            parsed.append(_quote_symbol(close, retrieved_at))
+        if not parsed:
+            raise ProviderError("no quote close for any requested symbol")
+        groups: dict[tuple[str, str], list[_Symbol]] = {}
+        for item in parsed:
+            groups.setdefault((item.family, item.session_boundary), []).append(item)
+        datasets = tuple(_dataset(DatasetIdentity(family=family, provider=self.name,
+                                                  licence_id=self.licence.licence_id, frequency="1d",
+                                                  session_boundary=boundary, adjustment="split",
+                                                  survivorship="current_listings"), items)
+                         for (family, boundary), items in sorted(groups.items()))
+        return Snapshot(request, self.name, self._client or _yahoo_client(), retrieved_at, datasets, unavailable)
+
+
+def _quote_symbol(close: QuoteClose, retrieved_at: dt.datetime) -> _Symbol:
+    """One QuoteClose as a symbol's one bar, checked against its calendar."""
+    instrument = {"symbol": [close.symbol], **{name: [close.instrument.get(name)] for name in
+                                               ("instrument_type", "exchange", "timezone", "currency")}}
+    sessions = np.array([close.session], dtype="datetime64[D]")
+    bars = {"symbol": [close.symbol], "session_date": sessions, "open": [None], "high": [None], "low": [None],
+            "close": [float(close.close)], "volume": [None]}
+    actions = {c.name: [] for c in CORPORATE_ACTIONS_V1.columns}
+    actions["ex_date"] = np.array([], dtype="datetime64[D]")
+    try:
+        Table.build(BARS_V1, bars)
+        checked = bar_checks.check(close.symbol, close.instrument.get("instrument_type"),
+                                   close.instrument.get("exchange"), sessions, bars, retrieved_at.date())
+        Table.build(CORPORATE_ACTIONS_V1, actions)
+        Table.build(INSTRUMENTS_V1, instrument)
+        Table.build(BAR_CHECKS_V1, checked.checks)
+        Table.build(BAR_FINDINGS_V1, checked.findings)
+    except DatasetError as exc:
+        raise ProviderError(f"unusable data: {exc}") from exc
+    return _Symbol(close.symbol, close.family, close.session_boundary, instrument, bars, actions,
+                   checked.checks, checked.findings)
 
 
 # --------------------------------------------------------------------------

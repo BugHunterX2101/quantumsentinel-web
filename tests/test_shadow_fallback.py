@@ -409,6 +409,17 @@ def test_a_revised_provisional_close_moves_the_books_value_and_never_its_holding
     assert (start["cash"], start["equity"]) == (recorded.end_state["cash"], recorded.end_state["equity"])
 
 
+def test_a_provisional_close_whose_anchor_is_gone_from_the_next_snapshot_holds_the_next_session_back(
+        client, db, market, monkeypatch, tmp_path):
+    """Without the close the holding is restated from, the next session
+    cannot tell a change of units from the revision: it waits."""
+    _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    serve(monkeypatch, tmp_path, FILL, at("2024-03-28", 12), rowless={BEFORE: "BBB"})
+    refused(run(db, deployment["id"], FILL), 409,
+            f"The close of BBB on {BEFORE}, from which its provisional close is restated, is not in today's data")
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
 # --------------------------------------------------------------------------
 # What the worker checks before it records a session
 # --------------------------------------------------------------------------

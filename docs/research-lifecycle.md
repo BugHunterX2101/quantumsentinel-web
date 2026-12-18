@@ -13,7 +13,9 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Write-once store.** [`dataset_store.py`](../backend/services/dataset_store.py) keeps each dataset as one write-once file at `qs-ds-sha256-v1/<2 hex>/<hex>` and rehashes it on every read.
 - **Golden vectors** for other implementations: [`tests/fixtures/qs_col_sha256_v1.json`](../tests/fixtures/qs_col_sha256_v1.json).
 - **Providers.** [`dataset_providers.py`](../backend/services/dataset_providers.py) turns symbols and a date range into one dataset per family: equities, indices, crypto, FX and continuous futures.
-  - Yahoo (yfinance) is the only provider, marked `personal_use_only`.
+  - Yahoo (yfinance) is the only provider research reads, marked `personal_use_only`.
+  - Coinbase Exchange's public daily candles are a second source for crypto pairs. Only shadow sessions use them, to check their closes (see [Shadow sessions](#10-shadow-sessions)). Its datasets hold unadjusted prints (`adjustment: raw`), which research refuses to read.
+  - Coinbase's terms could not be read when it was added (the page refused automated requests). Its licence `coinbase-market-data` is therefore marked `personal_use_only` with no redistribution until someone reviews them.
   - Yahoo serves no raw prices. Its bars and dividends are split-adjusted as of the fetch, so its datasets say `adjustment: split`.
   - Crypto bars are UTC days of CoinMarketCap's composite price.
   - Sessions still open at retrieval are left out.
@@ -229,7 +231,21 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Each order is the strategy's intent for the next session's close (`fill_model` `next_bar_close`, `execution_environment` `SIMULATION`), netted per symbol.
   - A long-only strategy never sells past what it holds.
   - Each order carries the session's close and the live quote seen as the job ran, if any.
-  - A session's `labels` qualify it: `single_source`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
+  - A session's `labels` qualify it: `single_source`, `sources_disagree`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
+- **Where its closes came from (`provenance`).**
+  - Each session checks the close it acts on, for every symbol, against a second source wherever one covers the symbol's instrument type. For now that means Coinbase for crypto pairs. It asks for the session's day only.
+  - For each symbol it records the close it ran on, the second source's close with the dataset holding it (or why there was none), and a status:
+    - `verified`: they agree within 100 bp;
+    - `disagree`: they differ by more;
+    - `single_source`: nothing could be compared (no second source, the source failed or ran out of its 30 s budget, no bar, or a different quote currency).
+  - `single_source` labels the session unless every symbol is `verified`; `sources_disagree` labels it if any symbol disagrees. A disagreement only labels the session: the session still runs on the primary close and is recorded.
+  - The second source's snapshot is registered with the session's own data but never read into its prices.
+  - The runtime checks the provenance before recording it:
+    - each comparison is recomputed;
+    - each status and label follows from its checks;
+    - each order is sized at the recorded close;
+    - the owner holds each cited dataset, from that source.
+  - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none.
 - **Late by the database's clock.**
   - The deadline is the earliest close of the next session across the universe's markets, which each session records (`markets`).
   - The runtime recomputes it before recording. The database stamps each session as it is written and marks it `late` past the deadline.

@@ -610,6 +610,9 @@ class ShadowSession(Base):
     execution_environment = Column(String(16), nullable=False, default="SIMULATION")
     fill_model = Column(String(32), nullable=False, default="next_bar_close")
     labels = Column(JSON, nullable=False)
+    # Where each symbol's close came from (shadow_runs._cross_check; migration
+    # 0028 holds sessions written since to having it, and those before have none).
+    provenance = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     write_txid = Column(BigInteger, nullable=False)
 

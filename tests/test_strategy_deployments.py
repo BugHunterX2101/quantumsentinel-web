@@ -10,6 +10,7 @@ market; every row, manifest and signature is the real one).
 import importlib.util
 import math
 import pathlib
+import re
 import threading
 import time
 
@@ -457,7 +458,7 @@ def test_deployments_cannot_be_changed_even_by_the_owner(client, db, market, mon
 
 def _insert(db, **values):
     columns = ", ".join(values)
-    params = ", ".join(f"CAST(:{c} AS json)" if c == "canary_reasons" else f":{c}" for c in values)
+    params = ", ".join(f"CAST(:{c} AS json)" if c in ("canary_reasons", "demotion") else f":{c}" for c in values)
     db.execute(text(f"INSERT INTO strategy_deployments ({columns}, created_at) VALUES ({params}, now())"), values)
 
 
@@ -557,3 +558,91 @@ def test_starts_made_before_migration_0027_stay_as_they_are(client, db, market, 
         _insert(db, id="new", user_id=user.id, strategy_version_id=version_id, seq=5, follows=4, action="started",
                 mode="shadow", approval_id=approval["id"], approval_action="approved", canary_eligible=False,
                 canary_reasons='["instruments_not_determined"]')
+
+
+# --------------------------------------------------------------------------
+# Demotion (R7-4a-1, migration 0029)
+# --------------------------------------------------------------------------
+
+def _migration_0029():
+    path = pathlib.Path(__file__).parents[1] / "backend/migrations/versions/0029_deployment_demotion.py"
+    loaded = importlib.util.spec_from_file_location("migration_0029", path)
+    migration = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(migration)
+    return migration
+
+
+def test_the_database_holds_a_demotion_to_its_trigger_and_what_showed_it(client, db, market, monkeypatch):
+    """A stop on a trigger of decision 7 keeps what showed it, a JSON object;
+    no other row keeps one."""
+    user, version_id, approval = approved(client, db, monkeypatch)
+    started = {"id": "d1", "user_id": user.id, "strategy_version_id": version_id, "seq": 1, "follows": None,
+               "action": "started", "mode": "shadow", "approval_id": approval["id"], "approval_action": "approved",
+               "canary_eligible": False, "canary_reasons": '["instruments_not_determined"]', "period": PERIOD,
+               "initial_capital": CAPITAL}
+    demoted = {"id": "d2", "user_id": user.id, "strategy_version_id": version_id, "seq": 2, "follows": 1,
+               "action": "stopped", "stop_reason": "run_error", "demotion": '{"job_id": "j"}'}
+
+    def refused(**values):
+        with pytest.raises(IntegrityError, match="ck_strategy_deployments_fields"):
+            _insert(db, **values)
+        db.rollback()
+
+    refused(**started, demotion='{"job_id": "j"}')  # a start is no demotion
+    _insert(db, **started)
+    db.commit()
+    for reason in ("owner_stopped", "approval_withdrawn"):
+        refused(**{**demoted, "stop_reason": reason})  # a person's stop shows no trigger
+    for demotion in (None, "null", "[]", '"j"', "1"):
+        refused(**{**demoted, "demotion": demotion})  # a demotion shows its trigger, as an object
+    refused(**{**demoted, "stop_reason": "demoted"})  # not a trigger of decision 7
+    _insert(db, **demoted)
+    db.commit()
+    assert [(r.seq, r.action, r.stop_reason, r.demotion) for r in rows(db)] == [
+        (1, "started", None, None), (2, "stopped", "run_error", {"job_id": "j"})]
+
+
+def test_the_service_demotes_on_the_triggers_the_database_accepts():
+    named = set(re.findall(r"'([a-z_]+)'", _migration_0029().DEMOTIONS))
+    assert named == set(strategy_deployments.DEMOTIONS) and len(named) == 7
+    assert not named & {strategy_deployments.OWNER_STOPPED, strategy_deployments.APPROVAL_WITHDRAWN}
+
+
+def test_a_demotion_outlives_a_downgrade_past_migration_0029_and_the_upgrade_after_it(make_engine):
+    """The table is append-only, so a demotion's stop stays when a downgrade
+    drops ``demotion``: migration 0025's CHECK comes back NOT VALID over it,
+    and so does 0029's when it is upgraded again; each binds the rows written
+    after it."""
+    from alembic import command
+
+    from backend import database
+
+    engine = make_engine(migrated=True)
+
+    def insert(conn, **values):
+        # No user, version or approval rows: their foreign keys are not what is tested.
+        conn.execute(text("SET LOCAL session_replication_role = replica"))
+        _insert(conn, **{"user_id": "u", "strategy_version_id": "v", **values})
+
+    started = dict(action="started", mode="shadow", approval_id="a", approval_action="approved",
+                   canary_eligible=False, canary_reasons='["instruments_not_determined"]', period=PERIOD,
+                   initial_capital=CAPITAL)
+    with engine.begin() as conn:
+        insert(conn, id="d1", seq=1, follows=None, **started)
+        insert(conn, id="d2", seq=2, follows=1, action="stopped", stop_reason="run_error", demotion='{"job_id": "j"}')
+    with engine.begin() as conn:
+        command.downgrade(database._alembic_config(conn), "0028")
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT seq, stop_reason FROM strategy_deployments ORDER BY seq")).all() == [
+            (1, None), (2, "run_error")]
+    with pytest.raises(IntegrityError, match="ck_strategy_deployments_fields"), engine.begin() as conn:
+        insert(conn, id="d3", seq=3, follows=2, **started)
+        insert(conn, id="d4", seq=4, follows=3, action="stopped", stop_reason="run_error")
+    database.migrate(engine)
+    with engine.begin() as conn:
+        assert database.current_revision(conn) == database.head_revision()
+        assert conn.execute(text("SELECT seq, stop_reason, demotion FROM strategy_deployments ORDER BY seq")).all() == [
+            (1, None, None), (2, "run_error", None)]
+    with pytest.raises(IntegrityError, match="ck_strategy_deployments_fields"), engine.begin() as conn:
+        insert(conn, id="d3", seq=3, follows=2, **started)
+        insert(conn, id="d4", seq=4, follows=3, action="stopped", stop_reason="run_error")

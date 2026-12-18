@@ -101,7 +101,8 @@ def _run_target(target: str, params: dict, holdouts: dict | None = None,
     """Run a task, with the dataset holdout starts ``holdouts`` ({family:
     date}) applied to the market data it reads, and what its kind's
     ``prepare`` read from the database, if anything, as its second argument;
-    return ("ok", result, audit, trials) or ("error", status, detail)."""
+    return ("ok", result, audit, trials) or ("error", status, detail,
+    error_code), the last None unless the TaskError gave one."""
     from .services import market_data
     from .services.research_jobs import json_safe
     from .services.research_tasks import TaskError
@@ -110,11 +111,11 @@ def _run_target(target: str, params: dict, holdouts: dict | None = None,
         with market_data.holdouts(holdouts):
             output = task(params) if prepared is None else task(params, prepared)
     except TaskError as exc:
-        return ("error", exc.status_code, exc.detail)
+        return ("error", exc.status_code, exc.detail, exc.error_code)
     except Exception:
         # Details stay in the worker log; users get a generic message.
         log.error("research task %s raised:\n%s", target, traceback.format_exc())
-        return ("error", 500, GENERIC_FAILURE)
+        return ("error", 500, GENERIC_FAILURE, None)
     trials = None
     if output.trials is not None:
         trials = {"family": output.trials.family, "configs": json_safe(output.trials.configs),
@@ -188,7 +189,7 @@ class JobProcess:
         ``on_tick()`` is called about every ``tick_seconds`` while it runs; if
         it returns a string, the child is killed and that string returned
         ("cancelled", "lost", "shutdown"). Otherwise returns the task's
-        ("ok", ...) / ("error", status, detail) tuple, ("timeout",) or
+        ("ok", ...) / ("error", status, detail, error_code) tuple, ("timeout",) or
         ("crashed", exitcode).
         """
         deadline = None  # starts when the child is ready to run the job
@@ -346,7 +347,7 @@ class Worker:
                 prepared = research_jobs._resolve(kind.prepare)(db, job)
             except TaskError as exc:
                 db.rollback()
-                research_jobs.fail(db, job, self.id, attempt, exc.status_code, exc.detail)
+                research_jobs.fail(db, job, self.id, attempt, exc.status_code, exc.detail, exc.error_code)
                 log.info("research job %s -> refused before it ran: %s", job.id, exc.detail)
                 self._heartbeat(db, None, force=True)
                 return
@@ -361,8 +362,8 @@ class Worker:
             if not research_jobs.complete(db, job, self.id, attempt, result, audit, trials):
                 log.warning("research job %s finished after its lease was lost; result discarded", job.id)
         elif status == "error":
-            _, code, detail = outcome
-            research_jobs.fail(db, job, self.id, attempt, code, detail)
+            _, code, detail, error_code = outcome
+            research_jobs.fail(db, job, self.id, attempt, code, detail, error_code)
         elif status == "timeout":
             research_jobs.fail(db, job, self.id, attempt, 504,
                                f"The research job exceeded its {self.timeout_seconds:.0f}-second time limit.")

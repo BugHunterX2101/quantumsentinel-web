@@ -34,6 +34,12 @@ it (research_jobs._outside_limit), so research can neither hold a session
 back past its deadline nor lose a slot to one. What bounds them is this
 loop: at most one queued or running per running deployment.
 
+Before it queues anything, it demotes a running deployment that a trigger of
+design review decision 7 holds for: stopped, with the trigger as its stop
+reason and what showed it (strategy_deployments.demote), and audited. For
+now (R7-4a) the trigger is a run error: a shadow job refused because the
+version cannot run as asked (research_tasks.RUN_ERROR).
+
 Misses are not stored here: a session is missed when its row is late, or
 when the calendars say it existed and no row came by its deadline (R7-4).
 """
@@ -47,7 +53,8 @@ from sqlalchemy.orm import Session, aliased
 
 from .. import models
 from ..config import SHADOW_RETRY_PAUSE_SECONDS
-from . import market_calendars, market_data, research_jobs, shadow_runs, strategy_deployments
+from . import market_calendars, market_data, research_jobs, security_service, shadow_runs, strategy_deployments
+from .research_tasks import RUN_ERROR
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +124,41 @@ def _held(jobs: list[models.ResearchJob], as_of: dt.date | None, now: dt.datetim
     return None
 
 
+def _utc_iso(when: dt.datetime | None) -> str | None:
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when.astimezone(dt.timezone.utc).isoformat()
+
+
+def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.StrategyDeployment | None:
+    """Demote the deployment, and audit it, if its jobs show a trigger of
+    decision 7: for now (R7-4a) a run error, a session refused because the
+    version cannot run as asked (research_tasks.RUN_ERROR), which no retry
+    changes. The stop row, or None if no trigger holds or the deployment no
+    longer runs."""
+    failed = next((j for j in _jobs(db, user_id, deployment_id)
+                   if j.status == research_jobs.FAILED and j.error_code == RUN_ERROR), None)
+    if failed is None:
+        return None
+    demotion = {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
+                "error_status": failed.error_status, "error_detail": failed.error_detail,
+                "failed_at": _utc_iso(failed.finished_at)}
+    row = strategy_deployments.demote(db, deployment_id, RUN_ERROR, demotion)
+    if row is None:
+        db.rollback()
+        return None
+    # Commits the stop first (security_service.write_audit_log).
+    security_service.write_audit_log(
+        db, user_id, strategy_deployments.AUDIT_DEMOTED, "strategy_version", row.strategy_version_id,
+        {"deployment_id": deployment_id, "stop_id": row.id, "seq": row.seq, "stop_reason": row.stop_reason,
+         "demotion": demotion})
+    log.warning("shadow scheduler: deployment %s demoted (%s): job %s: %s", deployment_id, row.stop_reason,
+                failed.id, failed.error_detail)
+    return row
+
+
 def due(db: Session, deployment_id: str, user_id: str) -> tuple[bool, dt.date | None]:
     """Whether the deployment's next session should be queued now, and its
     date (None: the first session, on a date the runtime picks)."""
@@ -144,13 +186,16 @@ def due(db: Session, deployment_id: str, user_id: str) -> tuple[bool, dt.date | 
 
 
 def schedule_once(db: Session) -> int:
-    """One tick: queue every running deployment's due session, and return
-    how many were due."""
+    """One tick: demote every running deployment a trigger holds for
+    (``demote_if_due``), queue every other one's due session, and return how
+    many were queued."""
     queued = 0
     deployments = _running(db)
     db.rollback()
     for deployment_id, user_id in deployments:
         try:
+            if demote_if_due(db, deployment_id, user_id) is not None:
+                continue
             ok, as_of = due(db, deployment_id, user_id)
             db.rollback()
             if not ok:

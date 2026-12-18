@@ -331,7 +331,7 @@ def test_the_task_refuses_a_spec_other_than_the_one_its_job_names():
                                          initial_capital=100_000.0).model_dump()
     outcome = worker._run_target(research_jobs.KINDS["strategy_backtest"].target, params, None,
                                  {"spec": json.loads(strategy_spec.canonical(other))})
-    assert outcome == ("error", 500, "The research job was given another strategy than the one it names")
+    assert outcome == ("error", 500, "The research job was given another strategy than the one it names", None)
 
 
 class SetsAHoldoutMidJob(InlineJobProcess):

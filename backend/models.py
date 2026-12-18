@@ -511,7 +511,8 @@ class StrategyDeployment(Base):
     whether a canary could run the version unchanged, with the reasons it
     could not, and the period and initial capital the version was validated
     with (migration 0027), which its sessions run with. A stop names why it
-    stopped.
+    stopped, and a demotion by the runtime what showed its trigger
+    (migration 0029).
 
     Append-only (migration 0025's triggers). The CHECKs on the numbering and
     the fields live in the migration only.
@@ -550,7 +551,13 @@ class StrategyDeployment(Base):
     # starts made since to having both, and starts before it have neither).
     period = Column(String(8), nullable=True)
     initial_capital = Column(Float, nullable=True)
-    stop_reason = Column(String(32), nullable=True)  # owner_stopped | approval_withdrawn (stops only)
+    # Stops only: owner_stopped | approval_withdrawn, or the trigger the
+    # runtime demoted it on (migration 0029), with what showed it in
+    # ``demotion`` (a JSON object; demotions only).
+    stop_reason = Column(String(32), nullable=True)
+    # None is stored as SQL NULL, not JSON null: migration 0029's check
+    # wants NULL on every row but a demotion.
+    demotion = Column(JSON(none_as_null=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -684,6 +691,9 @@ class ResearchJob(Base):
     result_json = Column(JSON, nullable=True)
     error_status = Column(Integer, nullable=True)   # HTTP-style status of a failure
     error_detail = Column(Text, nullable=True)      # user-safe message, never a traceback
+    # What a failure's status does not say: run_error, a shadow session's
+    # spec that cannot run as asked (migration 0029; failed jobs only).
+    error_code = Column(String(32), nullable=True)
     # The pipeline the job was queued in (its budget paid for it), the step
     # of that pipeline it runs, the caller's idempotency key, and the sha256
     # of the request queued under it (research_jobs.request_fingerprint),

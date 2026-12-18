@@ -468,7 +468,7 @@ def test_the_task_refuses_specs_other_than_the_ones_it_names():
              another),
             ({"candidate": {**candidate, "strategy_version_id": A}, "family": FAMILY, "ledger": {},
               "specs": {version_id: value}}, "The research job was not given the candidate's strategy")):
-        assert worker._run_target(target, params, None, prepared) == ("error", 500, detail)
+        assert worker._run_target(target, params, None, prepared) == ("error", 500, detail, None)
 
 
 def test_the_request_needs_the_evaluation_period_and_capital():

@@ -551,6 +551,8 @@ def view(db: Session, job: models.ResearchJob, include_result: bool = True) -> d
     if job.status == FAILED:
         out["error"] = {"status_code": job.error_status or 500,
                         "detail": job.error_detail or "Research job failed"}
+        if job.error_code is not None:
+            out["error"]["code"] = job.error_code
     if job.status == SUCCEEDED and include_result:
         out["result"] = job.result_json
     return out
@@ -692,7 +694,7 @@ def complete(db: Session, job: models.ResearchJob, worker_id: str, attempt: int,
         # The finalizer refused the outcome (e.g. the experiment changed
         # while the job waited): nothing it wrote is kept; the job fails.
         db.rollback()
-        return fail(db, job, worker_id, attempt, exc.status_code, exc.detail)
+        return fail(db, job, worker_id, attempt, exc.status_code, exc.detail, exc.error_code)
     except Exception:
         db.rollback()
         raise
@@ -702,9 +704,9 @@ def complete(db: Session, job: models.ResearchJob, worker_id: str, attempt: int,
 
 
 def fail(db: Session, job: models.ResearchJob, worker_id: str, attempt: int,
-         status_code: int, detail: str) -> bool:
+         status_code: int, detail: str, error_code: str | None = None) -> bool:
     done = _finish(db, job, worker_id, attempt, status=FAILED,
-                   error_status=int(status_code), error_detail=str(detail)[:2000])
+                   error_status=int(status_code), error_detail=str(detail)[:2000], error_code=error_code)
     db.commit()
     return done
 

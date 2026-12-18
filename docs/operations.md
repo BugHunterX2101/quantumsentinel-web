@@ -52,7 +52,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 | `RESEARCH_JOB_TIMEOUT_SECONDS` | `900` | Hard limit; the job's process is killed |
 | `RESEARCH_JOB_LEASE_SECONDS` | `60` | A job whose worker stops renewing it returns to the queue |
 | `RESEARCH_JOB_MAX_ATTEMPTS` | `2` | Runs before a job lost mid-run is marked failed |
-| `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` | `3` | Queued + running per user |
+| `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` | `3` | Queued + running per user, shadow sessions excluded |
 | `RESEARCH_PIPELINE_DAILY_JOBS` | `100` | Pipeline jobs per user per UTC day; `0` refuses all |
 | `RESEARCH_JOB_RETENTION_DAYS` | `7` | Finished jobs and results are then deleted |
 | `RESEARCH_WORKER_POLL_SECONDS` | `1` | Idle poll interval |

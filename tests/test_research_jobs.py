@@ -163,6 +163,22 @@ class TestApiContract:
         assert main.cancel_research_job(ids[0], user=alice, db=db)["status"] == "cancelled"
         assert main.correlation_endpoint(req, user=alice, db=db).status_code == 202
 
+    def test_the_strategy_runtimes_jobs_are_outside_the_limit(self, db, monkeypatch):
+        """Only the shadow scheduler queues a runtime job (research_jobs._outside_limit): it takes none of
+        the user's research slots, and research at the limit refuses none."""
+        monkeypatch.setattr(research_jobs, "RESEARCH_MAX_ACTIVE_JOBS_PER_USER", 1)
+        alice = make_user(db, "alice@example.com")
+        req = schemas.CorrelationRequest()
+        assert research_jobs._outside_limit() == ("shadow_session",)
+        research_jobs.enqueue(db, alice.id, "shadow_session", {"deployment_id": "d-1", "as_of": None})
+        assert research_jobs.active_jobs(db, alice.id) == 0
+        assert main.correlation_endpoint(req, user=alice, db=db).status_code == 202
+        second = research_jobs.enqueue(db, alice.id, "shadow_session", {"deployment_id": "d-2", "as_of": None})
+        assert second.status == "queued" and research_jobs.active_jobs(db, alice.id) == 1
+        with pytest.raises(HTTPException) as exc:
+            main.correlation_endpoint(req, user=alice, db=db)
+        assert exc.value.status_code == 429 and "You already have 1 research jobs" in exc.value.detail
+
     def test_limit_holds_under_concurrent_submissions(self, Session, monkeypatch):
         monkeypatch.setattr(research_jobs, "RESEARCH_MAX_ACTIVE_JOBS_PER_USER", 3)
         setup = Session()

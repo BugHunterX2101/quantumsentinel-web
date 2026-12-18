@@ -351,6 +351,17 @@ def test_a_sweep_registers_charges_queues_and_runs_its_candidates(db, market):
     assert (ledger["trials"], ledger["sweep_rejections"], ledger["every_trial_evaluated"]) == (6, 1, True)
 
 
+def test_a_shadow_session_takes_none_of_the_slots_a_sweep_queues_into(db, market):
+    """The strategy runtime's jobs are outside the active-job limit (research_jobs._outside_limit), so a
+    session queued for the user leaves a sweep the room it had."""
+    user = make_user(db)
+    datasets = snapshot(db, user)
+    register(db, user)
+    research_jobs.enqueue(db, user.id, "shadow_session", {"deployment_id": "d-1", "as_of": None})
+    created = body(sweep(db, user, pipeline(db, user, max_jobs=10), GRID, datasets))
+    assert (created["n_queued"], created["n_unqueued"]) == (research_jobs.RESEARCH_MAX_ACTIVE_JOBS_PER_USER, 2)
+
+
 def test_the_cap_refuses_a_sweep_that_would_exceed_it_and_writes_nothing(db, market):
     """Two years of data allow seven trials. Six valid candidates fit; with
     two refused points they would be eight."""

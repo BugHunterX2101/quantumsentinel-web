@@ -302,7 +302,8 @@ def enqueue(db: Session, user_id: str, kind: str, params: dict,
             same_as: tuple[str, ...] = (), *, pipeline_id: str | None = None,
             stage: str | None = None, idempotency_key: str | None = None,
             request_hash: str | None = None) -> models.ResearchJob:
-    """Queue a job, or raise QueueFull when the user is at their active limit.
+    """Queue a job, or raise QueueFull when the user is at their active limit
+    (which a strategy-runtime kind is outside: ``_outside_limit``).
 
     With ``same_as`` (names of params fields), a queued or running job of
     this kind in the same pipeline (or outside any, like this one) whose
@@ -381,12 +382,26 @@ def queue_transaction(db: Session, user_id: str):
             raise
 
 
+def _outside_limit() -> tuple[str, ...]:
+    """The kinds RESEARCH_MAX_ACTIVE_JOBS_PER_USER does not cover: the
+    strategy runtime's. The limit bounds a user's share of the research and
+    evaluator workers, which never run them. Only the shadow scheduler queues
+    one (no endpoint takes a kind from a request), for a deployment a person
+    started under an approval, and at most one per deployment at a time
+    (shadow_scheduler.due). Counted, a user's research would hold back their
+    own sessions until they missed their deadlines (design review 3.3 and
+    decision 7), and a session would take a research slot."""
+    return tuple(sorted(name for name, kind in KINDS.items() if kind.tier == RUNTIME))
+
+
 def active_jobs(db: Session, user_id: str) -> int:
-    """The user's queued and running jobs, which RESEARCH_MAX_ACTIVE_JOBS_PER_USER caps."""
+    """The user's queued and running jobs, which RESEARCH_MAX_ACTIVE_JOBS_PER_USER caps:
+    all but the strategy runtime's (``_outside_limit``)."""
     return int(db.execute(
         select(func.count()).select_from(models.ResearchJob).where(
             models.ResearchJob.user_id == user_id,
-            models.ResearchJob.status.in_(ACTIVE))
+            models.ResearchJob.status.in_(ACTIVE),
+            models.ResearchJob.kind.not_in(_outside_limit()))
     ).scalar() or 0)
 
 
@@ -445,9 +460,10 @@ def _enqueue_locked(db: Session, user_id: str, kind: str, params: dict, same_as:
             if all((existing.params_json or {}).get(f) == params.get(f) for f in same_as)), None)
         if duplicate is not None:
             return duplicate
-    active = active_jobs(db, user_id)
-    if active >= RESEARCH_MAX_ACTIVE_JOBS_PER_USER:
-        raise QueueFull(active, RESEARCH_MAX_ACTIVE_JOBS_PER_USER)
+    if kind not in _outside_limit():
+        active = active_jobs(db, user_id)
+        if active >= RESEARCH_MAX_ACTIVE_JOBS_PER_USER:
+            raise QueueFull(active, RESEARCH_MAX_ACTIVE_JOBS_PER_USER)
     if pipeline_id is not None:
         research_pipelines.charge(db, user_id, pipeline_id, RESEARCH_PIPELINE_DAILY_JOBS, utcnow().date())
     return _insert_job(db, user_id, kind, params, pipeline_id, stage, idempotency_key, request_hash)

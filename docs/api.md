@@ -22,7 +22,7 @@ Research never runs in the request. Every route marked **job** below validates i
 
 - **Poll** `GET /api/research/jobs/{job_id}` until `status` is `succeeded` (`result` is set), `failed` (`error` holds `status_code` and `detail`) or `cancelled`.
 - **Invalid input** is refused at once (`400`/`422`) and queues nothing.
-- **Limit:** `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` (default 3) queued or running jobs per user; one more is `429`.
+- **Limit:** `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` (default 3) queued or running jobs per user; one more is `429`. Shadow sessions, which only the scheduler queues, do not count.
 - **Visibility:** a job and its result are visible only to the user who queued it.
 - **Retention:** finished jobs are deleted after `RESEARCH_JOB_RETENTION_DAYS` (default 7).
 - **Cancel:** `POST /api/research/jobs/{job_id}/cancel` dequeues a queued job or kills a running job's process.

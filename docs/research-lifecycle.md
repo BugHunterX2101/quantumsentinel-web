@@ -1,0 +1,256 @@
+# Research lifecycle
+
+This page follows a strategy from a frozen dataset to a shadow deployment. Each rule is enforced in code, and where noted, by the database too. Endpoints are listed in [api.md](api.md). Operator commands and roles are in [operations.md](operations.md).
+
+## 1. Datasets
+
+- **Format.** [`dataset_format.py`](../backend/services/dataset_format.py) defines typed tables:
+  - daily bars, keyed by symbol and session date;
+  - corporate actions;
+  - instruments: exchange, timezone and quote currency.
+- **Content hash.** `qs-col-sha256-v1` covers the values, not a file.
+- **Dataset id.** `qs-ds-sha256-v1:<hex>` also covers the provider, licence, adjustment policy and session boundary, so snapshots that differ in any of them never share an id.
+- **Write-once store.** [`dataset_store.py`](../backend/services/dataset_store.py) keeps each dataset as one write-once file at `qs-ds-sha256-v1/<2 hex>/<hex>` and rehashes it on every read.
+- **Golden vectors** for other implementations: [`tests/fixtures/qs_col_sha256_v1.json`](../tests/fixtures/qs_col_sha256_v1.json).
+- **Providers.** [`dataset_providers.py`](../backend/services/dataset_providers.py) turns symbols and a date range into one dataset per family: equities, indices, crypto, FX and continuous futures.
+  - Yahoo (yfinance) is the only provider, marked `personal_use_only`.
+  - Yahoo serves no raw prices. Its bars and dividends are split-adjusted as of the fetch, so its datasets say `adjustment: split`.
+  - Crypto bars are UTC days of CoinMarketCap's composite price.
+  - Sessions still open at retrieval are left out.
+- **Registry.** [`dataset_registry.py`](../backend/services/dataset_registry.py) records each verified dataset in `dataset_versions` (migration 0004).
+  - CHECK constraints tie the id to the stored manifest.
+  - Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`.
+  - `user_datasets` lists a dataset only to the users who fetched it.
+- **Snapshot job.**
+  - `POST /api/research/datasets` queues it.
+  - The job process fetches the data and stores the blobs under `DATASET_ROOT`.
+  - The worker reads each blob back, rehashes it against its id and the reported file hash, and registers only what verifies.
+
+## 2. Prices for research
+
+- **One path to prices.** Research jobs read prices only through [`market_data.py`](../backend/services/market_data.py), never from yfinance directly.
+- **Which datasets.** Backtest, walk-forward, event backtest, alpha, factor, correlation, optimisation, regime, neutral, pairs, latency and report requests take optional `dataset_ids`: datasets the caller holds. Without them, the job snapshots its symbols first.
+- **Provenance.** The result's `market_data` and the audit event name the datasets the result was computed from. The worker registers a snapshot before it stores the result.
+- **Total return.** Prices keep the layout and meaning of `yf.download(auto_adjust=True)`.
+  - Dividends are added back to the split-adjusted bars with prod(1 − dividend / previous close), Yahoo's own Adj Close formula.
+  - The exception is pence-quoted London listings. They get their whole dividend, where Yahoo's Adj Close adds back a hundredth of it.
+- **Reproducible windows.** `period` is a trailing window that ends at the data's last completed session, so a rerun on a result's `market_data.datasets` computes on the same bars.
+
+## 3. Sealed holdouts
+
+- **Setting one.** An operator sets a dataset family's holdout start with `python -m backend.manage set-holdout` (`dataset_holdouts`, migration 0005).
+- **What jobs see.** Research jobs see only the family's bars and dividends from before the start. `market_data.py` drops the rest before it computes the trailing window, so a job computes exactly what it would on datasets cut at the start.
+- **A start that changes mid-job.** The worker reads the starts before each job. It refuses the result (`409`) if a start changed while the job ran. The result's `market_data.holdouts` and the audit event name the starts that applied.
+- **Only later.** A start can only move later, which releases the old holdout to research. Triggers refuse earlier starts and any `UPDATE`, `DELETE` or `TRUNCATE`.
+- **Limits:**
+  - The held-back rows are still in the blobs the worker can read. This code path keeps them from jobs; storage permissions do not.
+  - Yahoo's prices are split-adjusted when fetched, so a split after the start still scales earlier price levels. Returns are unchanged.
+
+## 4. Strategies
+
+- **A spec is data.** In DSL `qs-strategy-v1` ([`strategy_spec.py`](../backend/services/strategy_spec.py)), a spec names one of the engine's tested templates with its parameters. The compiler turns it into the arguments of `event_simulator.run_event_backtest`. No generated code ever runs.
+
+  | Field | Values |
+  |---|---|
+  | `signal.template` | `ma_crossover`, `momentum` (rebalances every fifth bar), `mean_reversion` |
+  | `sizing.method` | `fixed_fractional`, `volatility_target` |
+  | `cost_model` | `zero_cost`, `retail`, `institutional` |
+  | `execution` | `next_bar_close`: an order fills at the close of the bar after its signal |
+
+- **No defaults.** A spec's canonical form is exactly what was given, after symbols are upper-cased and sorted. Values the engine would clamp or ignore are refused rather than stored.
+- **Integers only.**
+  - Fractions are basis points (`*_bps`), and the mean-reversion band width is in hundredths (`n_std_centi`).
+  - Floats are refused, so an id never depends on how a language prints a float.
+- **Id.** `qs-sv-sha256-v1:<hex>` is the SHA-256 of the spec's canonical JSON (RFC 8785 on a restricted domain). Golden vectors: [`tests/fixtures/qs_sv_sha256_v1.json`](../tests/fixtures/qs_sv_sha256_v1.json).
+- **Declared, not enforced.** `risk_limits` are declared limits. The validation gate checks that a backtest never breached them; nothing enforces them while it runs. `universe.family` selects the data and its holdout.
+- **Target positions.** A signal sets a target position; it does not add to one.
+  - A flat signal closes the position.
+  - A signal in the direction already held keeps the position.
+  - Any other signal trades to the sized target. Without shorting, it can only close.
+- **Immutable versions.** [`strategy_registry.py`](../backend/services/strategy_registry.py) stores rows that never change (migration 0006): a changed strategy is a new version. Registering a spec that already exists keeps the first row and records that this user holds it, so no user learns who else wrote the same spec.
+- **Tags.** A tag is a user's own alias for a version they hold, such as `1.2.0`. It always names the version it was first given to: giving it to another version is refused (`409`). It means nothing to any gate.
+
+## 5. Trials, pipelines and sweeps
+
+- **Server ledger.** [`research_trials.py`](../backend/services/research_trials.py) records every distinct configuration the server evaluated for a user, grouped by research family (the same strategy on the same assets). The Deflated Sharpe test uses at least that many trials.
+- **Evaluations.** A run of a strategy version records:
+  - its Sharpe ratio;
+  - its number of returns;
+  - its return-series id, `qs-returns-v1:<hex>`. Each return r becomes round(r × 10¹²) as a signed 64-bit big-endian integer, and the id hashes those words with SHA-256. [`tests/test_trial_evaluations.py`](../tests/test_trial_evaluations.py) holds a golden vector.
+- **Research pipelines** fix a budget in advance (`max_jobs`, 1 to 10,000).
+  - A job spends its place whatever becomes of it: failed, cancelled and deleted jobs still count.
+  - A closed or spent pipeline refuses more jobs (`409`).
+  - On top of the pipeline budgets, `RESEARCH_PIPELINE_DAILY_JOBS` caps a user's pipeline jobs per UTC day (`429`).
+  - Someone else's pipeline answers `404`.
+- **Sweeps** ([`research_sweeps.py`](../backend/services/research_sweeps.py)) are a pipeline's deterministic search.
+  - **The grid.** A sweep takes one of the caller's strategy versions over a `grid` of its template's signal parameters: 1 to 4 parameters, 1 to 50 distinct whole numbers each, at most 500 points.
+  - **Same data.** Every candidate is backtested on the same frozen `dataset_ids`, `period` and `initial_capital`.
+  - **Signal parameters only.** Anything else would change the strategy's family or produce versions that run identically.
+  - **Refused points still count.** A point refused as a spec is kept with its reason and counts as a trial of the family: in the sweep's admission and in every Deflated Sharpe count of the family.
+  - **MinBTL admission.** A sweep is admitted only if the family's trials, with its own candidates and the unrun candidates of earlier sweeps, stay within the minimum backtest length bound, at a planning Sharpe of 1.0.
+    - The bound is computed on the period, cut to what every dataset covers before the family's holdout.
+    - It allows at most 7 trials on 2 years of data, 45 on 5 years and 724 on 10 years.
+    - A sweep over the bound is refused (`409`) and writes nothing.
+  - **Paid in full up front.** The pipeline pays for every valid candidate when the sweep is created, all or nothing: `409` when its budget cannot, `429` past the daily cap.
+  - **Nothing queues in the background.**
+    - Candidates are queued only as far as `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` leaves room.
+    - Call `POST /api/research/sweeps/{sweep_id}/advance` until `n_unqueued` is 0.
+    - A closed pipeline queues no more candidates, and their budget stays spent.
+  - **Headers.** An `X-Research-Pipeline` header, if sent, must name the pipeline in the path (`422` otherwise). With an `Idempotency-Key`, a retry gets the sweep the first request created and spends nothing.
+
+## 6. Validation
+
+- **The trial matrix** ([`trial_matrix.py`](../backend/services/trial_matrix.py)) is T sessions × N trials.
+  - **Columns.** One for each distinct strategy version among the user's evaluations in the candidate's family. A version registered but never run is not a trial.
+  - **Re-run on the candidate's inputs.** Every version re-runs, with today's engine, on exactly the datasets, period and capital of the candidate's evaluation.
+  - **Reproduce or refuse.** The candidate's own re-run must reproduce its recorded `returns_sha256`; otherwise the matrix is refused and the candidate must be backtested again. A version that cannot re-run refuses the whole matrix, since a missing column would understate the trials.
+  - **Shared columns.** Versions that differ only in fields the engine does not read (`risk_limits`, `universe.family`) share a column.
+  - **Id.** Returns are stored as the integers round(r × 10¹²). The matrix id is `qs-tm-sha256-v1:<hex>`.
+  - **Coverage and counting.** The matrix reports how many of the ledger's trials it covers (`ledger`). Building one records no trial.
+- **The validation policy** ([`validation_policy.py`](../backend/services/validation_policy.py)):
+  - **Policy as data.** Its thresholds are frozen integers, and its id is `qs-vp-sha256-v1:<hex>`, so a verdict stays tied to the exact thresholds it was reached under.
+  - **Pure gates.** No database, clock or randomness.
+  - **Fail closed.** A gate that cannot be evaluated fails.
+
+  | Gate | `qs-validation-policy-v2` (current) |
+  |---|---|
+  | `risk` | Declared drawdown and position limits ≤ 25%; the backtest's drawdown and largest position within them; equity never exhausted |
+  | `deflated_sharpe` | DSR ≥ 0.95 |
+  | `overfitting` | PBO by CSCV ≤ 5%, from ≥ 10 distinct return series, with the first of 16/12/8 splits whose blocks hold ≥ 21 sessions |
+  | `haircut_sharpe` | Sharpe left after the BHY multiple-testing haircut ≥ 0.5 a year |
+  | `t_statistic` | SR × √T ≥ 3.0 |
+  | `backtest_length` | Backtest ≥ minimum backtest length for the family's trials |
+  | `cost_stress` | `haircut_sharpe` and `t_statistic` still pass on the candidate re-run with every cost × 2; a zero-cost candidate fails |
+
+  - **Annualisation.** A Sharpe ratio is annualised only to compare it with a yearly threshold: 365 sessions a year for `CRYPTO_SPOT_EOD`, 252 for the other families.
+  - **v1 and v2.** Policy v1 is v2 without the cost stress, and verdicts reached under it keep its id.
+- **Statistics** ([`validation_stats.py`](../backend/services/validation_stats.py)): pure, per-period and fail-closed, with formulas checked against the papers:
+  - PBO by CSCV: Bailey, Borwein, López de Prado and Zhu, *The Probability of Backtest Overfitting*.
+  - Minimum backtest length: Bailey et al., *Pseudo-Mathematics and Financial Charlatanism*, Notices of the AMS 61(5), 2014.
+  - Haircut Sharpe: Harvey and Liu, *Backtesting*, JPM 2015.
+  - Deflated Sharpe ratio, with an implied number of independent trials: Bailey and López de Prado, JPM 40(5), 2014.
+- **The validation job** ([`strategy_validation.py`](../backend/services/strategy_validation.py)):
+  - **The job process measures.** It builds the matrix, reports the candidate's risk measurements, and re-runs the candidate under the policy's cost multiplier.
+  - **The worker judges.** It accepts the matrix, checks that the candidate's column is its evaluation's return series, and computes the verdict itself. Nothing the job process says about the verdict is kept.
+  - **Stored append-only.** The verdict and the matrix are stored in the transaction that stores the result (migration 0008).
+  - **No trial.** The validation job records none.
+- **Signed manifest v3** ([`validation_manifest.py`](../backend/services/validation_manifest.py), migration 0009):
+  - **What it binds:** the candidate version, the evaluation (its return-series hash and datasets), the family's holdout start, the policy, the trial matrix, the verdict (by hash), the engine version, the dependency lock and the code commit.
+  - **Id:** `qs-vm-sha256-v1:<sha256>` of its canonical JSON.
+  - **Signature:** `ml-dsa:<hex>` with the server's ML-DSA-65 key, named by `signing_key_id`, so it verifies after rotation.
+  - **Fallback:** outside production only, an `hmac-sha256` signature when ML-DSA is unavailable.
+- **A verdict is pre-holdout.** Passing makes the candidate eligible for the one-shot holdout grade; it is not that grade.
+
+## 7. One-shot holdout grade
+
+[`holdout_evaluation.py`](../backend/services/holdout_evaluation.py), migration 0011. An operator queues it for a strategy whose validation passed (`manage final-evaluate`). Only the research evaluator runs it, as `qs_evaluator`.
+
+- **The attempt is spent first.**
+  - Before it reads any data, the job writes and commits a `holdout_attempts` row.
+  - One attempt is allowed per user, strategy version, dataset family and holdout start.
+  - The job has a single attempt and is never handed back on shutdown, so a crash or a data error still spends it.
+- **Only a strategy chosen without the holdout is graded.** The verdict's signed manifest must name the current holdout start, and the evaluation must reproduce exactly when re-run on its datasets cut at that start.
+- **The holdout run.** The strategy runs on the uncut data from the evaluation's first session, and only the returns from the start on are graded.
+- **The grade.** `qs-holdout-policy-v1` passes a strategy only with ≥ 63 holdout sessions and an annualised Sharpe ratio ≥ 0.5. Anything else fails closed.
+- **The figures stay sealed.** The grade, its figures and its signed manifest live only in `holdout_evaluations`, which the research worker cannot read. The job's result, its audit event and the owner's view say only whether it passed.
+- **It counts as a trial.** Each attempt is one more trial of the family, so a strategy picked after a holdout grade is deflated for it.
+
+## 8. Approval
+
+[`strategy_approvals.py`](../backend/services/strategy_approvals.py), migration 0024. A person approves a version that passed both, the last step before it can run in shadow. The approval names one holdout grade, and through it the verdict that grade was given on.
+
+- **Only on passing evidence.**
+  - The grade and the verdict must both have passed.
+  - The grade must be the version's latest on its family, so the pass of an older window cannot be picked over a later grade.
+  - Both signed manifests must verify and name these rows, and the caller must still hold the version.
+  - Foreign keys and CHECKs refuse an approval whose verdict or grade failed, or that belongs to another user or version.
+- **Browser session only.**
+  - Approving and withdrawing need the `qs_access` cookie with the session's `X-CSRF-Token`. A bearer token or an API key gets `401`.
+  - No worker role can read or write approvals.
+- **Withdrawal is a new row.**
+  - `strategy_approvals` is append-only: a version's rows alternate approved and withdrawn, and the last one is its state.
+  - Approving again on the same grade returns the approval in force (`200`). Approving on another grade while one is in force is refused (`409`; withdraw first).
+  - Each row is a signed audit event: `STRATEGY_APPROVED` or `STRATEGY_APPROVAL_WITHDRAWN`.
+
+## 9. Deployment
+
+[`strategy_deployments.py`](../backend/services/strategy_deployments.py), migration 0025. A shadow deployment places no orders: it records the decision, and the strategy runtime runs its sessions.
+
+- **Under the approval in force.**
+  - A start names the version's approval in force; a foreign key ties it to an approval of the same user and version.
+  - One deployment of a version runs at a time. Starting it again under the same approval returns it (`200`); under another approval it is refused (`409`; stop it first).
+  - The start must carry the period and initial capital the version was validated with (`422` otherwise).
+- **Stopping is a new row.**
+  - `strategy_deployments` is append-only: rows alternate started and stopped, and the last one is the stop flag, read under the version's lock.
+  - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
+  - Each row is a signed audit event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`). A start's event names the approval and both signed manifests it binds.
+- **Canary eligibility is recorded.**
+  - Each start records `canary_eligible` and the reasons it could not be: shorting, over 5% in one asset or over 1× gross as the spec declares them, or a validation on datasets snapshotted before the bar checks.
+  - The API cannot read dataset blobs, so every start lists `instruments_not_determined`.
+- **Browser session only**, as for approvals.
+
+## 10. Shadow sessions
+
+[`shadow_runs.py`](../backend/services/shadow_runs.py), migration 0026. A `shadow_session` job, which only the strategy runtime claims, continues the deployment's book on one new session. It records the orders the strategy would place, without placing any.
+
+- **A fresh snapshot, past the holdout.**
+  - Each session snapshots the universe's prices up to its date and reads past the dataset holdouts: the newest bars are always inside one.
+  - A shadow session judges nothing, so the holdout keeps its use as a seal on research.
+  - The runtime cannot read the holdout tables, and a job that applied or reported a holdout is refused.
+- **One book, in date order.**
+  - The first session starts flat with the deployment's initial capital, taking the period before it as the strategy's history.
+  - Each later session must act on the session after the last one recorded, and continues its book.
+- **`409` means not yet; it can be queued again:**
+  - its prices are not all published;
+  - an earlier session has not run.
+- **`422` means never:**
+  - a session already run, or before the last one;
+  - a stopped deployment;
+  - a deployment started before starts recorded their period and capital (stop it and start it again);
+  - a bar on a day its market was closed;
+  - a market with no calendar;
+  - an FX universe, for now.
+- **Concurrency.** A session recorded while another ran refuses the other. The database refuses two sessions with the same number or date.
+- **Dating the first session.**
+  - Only a deployment's first session can be queued without a date. The runtime reads a month of the universe's prices to learn its markets.
+  - It then acts on the newest session that every market holds and whose bar is final in each (local midnight after it), if the close it fills at has not passed.
+  - If that close has passed, the job fails with `409` and waits for the next session.
+  - Both reads are registered with the job. If the markets differ between them, it fails with `409`.
+- **The scheduler** ([`shadow_scheduler.py`](../backend/services/shadow_scheduler.py)):
+  - **Ticks.** Every API process ticks it each `SHADOW_SCHEDULE_INTERVAL_SECONDS`; an advisory lock lets one of them queue at a time.
+  - **Reads only the database**, as the app role. No endpoint queues a session.
+  - **What it queues.** For each running deployment with a recorded period and capital and no shadow job queued or running, it queues either the first session (undated) or the session after the last one recorded. That is the first day after it that is a session of every market the last session recorded, once its bar is final in each.
+  - **Catching up.** A session past its deadline is still queued and recorded late, so missed sessions are caught up in date order, one at a time.
+  - **Retries.** A session refused with `422` is never queued again. One refused otherwise, or cancelled, is queued again `SHADOW_RETRY_PAUSE_SECONDS` later.
+  - **Unreviewed years.** A day some calendar cannot answer stops the chain there, and every tick logs it.
+  - **Job slots.** Shadow jobs count toward their owner's active-job limit, so a person at the limit holds back only their own sessions.
+  - **Where no runtime runs** (the development Compose file, the embedded worker), set `SHADOW_SCHEDULER_ENABLED=false`.
+- **What it records.**
+  - Each order is the strategy's intent for the next session's close (`fill_model` `next_bar_close`, `execution_environment` `SIMULATION`), netted per symbol.
+  - A long-only strategy never sells past what it holds.
+  - Each order carries the session's close and the live quote seen as the job ran, if any.
+  - A session's `labels` qualify it: `single_source`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
+- **Late by the database's clock.**
+  - The deadline is the earliest close of the next session across the universe's markets, which each session records (`markets`).
+  - The runtime recomputes it before recording. The database stamps each session as it is written and marks it `late` past the deadline.
+- **Only while the deployment runs.**
+  - The runtime checks that the deployment still runs when it starts a session, and again, under the version's lock, when it records it. A stop in between records nothing.
+  - Sessions and orders are append-only, and each session is a signed audit event (`SHADOW_SESSION`).
+
+## Accepting an AI proposal
+
+A model proposes only a signal: a template, its parameters, and whether the strategy may go short (see [ai-tier.md](ai-tier.md#strategy-signal-proposals)). It becomes a strategy version only when a person accepts it ([`proposal_acceptance.py`](../backend/services/proposal_acceptance.py)).
+
+- **The person chooses the rest:** the universe (a dataset family and symbols), sizing, cost model, leverage limit and risk limits. The whole spec is parsed by the strategy language like any other.
+- **Refused bodies.**
+  - A body carrying the signal, `allow_short`, `dsl` or `execution` is refused (`422`).
+  - Only a `proposed` proposal can be accepted (`409` otherwise).
+- **Browser session only.**
+  - A bearer token or an API key gets `401`, even when valid.
+  - That a person clicked is enforced by transport only: a script driving the user's own browser session passes.
+- **Every click is recorded once.**
+  - It goes into `proposal_acceptances` (append-only) and becomes a signed audit event, `PROPOSAL_ACCEPTED` or `PROPOSAL_REFUSED`.
+  - A refused click counts as a trial of its family, so trying choices against one signal until one parses still deflates the family's statistics.
+  - The same choice on the same proposal counts once.
+  - A universe with no family (an unknown dataset family or a malformed symbol) is an invalid request (`422`) and counts nothing.
+- **Untrusted text.** A proposal's rationale, and its hypothesis's statement and quote, are model output: show them as text, never as markup.

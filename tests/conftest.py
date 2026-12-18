@@ -96,8 +96,9 @@ def _forget_quote_failures():
 def _research_data_stays_offline():
     """A research task's snapshot never reaches the network in a test: a test
     serves its data with market_helpers.fake_market, or the snapshot fails.
-    Nor does a shadow session's second source (Coinbase): a test fakes
-    dataset_providers._coinbase_fetch, or the session fails.
+    Nor do a shadow session's second sources (Coinbase, Kraken): a test
+    fakes dataset_providers._coinbase_fetch and _kraken_fetch, or the
+    session fails.
 
     It patches with a MonkeyPatch of its own: requesting the shared
     ``monkeypatch`` from an autouse fixture would set it up before ``db``, so
@@ -111,11 +112,16 @@ def _research_data_stays_offline():
     def refuse_second(product, start, end):
         raise RuntimeError("a test fetched a second source from the network; fake dataset_providers._coinbase_fetch")
 
+    def refuse_kraken(symbol):
+        raise RuntimeError("a test fetched a second source from the network; fake dataset_providers._kraken_fetch")
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(market_data, "default_provider",
                       lambda: dataset_providers.YahooProvider(fetch=refuse, client="offline"))
         patch.setattr(dataset_providers, "_coinbase_fetch", refuse_second)
         patch.setattr(dataset_providers, "_coinbase_client", lambda: "coinbase offline")
+        patch.setattr(dataset_providers, "_kraken_fetch", refuse_kraken)
+        patch.setattr(dataset_providers, "_kraken_client", lambda: "kraken offline")
         yield
 
 

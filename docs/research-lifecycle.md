@@ -16,6 +16,8 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Yahoo (yfinance) is the only provider research reads, marked `personal_use_only`.
   - Coinbase Exchange's public daily candles are a second source for crypto pairs. Only shadow sessions use them, to check their closes (see [Shadow sessions](#10-shadow-sessions)). Its datasets hold unadjusted prints (`adjustment: raw`), which research refuses to read.
   - Coinbase's terms could not be read when it was added (the page refused automated requests). Its licence `coinbase-market-data` is therefore marked `personal_use_only` with no redistribution until someone reviews them.
+  - Kraken's public daily candles are a third source for crypto pairs, used exactly as Coinbase's are. Kraken serves only the last 720 completed days.
+  - Kraken's terms could not be read either (every www.kraken.com legal page refused automated requests), so its licence `kraken-market-data` is marked the same way.
   - Yahoo serves no raw prices. Its bars and dividends are split-adjusted as of the fetch, so its datasets say `adjustment: split`.
   - Crypto bars are UTC days of CoinMarketCap's composite price.
   - Sessions still open at retrieval are left out.
@@ -233,14 +235,15 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Each order carries the session's close and the live quote seen as the job ran, if any.
   - A session's `labels` qualify it: `single_source`, `sources_disagree`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`.
 - **Where its closes came from (`provenance`).**
-  - Each session checks the close it acts on, for every symbol, against a second source wherever one covers the symbol's instrument type. For now that means Coinbase for crypto pairs. It asks for the session's day only.
-  - For each symbol it records the close it ran on, the second source's close with the dataset holding it (or why there was none), and a status:
-    - `verified`: they agree within 100 bp;
-    - `disagree`: they differ by more;
-    - `single_source`: nothing could be compared (no second source, the source failed or ran out of its 30 s budget, no bar, or a different quote currency).
+  - Each session checks the close it acts on, for every symbol, against each second source that covers the symbol's instrument type. For now that means Coinbase and Kraken for crypto pairs. It asks each for the session's day only.
+  - For each symbol it records the close it ran on, each second source's close with the dataset holding it (or why there was none), and a status:
+    - `verified`: every second source was compared and agrees within 100 bp;
+    - `disagree`: one differs by more;
+    - `single_source`: otherwise. Either no second source covers the symbol, or one could not be compared (the source failed or ran out of its 30 s budget, it had no bar, or the quote currency differs). One source confirming a close does not verify it while another could not check it.
   - `single_source` labels the session unless every symbol is `verified`; `sources_disagree` labels it if any symbol disagrees. A disagreement only labels the session: the session still runs on the primary close and is recorded.
-  - The second source's snapshot is registered with the session's own data but never read into its prices.
+  - The second sources' snapshots are registered with the session's own data but never read into its prices.
   - The runtime checks the provenance before recording it:
+    - each symbol's checks name either no source or all of an instrument type's second sources, in their order, so a job process cannot pick which of them a symbol is checked against;
     - each comparison is recomputed;
     - each status and label follows from its checks;
     - each order is sized at the recorded close;

@@ -58,7 +58,7 @@
 - **A person decides.** Approving a strategy and starting its deployment need a browser session (cookie + CSRF). Bearer tokens and API keys get `401`.
 - **Shadow runtime.**
   - A dedicated `strategy-runtime` tier runs each deployment's sessions on fresh snapshots and records the intended orders (`next_bar_close`, `SIMULATION`).
-  - Each session records where its closes came from. Crypto closes are checked against Coinbase, and a session is labelled `single_source` unless every close is confirmed.
+  - Each session records where its closes came from. Crypto closes are checked against Coinbase and Kraken. A close is confirmed only when both were compared and agree, and a session is labelled `single_source` unless every close is confirmed.
   - Its database role holds no privilege on any trading table, so the database refuses any order.
 
 **Defence in depth**
@@ -118,6 +118,7 @@ flowchart LR
     W -->|"edge"| Y
     RT -->|"edge"| Y
     RT -->|"edge"| CB["Coinbase Exchange<br/>crypto cross-check"]
+    RT -->|"edge"| KR["Kraken<br/>crypto cross-check"]
     DS[("datasets volume<br/>write-once blobs")]
     W -- "read-write" --> DS
     RT -- "read-write" --> DS
@@ -205,14 +206,16 @@ sequenceDiagram
     participant P as Job process
     participant Y as Yahoo Finance
     participant C as Coinbase Exchange
+    participant K as Kraken
     S->>D: deployment due and nothing queued: queue a shadow_session job
     R->>D: claim · inputs(): strategy version, period, capital, last session's book
     R->>P: run shadow_session
     P->>Y: snapshot daily bars up to the session
     P->>P: calendar checks: the bar is final, no bar on a closed day
     opt crypto symbols
-        P->>C: second snapshot of the same day (unadjusted, UTC days)
-        P->>P: each close: verified (≤ 100 bp), disagree or single_source
+        P->>C: snapshot of the same day (unadjusted, UTC days)
+        P->>K: snapshot of the same day (unadjusted, UTC days)
+        P->>P: each close: verified (both within 100 bp), disagree or single_source
     end
     P->>P: continue the last book one bar · stage the intended orders
     P->>Y: live quote per order, for reference
@@ -585,7 +588,7 @@ quantumsentinel-web/
 │       │   Datasets and market data
 │       ├── dataset_format.py       Dataset tables, their logical hash, file format
 │       ├── dataset_store.py        Content-addressed, write-once dataset blobs, verified on read
-│       ├── dataset_providers.py    Providers of frozen datasets: Yahoo Finance, Coinbase Exchange
+│       ├── dataset_providers.py    Providers of frozen datasets: Yahoo Finance, Coinbase Exchange, Kraken
 │       ├── dataset_registry.py     Append-only dataset_versions; who holds which dataset
 │       ├── dataset_holdouts.py     Sealed holdout start per dataset family
 │       ├── market_data.py          Research prices from frozen datasets only

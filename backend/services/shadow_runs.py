@@ -44,16 +44,18 @@ markets (registered with its own), and acts on the newest session every one
 of them shares whose bar is final, if that session's fill session has not
 closed yet (``first_session``); a first session is never late on purpose.
 
-Each session checks the close it acts on of every symbol against a second
-source where one covers the symbol's instrument type (SECOND_SOURCES:
-Coinbase for crypto pairs) and records what it found (``provenance``,
-migration 0028): per symbol, the close it ran on, each second source's
-close with the dataset that holds it or why there was none, and a status:
-``verified`` when they agree within CROSS_CHECK_TOLERANCE_BP, ``disagree``
-when one differs by more, ``single_source`` when none could be compared.
-The second source's snapshot is registered with the session's own but never
-read into its prices, and a second source that fails or is slow leaves its
-symbols single_source without failing the session.
+Each session checks the close it acts on of every symbol against each
+second source that covers the symbol's instrument type (SECOND_SOURCES:
+Coinbase and Kraken for crypto pairs) and records what it found
+(``provenance``, migration 0028): per symbol, the close it ran on, each
+second source's close with the dataset that holds it or why there was none,
+and a status: ``verified`` when every one of them was compared and agrees
+within CROSS_CHECK_TOLERANCE_BP, ``disagree`` when one differs by more,
+``single_source`` otherwise (no second source covers the symbol, or one
+could not be compared). The second sources' snapshots are registered with
+the session's own but never read into its prices, and a second source that
+fails or is slow leaves its symbols single_source without failing the
+session.
 
 Every session carries the labels ``execution_environment`` SIMULATION and
 ``fill_model`` next_bar_close, and ``labels`` lists what else qualifies it
@@ -92,7 +94,7 @@ FIRST_SESSION_LOOKBACK_DAYS = 14
 FIRST_SESSION_PROBE_PERIOD = "1mo"
 
 # What qualifies a session beyond its environment and fill model:
-SINGLE_SOURCE = "single_source"        # a symbol's close is not confirmed by a second source (provenance)
+SINGLE_SOURCE = "single_source"        # a symbol's close is not confirmed by every second source (provenance)
 SOURCES_DISAGREE = "sources_disagree"  # a second source's close differs from it by more than the tolerance
 CURRENCY_MIXED = "currency_mixed"      # its universe is quoted in more than one currency
 BARS_UNCHECKED = "bars_unchecked"      # some bars it read were not checked against a calendar
@@ -103,14 +105,15 @@ LABELS = frozenset({SINGLE_SOURCE, SOURCES_DISAGREE, CURRENCY_MIXED, BARS_UNCHEC
 # Where a session's closes came from (``provenance``, migration 0028).
 PROVENANCE_SCHEME = "qs-shadow-provenance-v1"
 PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
-# The provider each instrument type's closes are checked against; a type
-# with none stays single_source.
-SECOND_SOURCES = {"crypto": dataset_providers.CoinbaseProvider}
+# The providers each instrument type's closes are checked against, in the
+# order a symbol's checks list them; a type with none stays single_source.
+SECOND_SOURCES = {"crypto": (dataset_providers.CoinbaseProvider, dataset_providers.KrakenProvider)}
 # The most two closes may differ by and still confirm each other, in basis
-# points. Coinbase's closes were within 54 bp of Yahoo's on each of 289 days
-# for six pairs (dataset_providers), so this leaves room for venues that
-# close a little apart; it cannot tell a bar from the next day's on a day the
-# price moved less than this.
+# points. Over 289 days for six pairs (dataset_providers), Coinbase's closes
+# were within 54 bp of Yahoo's and Kraken's within 53 bp (Kraken's within
+# 19 bp of Coinbase's), so this leaves room for venues that close a little
+# apart; it cannot tell a bar from the next day's on a day the price moved
+# less than this.
 CROSS_CHECK_TOLERANCE_BP = 100.0
 VERIFIED, DISAGREE, UNCONFIRMED = "verified", "disagree", "single_source"
 
@@ -300,12 +303,14 @@ def _diff_bp(close: float, primary: float) -> float:
 
 def _status(checks: list[dict]) -> str:
     """A symbol's status from its checks: disagree if a compared close
-    differs by more than the tolerance, verified if every compared close
-    agrees and there is one, single_source if none could be compared."""
+    differs by more than the tolerance; verified if there are checks and
+    every one was compared and agrees; single_source otherwise (no check, or
+    one could not be compared). So one source confirming a close does not
+    verify it while another could not check it."""
     compared = [check for check in checks if "agrees" in check]
     if any(not check["agrees"] for check in compared):
         return DISAGREE
-    return VERIFIED if compared else UNCONFIRMED
+    return VERIFIED if checks and len(compared) == len(checks) else UNCONFIRMED
 
 
 def _closes_on(sources, as_of: dt.date) -> dict[str, tuple[str, float, str | None]]:
@@ -324,18 +329,18 @@ def _closes_on(sources, as_of: dt.date) -> dict[str, tuple[str, float, str | Non
 
 def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: dict, as_of: dt.date,
                  closes: dict[str, float]) -> dict:
-    """Each symbol's close on ``as_of`` (``closes``) checked against its
-    instrument type's second source (SECOND_SOURCES), the session's
-    ``provenance``. The second source's snapshot covers ``as_of`` alone; it
-    is stored and registered with the session's (MarketData.cross_check).
-    A provider that fails, or has no bar of ``as_of`` for a symbol, says why
-    in the symbol's check, which leaves it single_source."""
-    checks: dict[str, list[dict]] = {}
+    """Each symbol's close on ``as_of`` (``closes``) checked against each of
+    its instrument type's second sources (SECOND_SOURCES), the session's
+    ``provenance``: one check per source, in that order. Each source's
+    snapshot covers ``as_of`` alone; it is stored and registered with the
+    session's (MarketData.cross_check). A provider that fails, or has no bar
+    of ``as_of`` for a symbol, says why in the symbol's check, which leaves
+    it single_source."""
+    checks: dict[tuple[type, str], dict] = {}
     groups: dict[type, list[str]] = {}
     for ticker in tickers:
-        provider = SECOND_SOURCES.get(instruments[ticker]["instrument_type"])
-        if provider is not None:
-            groups.setdefault(provider, []).append(ticker)
+        for provider_type in SECOND_SOURCES.get(instruments[ticker]["instrument_type"], ()):
+            groups.setdefault(provider_type, []).append(ticker)
     for provider_type, symbols in groups.items():
         provider = provider_type()
         request = dataset_providers.SnapshotRequest(tuple(symbols), as_of, as_of + dt.timedelta(days=1))
@@ -357,10 +362,11 @@ def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: 
                 diff = _diff_bp(close, closes[ticker])
                 check.update(dataset_id=dataset_id, close=close, diff_bp=diff,
                              agrees=diff <= CROSS_CHECK_TOLERANCE_BP)
-            checks[ticker] = [check]
+            checks[(provider_type, ticker)] = check
     entries = []
     for ticker in tickers:
-        found_checks = checks.get(ticker, [])
+        found_checks = [checks[(provider_type, ticker)]
+                        for provider_type in SECOND_SOURCES.get(instruments[ticker]["instrument_type"], ())]
         entries.append({"symbol": ticker, "close": closes[ticker], "status": _status(found_checks),
                         "checks": found_checks})
     return {"scheme": PROVENANCE_SCHEME, "primary": PRIMARY_SOURCE, "tolerance_bp": CROSS_CHECK_TOLERANCE_BP,
@@ -525,18 +531,21 @@ def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
 def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as_of: dt.date, labels: list[str],
                    orders: list[dict]) -> bool:
     """Whether a job process's ``provenance`` holds together: one entry per
-    symbol of the universe, in its order, each check either compared (its
-    dataset one the owner holds from that provider, read back here to hold
-    that very close for the symbol on ``as_of``, its difference recomputed,
-    its agreement held to the tolerance) or explained; each status the one
-    its checks give; the labels single_source and sources_disagree exactly
-    as the statuses give them; and each order sized at its symbol's close.
+    symbol of the universe, in its order; each entry's checks either none or
+    one per provider of an instrument type's SECOND_SOURCES, in that order;
+    each check either compared (its dataset one the owner holds from that
+    provider, read back here to hold that very close for the symbol on
+    ``as_of``, its difference recomputed, its agreement held to the
+    tolerance) or explained; each status the one its checks give; the
+    labels single_source and sources_disagree exactly as the statuses give
+    them; and each order sized at its symbol's close.
 
-    So a verified or disagree status rests on bars the runtime read back.
-    A check that explains why nothing was compared is taken on the job
-    process's word: it does the fetching, so it can always leave a symbol
-    single_source, never make one verified. The close a symbol ran on is
-    the job process's, as its orders and end state are."""
+    So a verified or disagree status rests on bars the runtime read back,
+    from every second source of the set, not the ones a job process chose
+    to cite. A check that explains why nothing was compared is taken on the
+    job process's word: it does the fetching, so it can always leave a
+    symbol single_source, never make one verified. The close a symbol ran
+    on is the job process's, as its orders and end state are."""
     if not (isinstance(provenance, dict) and set(provenance) == {"scheme", "primary", "tolerance_bp", "symbols"}
             and provenance["scheme"] == PROVENANCE_SCHEME and provenance["primary"] == PRIMARY_SOURCE
             and provenance["tolerance_bp"] == CROSS_CHECK_TOLERANCE_BP and isinstance(provenance["symbols"], list)):
@@ -546,14 +555,14 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
         return False
     if [e["symbol"] for e in entries] != tickers:
         return False
-    sources = {provider.name for provider in SECOND_SOURCES.values()}
+    source_sets = {()} | {tuple(provider.name for provider in providers) for providers in SECOND_SOURCES.values()}
     datasets: dict[str, str] = {}
     for entry in entries:
-        if not (_positive(entry["close"]) and isinstance(entry["checks"], list)):
+        if not (_positive(entry["close"]) and isinstance(entry["checks"], list)
+                and all(isinstance(check, dict) for check in entry["checks"])
+                and tuple(check.get("source") for check in entry["checks"]) in source_sets):
             return False
         for check in entry["checks"]:
-            if not (isinstance(check, dict) and check.get("source") in sources):
-                return False
             if set(check) == {"source", "reason"}:
                 if not (isinstance(check["reason"], str) and check["reason"]):
                     return False

@@ -24,6 +24,11 @@ could not be read when it was added (the page refused automated requests),
 so its licence ``coinbase-market-data`` is marked personal use only, with no
 redistribution, until someone reviews them.
 
+``KrakenProvider`` (Kraken's public REST API) is a third source for crypto
+pairs, used exactly as Coinbase is. Its terms could not be read either (its
+legal pages refused automated requests), so ``kraken-market-data`` is marked
+the same way.
+
 What Yahoo serves, measured with yfinance 1.5.2 (2026-10-11):
 
 * No raw prices. "Open"/"High"/"Low"/"Close"/"Volume" are split-adjusted as
@@ -90,6 +95,10 @@ LICENCES: dict[str, Licence] = {
     "coinbase-market-data": Licence(
         "coinbase-market-data", personal_use_only=True, redistribution_allowed=False,
         terms_url="https://www.coinbase.com/legal/market_data"),
+    # Not reviewed: every www.kraken.com legal page refused automated requests (2026-12-18).
+    "kraken-market-data": Licence(
+        "kraken-market-data", personal_use_only=True, redistribution_allowed=False,
+        terms_url="https://www.kraken.com/legal"),
 }
 
 
@@ -357,12 +366,13 @@ def _column(frame, name: str) -> np.ndarray:
 # 39 days).
 
 COINBASE_CANDLES = "https://api.exchange.coinbase.com/products/{product}/candles"
-# A pair as Yahoo and Coinbase both spell it: BASE-QUOTE (BTC-USD).
-COINBASE_PRODUCT = re.compile(r"([A-Z0-9]{2,10})-([A-Z]{3,5})")
+# A pair as Yahoo spells it: BASE-QUOTE (BTC-USD). Coinbase spells it the
+# same, Kraken without the dash (BTCUSD).
+CRYPTO_PAIR = re.compile(r"([A-Z0-9]{2,10})-([A-Z]{3,5})")
 COINBASE_EXCHANGE = "Coinbase Exchange"
 _COINBASE_PAGE_DAYS = 300        # the most candles one request returns
-_COINBASE_TIMEOUT = (5.0, 10.0)  # connect and read, seconds, per request
-_COINBASE_BUDGET_SECONDS = 30.0  # a whole snapshot; symbols not reached by then are unavailable
+_VENUE_TIMEOUT = (5.0, 10.0)     # connect and read, seconds, per request
+_VENUE_BUDGET_SECONDS = 30.0     # a whole snapshot; symbols not reached by then are unavailable
 _DAY_SECONDS = 86400
 _EPOCH = dt.date(1970, 1, 1)
 
@@ -370,7 +380,7 @@ CoinbaseFetch = Callable[[str, dt.date, dt.date], list]
 
 
 def _coinbase_fetch(product: str, start: dt.date, end: dt.date) -> list:
-    """The daily candles Coinbase serves for ``product`` (a COINBASE_PRODUCT,
+    """The daily candles Coinbase serves for ``product`` (a CRYPTO_PAIR,
     checked by the caller: it is part of the URL's path) over the UTC days
     from ``start`` to ``end`` (exclusive), as it serves them."""
     import requests
@@ -381,7 +391,7 @@ def _coinbase_fetch(product: str, start: dt.date, end: dt.date) -> list:
         last = min(end - dt.timedelta(days=1), day + dt.timedelta(days=_COINBASE_PAGE_DAYS - 1))
         try:
             response = requests.get(
-                COINBASE_CANDLES.format(product=product), timeout=_COINBASE_TIMEOUT,
+                COINBASE_CANDLES.format(product=product), timeout=_VENUE_TIMEOUT,
                 headers={"User-Agent": "quantumsentinel", "Accept": "application/json"},
                 params={"granularity": _DAY_SECONDS, "start": f"{day.isoformat()}T00:00:00Z",
                         "end": f"{last.isoformat()}T00:00:00Z"})
@@ -413,25 +423,40 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _parse_coinbase(symbol: str, rows, request: SnapshotRequest, retrieved_at: dt.datetime) -> _Symbol:
-    """One pair's bars and instrument row from the candles Coinbase served:
-    the UTC days of the request completed before the retrieval date."""
+def _utc_day(time) -> dt.date:
+    """The UTC day a daily candle starting at ``time`` (seconds since the epoch) covers."""
+    if time != int(time) or int(time) % _DAY_SECONDS:
+        raise ProviderError("a candle does not start at a UTC midnight")
+    return _EPOCH + dt.timedelta(days=int(time) // _DAY_SECONDS)
+
+
+def _put(found: dict[dt.date, tuple], day: dt.date, candle: tuple):
+    """Add one day's (open, high, low, close, volume) to ``found``."""
+    if day in found:
+        raise ProviderError(f"the provider served {day.isoformat()} twice")
+    if candle[3] <= 0:
+        raise ProviderError(f"the close of {day.isoformat()} is not positive")
+    found[day] = candle
+
+
+def _parse_coinbase(rows) -> dict[dt.date, tuple]:
+    """The candles Coinbase served: {UTC day: (open, high, low, close, volume)}."""
     if not isinstance(rows, list):
         raise ProviderError("the provider's answer is not a list of candles")
-    today = retrieved_at.astimezone(dt.timezone.utc).date()
     found: dict[dt.date, tuple] = {}
     for row in rows:
         if not (isinstance(row, list) and len(row) == 6 and all(_number(v) for v in row)):
             raise ProviderError("a candle is not six numbers")
         time, low, high, open_, close, volume = row
-        if time != int(time) or int(time) % _DAY_SECONDS:
-            raise ProviderError("a candle does not start at a UTC midnight")
-        day = _EPOCH + dt.timedelta(days=int(time) // _DAY_SECONDS)
-        if day in found:
-            raise ProviderError(f"the provider served {day.isoformat()} twice")
-        if close <= 0:
-            raise ProviderError(f"the close of {day.isoformat()} is not positive")
-        found[day] = (float(open_), float(high), float(low), float(close), float(volume))
+        _put(found, _utc_day(time), (float(open_), float(high), float(low), float(close), float(volume)))
+    return found
+
+
+def _venue_symbol(symbol: str, found: dict[dt.date, tuple], exchange: str, request: SnapshotRequest,
+                  today: dt.date) -> _Symbol:
+    """One pair's bars and instrument row from the daily candles a venue
+    served (``found``): the UTC days of the request completed before
+    ``today``, the retrieval date."""
     # A day still trading (or not yet settled) on the retrieval date is left out.
     days = sorted(d for d in found if request.start <= d < min(request.end, today))
     if not days:
@@ -442,11 +467,11 @@ def _parse_coinbase(symbol: str, rows, request: SnapshotRequest, retrieved_at: d
             "low": low, "close": close, "volume": volume}
     actions = {c.name: [] for c in CORPORATE_ACTIONS_V1.columns}
     actions["ex_date"] = np.array([], dtype="datetime64[D]")
-    instrument = {"symbol": [symbol], "instrument_type": ["crypto"], "exchange": [COINBASE_EXCHANGE],
-                  "timezone": ["UTC"], "currency": [COINBASE_PRODUCT.fullmatch(symbol).group(2)]}
+    instrument = {"symbol": [symbol], "instrument_type": ["crypto"], "exchange": [exchange],
+                  "timezone": ["UTC"], "currency": [CRYPTO_PAIR.fullmatch(symbol).group(2)]}
     try:  # validate this symbol alone, so one bad symbol fails only itself
         Table.build(BARS_V1, bars)
-        checked = bar_checks.check(symbol, "crypto", COINBASE_EXCHANGE, sessions, bars, today)
+        checked = bar_checks.check(symbol, "crypto", exchange, sessions, bars, today)
         bars = _kept(bars, checked.keep)
         Table.build(INSTRUMENTS_V1, instrument)
         Table.build(BAR_CHECKS_V1, checked.checks)
@@ -457,38 +482,46 @@ def _parse_coinbase(symbol: str, rows, request: SnapshotRequest, retrieved_at: d
                    checked.findings)
 
 
-class CoinbaseProvider:
-    """Coinbase Exchange's daily candles for the crypto pairs it lists under
-    the symbol Yahoo uses (BTC-USD): one CRYPTO_SPOT_EOD dataset of UTC days,
+class _CryptoVenue:
+    """A venue's daily candles for the crypto pairs it lists under the
+    symbol Yahoo uses (BTC-USD): one CRYPTO_SPOT_EOD dataset of UTC days,
     unadjusted. Every request has a timeout and a snapshot a time budget, so
-    a slow provider costs a shadow session seconds, not its deadline."""
-    name = "coinbase"
-    licence = LICENCES["coinbase-market-data"]
+    a slow venue costs a shadow session seconds, not its deadline."""
+    name: str
+    licence: Licence
 
-    def __init__(self, fetch: CoinbaseFetch | None = None, client: str | None = None,
+    def __init__(self, fetch: Callable | None = None, client: str | None = None,
                  clock: Callable[[], dt.datetime] | None = None,
-                 monotonic: Callable[[], float] | None = None, budget_seconds: float = _COINBASE_BUDGET_SECONDS):
+                 monotonic: Callable[[], float] | None = None, budget_seconds: float = _VENUE_BUDGET_SECONDS):
         import time
 
-        self._fetch = fetch or _coinbase_fetch
+        self._fetch = fetch or self._default_fetch()
         self._client = client
         self._clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
         self._monotonic = monotonic or time.monotonic
         self._budget = budget_seconds
+
+    def _default_fetch(self) -> Callable:
+        raise NotImplementedError
+
+    def _default_client(self) -> str:
+        raise NotImplementedError
+
+    def _symbol(self, symbol: str, request: SnapshotRequest, today: dt.date) -> _Symbol:
+        raise NotImplementedError
 
     def snapshot(self, request: SnapshotRequest) -> Snapshot:
         retrieved_at = self._clock().astimezone(dt.timezone.utc)
         started = self._monotonic()
         parsed, unavailable = [], {}
         for symbol in request.symbols:
-            if not COINBASE_PRODUCT.fullmatch(symbol):
+            if not CRYPTO_PAIR.fullmatch(symbol):
                 unavailable[symbol] = "not a pair the provider could list (BASE-QUOTE)"
             elif self._monotonic() - started > self._budget:
                 unavailable[symbol] = "the provider's time budget ran out"
             else:
                 try:
-                    parsed.append(_parse_coinbase(symbol, self._fetch(symbol, request.start, request.end),
-                                                  request, retrieved_at))
+                    parsed.append(self._symbol(symbol, request, retrieved_at.date()))
                 except ProviderError as exc:
                     unavailable[symbol] = str(exc)
         if not parsed:
@@ -497,5 +530,121 @@ class CoinbaseProvider:
         identity = DatasetIdentity(family="CRYPTO_SPOT_EOD", provider=self.name, licence_id=self.licence.licence_id,
                                    frequency="1d", session_boundary="utc-00:00", adjustment="raw",
                                    survivorship="current_listings")
-        return Snapshot(request, self.name, self._client or _coinbase_client(), retrieved_at,
+        return Snapshot(request, self.name, self._client or self._default_client(), retrieved_at,
                         (_dataset(identity, parsed),), unavailable)
+
+
+class CoinbaseProvider(_CryptoVenue):
+    """Coinbase Exchange's daily candles (_CryptoVenue)."""
+    name = "coinbase"
+    licence = LICENCES["coinbase-market-data"]
+
+    def _default_fetch(self) -> CoinbaseFetch:
+        return _coinbase_fetch
+
+    def _default_client(self) -> str:
+        return _coinbase_client()
+
+    def _symbol(self, symbol: str, request: SnapshotRequest, today: dt.date) -> _Symbol:
+        rows = self._fetch(symbol, request.start, request.end)
+        return _venue_symbol(symbol, _parse_coinbase(rows), COINBASE_EXCHANGE, request, today)
+
+
+# --------------------------------------------------------------------------
+# Kraken (public market data): a third source for crypto
+# --------------------------------------------------------------------------
+#
+# What Kraken serves, measured 2026-12-18 with no key (GET
+# /0/public/OHLC?pair=BTCUSD&interval=1440): {"error": [], "result":
+# {name: rows, "last": time}}, ``name`` Kraken's own for the pair (XXBTZUSD
+# for BTCUSD, XDGUSD for DOGEUSD) and ``last`` the start of the newest
+# completed day; rows [time, open, high, low, close, vwap, volume, count],
+# the prices and volume as decimal strings, oldest first, one per UTC day
+# starting at its midnight: the 720 days before the current one, then the
+# current one, still trading, whatever ``since`` asks for, so an older day is
+# never served. An unlisted pair is HTTP 200 with error
+# ["EQuery:Unknown asset pair"]. Volume is in the base asset, as Coinbase's
+# is. Its closes agreed with Yahoo's within 53 bp, and with Coinbase's within
+# 19 bp, on each of 289 days for six pairs (BTC-USD, ETH-USD, SOL-USD,
+# BTC-EUR, DOGE-USD, XRP-USD; medians 1.4 to 3.8 bp against Yahoo).
+
+KRAKEN_OHLC = "https://api.kraken.com/0/public/OHLC"
+KRAKEN_EXCHANGE = "Kraken"
+_KRAKEN_UNKNOWN_PAIR = "EQuery:Unknown asset pair"
+_KRAKEN_DECIMAL = re.compile(r"[0-9]{1,20}(?:\.[0-9]{1,20})?")  # a price or volume as Kraken writes it
+
+KrakenFetch = Callable[[str], object]
+
+
+def _kraken_fetch(symbol: str):
+    """Kraken's answer (parsed JSON) for the daily candles of ``symbol``, a
+    CRYPTO_PAIR checked by the caller."""
+    import requests
+
+    base, quote = CRYPTO_PAIR.fullmatch(symbol).groups()
+    try:
+        response = requests.get(KRAKEN_OHLC, timeout=_VENUE_TIMEOUT,
+                                headers={"User-Agent": "quantumsentinel", "Accept": "application/json"},
+                                params={"pair": base + quote, "interval": _DAY_SECONDS // 60})
+    except requests.RequestException as exc:
+        log.warning("kraken fetch of %s failed: %r", symbol, exc)
+        raise ProviderError(f"the provider failed ({type(exc).__name__})") from exc
+    if response.status_code != 200:
+        raise ProviderError(f"the provider answered HTTP {response.status_code}")
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ProviderError("the provider's answer is not JSON") from exc
+
+
+def _kraken_client() -> str:
+    import requests
+
+    return f"kraken-rest requests {requests.__version__}"
+
+
+def _decimal(value) -> float:
+    if not (isinstance(value, str) and _KRAKEN_DECIMAL.fullmatch(value)):
+        raise ProviderError("a candle's prices are not decimal strings")
+    return float(value)
+
+
+def _parse_kraken(answer) -> dict[dt.date, tuple]:
+    """The completed candles Kraken served (up to ``last``): {UTC day:
+    (open, high, low, close, volume)}."""
+    if not (isinstance(answer, dict) and isinstance(answer.get("error"), list)):
+        raise ProviderError("the provider's answer is not an OHLC result")
+    if answer["error"]:
+        # Kraken's own words are not passed on: the reason is recorded with a session.
+        if _KRAKEN_UNKNOWN_PAIR in answer["error"]:
+            raise ProviderError("the provider lists no such pair")
+        raise ProviderError("the provider answered an error")
+    result = answer.get("result")
+    names = [name for name in result if name != "last"] if isinstance(result, dict) else []
+    if len(names) != 1 or not isinstance(result[names[0]], list) or not _number(result.get("last")):
+        raise ProviderError("the provider's answer is not an OHLC result")
+    last = _utc_day(result["last"])
+    found: dict[dt.date, tuple] = {}
+    for row in result[names[0]]:
+        if not (isinstance(row, list) and len(row) == 8 and _number(row[0]) and _number(row[7])):
+            raise ProviderError("a candle is not eight fields")
+        open_, high, low, close, _vwap, volume = (_decimal(v) for v in row[1:7])
+        day = _utc_day(row[0])
+        if day <= last:  # a later day is still trading
+            _put(found, day, (open_, high, low, close, volume))
+    return found
+
+
+class KrakenProvider(_CryptoVenue):
+    """Kraken's daily candles (_CryptoVenue), of the last 720 completed days only."""
+    name = "kraken"
+    licence = LICENCES["kraken-market-data"]
+
+    def _default_fetch(self) -> KrakenFetch:
+        return _kraken_fetch
+
+    def _default_client(self) -> str:
+        return _kraken_client()
+
+    def _symbol(self, symbol: str, request: SnapshotRequest, today: dt.date) -> _Symbol:
+        return _venue_symbol(symbol, _parse_kraken(self._fetch(symbol)), KRAKEN_EXCHANGE, request, today)

@@ -636,8 +636,9 @@ def _a_start_past_its_parents(c: Cluster) -> None:
     su = c.connect()
     su.execute("SET session_replication_role = replica")
     su.execute("INSERT INTO strategy_deployments (id, user_id, strategy_version_id, seq, action, mode, approval_id,"
-               " approval_action, canary_eligible, canary_reasons, created_at) VALUES ('dep', 'u', 'v', 1, 'started',"
-               " 'shadow', 'a', 'approved', false, '[\"instruments_not_determined\"]', now())")
+               " approval_action, canary_eligible, canary_reasons, created_at, period, initial_capital)"
+               " VALUES ('dep', 'u', 'v', 1, 'started', 'shadow', 'a', 'approved', false,"
+               " '[\"instruments_not_determined\"]', now(), '1y', 100000)")
     su.execute("SET session_replication_role = origin")
 
 

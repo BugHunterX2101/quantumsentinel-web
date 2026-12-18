@@ -777,7 +777,7 @@ Any request that queues a job may carry two optional headers:
 | `POST` | `/api/research/strategy-approvals/{approval_id}/withdraw` | Browser session only: withdraw an approval, as a new row (`201`; `200` for the same withdrawal again) |
 | `GET`  | `/api/research/strategy-approvals` | The caller's approvals and withdrawals, newest first; an approval is `in_force` until withdrawn (`?limit=`, up to 200) |
 | `GET`  | `/api/research/strategy-approvals/{approval_id}` | One of the caller's approvals or withdrawals |
-| `POST` | `/api/research/strategy-deployments` | Browser session only: start a version in shadow under its approval in force, `{"approval_id": <its id>}` (`"mode": "shadow"` is the only mode; `201`; `200` for the same start again; `409` if the approval is not in force or another deployment of the version runs) |
+| `POST` | `/api/research/strategy-deployments` | Browser session only: start a version in shadow under its approval in force, with the period and initial capital it was validated with, `{"approval_id": <its id>, "period": "1y", "initial_capital": 100000}` (`"mode": "shadow"` is the only mode; `201`; `200` for the same start again; `422` if the period and capital are not the validation's; `409` if the approval is not in force or another deployment of the version runs) |
 | `POST` | `/api/research/strategy-deployments/{deployment_id}/stop` | Browser session only: stop a deployment, as a new row (`201`; `200` for the same stop again) |
 | `GET`  | `/api/research/strategy-deployments` | The caller's deployment starts and stops, newest first; a start is `running` until stopped (`?limit=`, up to 200) |
 | `GET`  | `/api/research/strategy-deployments/{deployment_id}` | One of the caller's deployment starts or stops |

@@ -25,6 +25,12 @@ of the same version never interleave; the unique row number settles any
 race the lock does not see. The runtime (R7-3) checks ``is_running`` under
 the same lock in the transaction of each write.
 
+Each start records the period and initial capital the version was
+validated with, which its sessions run with: the first starts flat with that
+capital (design review section 3.2). The evaluation the verdict judged keeps
+only their hash, so the request states them and the start checks them
+against it (``validated_with``).
+
 Each start records whether a canary (phase B) could run the version exactly
 as validated, and if not, why (design review decision 4). What the database
 holds decides each reason:
@@ -77,6 +83,11 @@ class NotFound(DeploymentError):
 
 class NotDeployable(DeploymentError):
     """The request conflicts with the version's approval or deployment state."""
+
+
+class NotValidatedWith(DeploymentError):
+    """The period and initial capital are not the ones the approved version
+    was validated with."""
 
 
 @dataclass(frozen=True)
@@ -153,14 +164,30 @@ def _insert(db: Session, row: models.StrategyDeployment) -> bool:
     return True
 
 
-def start(db: Session, user_id: str, approval_id: str) -> Change:
+def validated_with(db: Session, approval: models.StrategyApproval, period: str, initial_capital: float) -> bool:
+    """Whether the approved version's validation ran on ``period`` and
+    ``initial_capital``: the evaluation its verdict judged keeps their hash
+    (trial_matrix.ran_with). The approval's foreign keys guarantee the
+    verdict and the evaluation exist."""
+    from . import trial_matrix
+
+    validation = db.get(models.StrategyValidation, approval.validation_job_id)
+    evaluation = db.get(models.ResearchTrialEvaluation, validation.evaluation_job_id)
+    return trial_matrix.ran_with(evaluation, period, initial_capital)
+
+
+def start(db: Session, user_id: str, approval_id: str, period: str, initial_capital: float) -> Change:
     """Start, for ``user_id``, the approved version in shadow under the
-    approval in force, in the caller's transaction. Raises NotFound or
+    approval in force, with the period and initial capital it was validated
+    with, in the caller's transaction. Raises NotFound, NotValidatedWith or
     NotDeployable."""
     approval = strategy_approvals.get_for_user(db, user_id, approval_id)
     if approval is None or approval.action != strategy_approvals.APPROVED:
         raise NotFound("Approval not found")
     version_id = approval.strategy_version_id
+    if not validated_with(db, approval, period, initial_capital):
+        raise NotValidatedWith(f"{version_id} was not validated with the period {period} and the initial capital "
+                               f"{initial_capital:g}; start it with the ones its validation ran with")
     strategy_approvals.lock(db, user_id, version_id)
     in_force = strategy_approvals.current(db, user_id, version_id)
     if in_force is None or in_force.id != approval.id:
@@ -176,6 +203,7 @@ def start(db: Session, user_id: str, approval_id: str) -> Change:
                                     action=STARTED, mode=SHADOW, approval_id=approval.id,
                                     approval_action=strategy_approvals.APPROVED,
                                     canary_eligible=not reasons, canary_reasons=reasons,
+                                    period=period, initial_capital=float(initial_capital),
                                     created_at=dt.datetime.now(dt.timezone.utc))
     if _insert(db, row):
         return Change(row, created=True)
@@ -261,6 +289,8 @@ def _view(row: models.StrategyDeployment, next_id: str | None, previous_id: str 
         "approval_id": row.approval_id,
         "canary_eligible": row.canary_eligible,
         "canary_reasons": row.canary_reasons,
+        "period": row.period,
+        "initial_capital": row.initial_capital,
         "stop_reason": row.stop_reason,
         "created_at": row.created_at.astimezone(dt.timezone.utc).isoformat(),
     }

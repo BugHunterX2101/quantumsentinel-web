@@ -2432,7 +2432,11 @@ def get_strategy_approval(approval_id: str, user: models.User = Depends(get_curr
 
 
 def _deployment_error(exc: strategy_deployments.DeploymentError) -> HTTPException:
-    return HTTPException(404 if isinstance(exc, strategy_deployments.NotFound) else 409, str(exc))
+    if isinstance(exc, strategy_deployments.NotFound):
+        return HTTPException(404, str(exc))
+    if isinstance(exc, strategy_deployments.NotValidatedWith):
+        return HTTPException(422, str(exc))
+    return HTTPException(409, str(exc))
 
 
 def _audit_deployment_stop(db: Session, user_id: str, row: models.StrategyDeployment) -> None:
@@ -2448,13 +2452,15 @@ def start_strategy_deployment(req: schemas.StrategyDeploymentRequest,
     """Start one of the caller's approved strategy versions in shadow (gate
     G3), from a browser session only (cookie and CSRF; never a bearer token
     or an API key), under the approval in force for it
-    (services/strategy_deployments.py). Shadow places no orders. 201 for a
-    new start, which is a signed audit entry naming the approval, both
-    manifests and whether a canary could run the version unchanged; 200 for
-    the same start again; 409 if the approval is not in force or another
+    (services/strategy_deployments.py), with the period and initial capital
+    it was validated with. Shadow places no orders. 201 for a new start,
+    which is a signed audit entry naming the approval, both manifests, the
+    period and capital, and whether a canary could run the version
+    unchanged; 200 for the same start again; 422 if the period and capital
+    are not the validation's; 409 if the approval is not in force or another
     deployment of the version runs."""
     try:
-        result = strategy_deployments.start(db, user.id, req.approval_id)
+        result = strategy_deployments.start(db, user.id, req.approval_id, req.period, req.initial_capital)
     except strategy_deployments.DeploymentError as exc:
         db.rollback()
         raise _deployment_error(exc) from None
@@ -2465,7 +2471,8 @@ def start_strategy_deployment(req: schemas.StrategyDeploymentRequest,
             db, user.id, strategy_deployments.AUDIT_STARTED, "strategy_version", row.strategy_version_id,
             {"deployment_id": row.id, "seq": row.seq, "mode": row.mode, "approval_id": row.approval_id,
              "validation_manifest_id": approval.validation_manifest_id,
-             "holdout_manifest_id": approval.holdout_manifest_id,
+             "holdout_manifest_id": approval.holdout_manifest_id, "period": row.period,
+             "initial_capital": row.initial_capital,
              "canary_eligible": row.canary_eligible, "canary_reasons": row.canary_reasons})
     else:
         db.rollback()

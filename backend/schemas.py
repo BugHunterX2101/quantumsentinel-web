@@ -805,11 +805,20 @@ class StrategyApprovalRequest(BaseModel):
 class StrategyDeploymentRequest(BaseModel):
     """A person's start of an approved strategy version
     (services/strategy_deployments.py), named by the approval in force for
-    it. Shadow is the only mode until canary (phase B)."""
+    it, with the period and initial capital the approved version was
+    validated with (its evaluation keeps only their hash), which its
+    sessions run with. Shadow is the only mode until canary (phase B)."""
     model_config = ConfigDict(extra="forbid")
 
     approval_id: str = Field(min_length=1, max_length=64)
     mode: Literal["shadow"] = "shadow"
+    period: str
+    initial_capital: float = Field(ge=1000.0, le=100_000_000.0)
+
+    @field_validator("period")
+    @classmethod
+    def valid_period(cls, value: str) -> str:
+        return _trailing_period(value)
 
 
 # ---------------------------------------------------------------------------

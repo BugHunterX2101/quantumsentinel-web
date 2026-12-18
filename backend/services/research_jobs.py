@@ -109,6 +109,16 @@ class JobKind:
     # Attempts a job of the kind gets, or None for RESEARCH_JOB_MAX_ATTEMPTS.
     # A holdout evaluation gets one: its attempt is spent once it starts.
     max_attempts: int | None = None
+    # The task reads prices past the dataset holdouts: the worker applies no
+    # holdout starts to it and complete() requires it to report none. Only a
+    # strategy-runtime kind that reads market data may (a shadow session reads
+    # the newest bars, which a holdout always covers; R7-3b), so the research
+    # and evaluator tiers stay sealed whatever a kind says.
+    unsealed: bool = False
+
+    def __post_init__(self):
+        if self.unsealed and (self.tier != RUNTIME or not self.market_data):
+            raise ValueError("only a strategy-runtime kind that reads market data may read past the holdouts")
 
 
 _TASKS = "backend.services.research_tasks"
@@ -117,6 +127,7 @@ _STRATEGIES = "backend.services.strategy_registry"
 _MATRIX = "backend.services.trial_matrix"
 _VALIDATION = "backend.services.strategy_validation"
 _HOLDOUT = "backend.services.holdout_evaluation"
+_SHADOW = "backend.services.shadow_runs"
 KINDS: dict[str, JobKind] = {
     "ma_backtest": JobKind(schemas.BacktestRequest, f"{_TASKS}:ma_backtest", "BACKTEST_COMPLETED",
                            market_data=True),
@@ -167,6 +178,13 @@ KINDS: dict[str, JobKind] = {
     "final_evaluation": JobKind(schemas.FinalEvaluationJob, f"{_TASKS}:final_evaluation", "HOLDOUT_EVALUATION",
                                 f"{_HOLDOUT}:finalize_job", prepare=f"{_HOLDOUT}:inputs", tier=EVALUATOR,
                                 attempt_spent_at_start=True, max_attempts=1),
+    # One session of a started deployment, in the strategy runtime. It reads
+    # the newest bars, which a holdout always covers (unsealed), and only
+    # from a snapshot it takes. A session refused as not ready (409) is
+    # queued again by the scheduler, not retried by the worker.
+    "shadow_session": JobKind(schemas.ShadowSessionJob, f"{_SHADOW}:shadow_session", "SHADOW_SESSION",
+                              f"{_SHADOW}:finalize_job", market_data=True, prepare=f"{_SHADOW}:inputs",
+                              tier=RUNTIME, unsealed=True),
 }
 
 
@@ -635,7 +653,7 @@ def complete(db: Session, job: models.ResearchJob, worker_id: str, attempt: int,
     resource_type, resource_id = "research", None
     try:
         if kind.market_data:
-            result, audit = dataset_registry.record_market_data(db, job, result, audit)
+            result, audit = dataset_registry.record_market_data(db, job, result, audit, sealed=not kind.unsealed)
         if kind.finalize is not None:
             result, (resource_type, resource_id), audit = _resolve(kind.finalize)(db, job, result, audit)
         if job.kind == "ma_backtest":

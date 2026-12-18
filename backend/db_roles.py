@@ -239,17 +239,22 @@ EVALUATOR_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
 
 # The strategy runtime's privileges: the worker loop (backend/worker.py) as
 # QS_PROCESS_ROLE strategy-runtime, which claims only the runtime tier's job
-# kinds and does no housekeeping. Only what that loop uses, and the shadow
-# tables it alone writes; what a shadow run reads (its deployment, version and
-# datasets) is added with the code that reads it (R7-3b-3). It holds no
+# kinds (shadow sessions, services/shadow_runs.py) and does no housekeeping.
+# Only what that loop uses: the deployment and version a session runs, the
+# snapshot it registers, and the shadow tables it alone writes. It holds no
 # privilege on trades, positions, paper_accounts or order_security_records,
-# so the database refuses any order it might place.
+# so the database refuses any order it might place, and none on the dataset
+# holdouts, which a shadow session does not apply.
 RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # The worker waits at startup until the schema is at its code's revision.
     "alembic_version": ("SELECT",),
     # Signed audit events for finished jobs; the chain is append-only here.
     "audit_chain_links": ("SELECT", "INSERT"),
     "audit_logs": ("SELECT", "INSERT"),
+    # The snapshot a session takes, registered for the deployment's owner
+    # (dataset_registry.record_market_data). Both tables are append-only.
+    "dataset_versions": ("SELECT", "INSERT"),
+    "user_datasets": ("SELECT", "INSERT"),
     # Claim, lease, finish and release its own jobs. It never enqueues a job
     # (the API's scheduler does) or deletes one (the research worker purges).
     "research_jobs": ("SELECT", "UPDATE"),
@@ -261,6 +266,11 @@ RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # 0026): it reads the book it continues and adds the next session.
     "shadow_orders": ("SELECT", "INSERT"),
     "shadow_sessions": ("SELECT", "INSERT"),
+    # The deployment a session runs, checked to run still before the job
+    # runs and again in the transaction that records it, and the frozen
+    # spec of its version. Only a person's start or stop writes a deployment.
+    "strategy_deployments": ("SELECT",),
+    "strategy_versions": ("SELECT",),
 }
 
 # The AI tier's tables, in the AI schema (migration 0012). The AI worker runs

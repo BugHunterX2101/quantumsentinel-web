@@ -331,10 +331,11 @@ class Worker:
             return None
 
         holdouts = {}
-        if kind.market_data:
+        if kind.market_data and not kind.unsealed:
             # Read now, not in the child (which has no database): the task
             # sees data before these starts, and complete() checks that the
-            # starts still hold (dataset_registry.record_market_data).
+            # starts still hold (dataset_registry.record_market_data). A kind
+            # that reads past them (JobKind.unsealed) gets none.
             from .services import dataset_holdouts
             holdouts = dataset_holdouts.current(db)
             db.commit()

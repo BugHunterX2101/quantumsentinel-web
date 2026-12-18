@@ -10,14 +10,13 @@ An executable price is a real trade no older than MAX_QUOTE_AGE_SECONDS by
 the exchange's own trade timestamp. A closed market's last close is still a
 valid valuation mark, but never an execution price.
 """
-import math
 import threading
 import time
 
-import numpy as np
 import yfinance as yf
 
 from ..config import MAX_QUOTE_AGE_SECONDS
+from .live_quotes import live_quote as _live_quote, valid_price as _valid_price
 
 # asset -> (price, fetched_at, market_time): market_time is the exchange
 # timestamp (epoch seconds) of the trade, or None when the source gives none.
@@ -62,23 +61,6 @@ class StaleMarketData(MarketDataUnavailable):
                          f"a quote less than {_human_age(max_age)} old")
 
 
-def _valid_price(value) -> float | None:
-    try:
-        price = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(price) and price > 0):
-        return None
-    # Yahoo delivers many prices as float32 widened to float64, e.g. 341.07
-    # arrives as 341.0700073242. When a value is exactly float32-representable,
-    # its shortest float32 repr is the decimal the provider meant; genuine
-    # float64 prices are left untouched.
-    as_f32 = np.float32(price)
-    if float(as_f32) == price:
-        price = float(np.format_float_positional(as_f32, unique=True))
-    return price
-
-
 def _fast_info_price(asset: str) -> float | None:
     try:
         fast = yf.Ticker(asset).fast_info
@@ -103,31 +85,6 @@ def _last_close(asset: str) -> float | None:
     if not len(hist):
         return None
     return _valid_price(hist["Close"].iloc[-1])
-
-
-def _live_quote(asset: str) -> tuple[float, float] | None:
-    """Latest regular-session trade: (price, exchange trade time in epoch s)."""
-    try:
-        ticker = yf.Ticker(asset)
-        bars = ticker.history(period="1d", interval="1m")
-        meta = getattr(ticker, "history_metadata", None) or {}
-    except Exception:
-        return None
-    price = _valid_price(meta.get("regularMarketPrice"))
-    market_time = meta.get("regularMarketTime")
-    if price is not None and isinstance(market_time, (int, float)) and market_time > 0:
-        return price, float(market_time)
-    # No metadata: the last one-minute bar carries both price and time.
-    try:
-        closes = bars["Close"].dropna()
-    except Exception:
-        return None
-    if len(closes):
-        price = _valid_price(closes.iloc[-1])
-        stamp = closes.index[-1]
-        if price is not None and hasattr(stamp, "timestamp"):
-            return price, float(stamp.timestamp())
-    return None
 
 
 def _quote(asset: str) -> tuple[float, float | None]:

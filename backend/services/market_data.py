@@ -31,6 +31,11 @@ the day of the snapshot, so a split after the start still scales earlier
 price levels (returns are unchanged). Only point-in-time data (adjustment
 "raw") would avoid that.
 
+A shadow session (R7-3b) reads its prices as of its session date:
+``session(until=as_of)`` drops the bars after it and the dividends going ex
+after it, as a holdout starting the next day would, so a session run late
+computes what it would have computed on time.
+
 Total return. The provider's bars are split-adjusted only (identity
 adjustment "split"). Dividends are added back with the backward factor
 prod(1 - dividend / previous close) over later ex-dates, which is how Yahoo
@@ -193,24 +198,35 @@ def _adjusted(symbol: str, series: _Series) -> pd.DataFrame:
     return pd.DataFrame(out, index=bars.index)
 
 
+def _cut(holdout: dt.date | None, until: dt.date | None) -> dt.date | None:
+    """The first session a dataset is cut from: its family's holdout start or
+    the day after ``until``, whichever comes first (None: no cut)."""
+    after = until + dt.timedelta(days=1) if until is not None else None
+    return min((d for d in (holdout, after) if d is not None), default=None)
+
+
 def frame_from(datasets: Iterable[tuple[str, Dataset]], tickers: list[str], period: str,
-               holdouts: dict[str, dt.date] | None = None) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
+               holdouts: dict[str, dt.date] | None = None,
+               until: dt.date | None = None) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
     """``tickers`` from ``datasets`` ((id, dataset) pairs) over the trailing
     ``period``, in yf.download's layout, each dataset cut at its family's
-    holdout start in ``holdouts``. Returns the frame, the ids of the datasets
-    that supplied it and the tickers it could not supply, with why."""
+    holdout start in ``holdouts`` and after the session ``until``. Returns
+    the frame, the ids of the datasets that supplied it and the tickers it
+    could not supply, with why."""
     datasets = list(datasets)
     holdouts = holdouts or {}
     found, missing = {}, {}
     for ticker in tickers:
         parts = [(dataset_id, s) for dataset_id, dataset in datasets
-                 if (s := _series(dataset, ticker, holdouts.get(dataset.identity.family))) is not None]
+                 if (s := _series(dataset, ticker, _cut(holdouts.get(dataset.identity.family), until)))
+                 is not None]
         if not parts:
             missing[ticker] = "no data"
             continue
         series = _merged(ticker, [s for _, s in parts])
         if series.bars.empty:
-            missing[ticker] = "only data from the holdout start on"
+            missing[ticker] = (f"no data on or before {until.isoformat()}" if until is not None and not holdouts
+                               else "only data from the holdout start on")
         else:
             found[ticker] = (series, {i for i, s in parts if not s.bars.empty})
     columns, used = {}, set()
@@ -342,16 +358,22 @@ class MarketData:
 
     def __init__(self, dataset_ids: list[str] | None = None, *, provider=None,
                  store: DatasetStore | None = None, clock: Callable[[], dt.datetime] | None = None,
-                 holdouts: dict[str, dt.date] | None = None):
+                 holdouts: dict[str, dt.date] | None = None, until: dt.date | None = None):
         from ..config import DATASET_ROOT
 
+        if until is not None and (not isinstance(until, dt.date) or isinstance(until, dt.datetime)):
+            raise TypeError("until must be a date")
         self.dataset_ids = list(dataset_ids) if dataset_ids else None
         self._provider = provider
         self._store = store or DatasetStore(DATASET_ROOT)
         self._clock = clock or utcnow
         self.holdouts = _checked_holdouts(holdouts)
+        # The last session read: bars after it, and dividends going ex after
+        # it, are dropped as a holdout's are (a shadow session, R7-3b).
+        self.until = until
         self._loaded: dict[str, Dataset] = {}
         self._families: dict[str, str] = {}  # dataset id -> its family
+        self._sources: dict[str, Dataset] = {}  # dataset id -> the dataset, for every one read
         self.snapshots: list[dict] = []
         self.used: set[str] = set()
         self.unavailable: dict[str, str] = {}
@@ -367,7 +389,8 @@ class MarketData:
             sources = self._snapshot(symbols, period)
         for dataset_id, dataset in sources:
             self._families[dataset_id] = dataset.identity.family
-        frame, used, missing = frame_from(sources, symbols, period, self.holdouts)
+            self._sources[dataset_id] = dataset
+        frame, used, missing = frame_from(sources, symbols, period, self.holdouts, self.until)
         for ticker, checks in bar_report(sources, frame).items():
             self.checks.setdefault(ticker, TickerChecks()).add(checks)
         self.used.update(used)
@@ -399,8 +422,8 @@ class MarketData:
         # ends at a holdout start if one comes first: the provider's families
         # are only known once it answers, so the earliest start is used, and the
         # snapshot still reaches today so that it stays reusable once the
-        # holdout is rolled forward.
-        horizon = min([end, *self.holdouts.values()])
+        # holdout is rolled forward. ``until`` ends it the same way.
+        horizon = min([end, *self.holdouts.values(), *([_cut(None, self.until)] if self.until else [])])
         start = period_start(horizon, period) - dt.timedelta(days=_FETCH_MARGIN_DAYS)
         request = SnapshotRequest(tuple(valid), start, end)
         try:
@@ -424,12 +447,33 @@ class MarketData:
         ``bar_checks`` what the bar checks found in the bars used
         (``bar_report``), days in ISO format and every list sorted."""
         families = {self._families[dataset_id] for dataset_id in self.used}
-        return {"source": "datasets" if self.dataset_ids is not None else "snapshot",
-                "datasets": sorted(self.used), "unavailable": dict(sorted(self.unavailable.items())),
-                "snapshots": self.snapshots,
-                "holdouts": {family: start.isoformat() for family, start in sorted(self.holdouts.items())
-                             if family in families},
-                "bar_checks": self._bar_checks()}
+        record = {"source": "datasets" if self.dataset_ids is not None else "snapshot",
+                  "datasets": sorted(self.used), "unavailable": dict(sorted(self.unavailable.items())),
+                  "snapshots": self.snapshots,
+                  "holdouts": {family: start.isoformat() for family, start in sorted(self.holdouts.items())
+                               if family in families},
+                  "bar_checks": self._bar_checks()}
+        if self.until is not None:
+            record["until"] = self.until.isoformat()
+        return record
+
+    def instruments(self) -> dict[str, dict[str, str]]:
+        """What each symbol read is and where it trades, from the instruments
+        table of the datasets used: {symbol: {"instrument_type", "exchange",
+        "currency"}} (market_calendars.market_for takes the first two). A
+        symbol two datasets describe differently is refused."""
+        found: dict[str, dict[str, str]] = {}
+        for dataset_id in sorted(self.used):
+            try:
+                columns = self._sources[dataset_id].table("instruments").columns
+            except KeyError as exc:
+                raise MarketDataError(f"dataset {dataset_id} does not say what its symbols are") from exc
+            names = ("instrument_type", "exchange", "currency")
+            for symbol, *values in zip(*(columns[name].tolist() for name in ("symbol", *names))):
+                row = dict(zip(names, values))
+                if found.setdefault(symbol, row) != row:
+                    raise MarketDataError(f"the datasets disagree on what {symbol} is")
+        return found
 
     def _bar_checks(self) -> dict:
         checks = sorted(self.checks.items())
@@ -458,6 +502,12 @@ def holdouts(starts: dict[str, dt.date] | None):
         yield
     finally:
         _sealed.reset(token)
+
+
+def active_holdouts() -> dict[str, dt.date]:
+    """The holdout starts ``holdouts()`` applies here: {} outside it, and in
+    a job of a kind that reads past the seal (research_jobs.JobKind.unsealed)."""
+    return dict(_sealed.get() or {})
 
 
 @contextlib.contextmanager

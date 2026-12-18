@@ -7,7 +7,8 @@ code either of them can import is the closure of every import statement,
 module-level or inside a function, starting from the worker and from the
 job targets. None of it may be the API, the operator CLI, authentication,
 trading, the paper broker, portfolios, integrations or Redis, so research
-code can never call them, whatever input it is given.
+code can never call them, whatever input it is given. The strategy runtime's
+jobs (R7-3b) run code of their own, held to the same boundary.
 """
 import ast
 import importlib
@@ -31,6 +32,9 @@ RESEARCH_TASKS = "backend.services.research_tasks"
 FINALIZERS = {"backend.services.experiment_registry", "backend.services.dataset_registry",
               "backend.services.strategy_registry", "backend.services.trial_matrix",
               "backend.services.strategy_validation", "backend.services.holdout_evaluation"}
+# The strategy runtime's modules: the targets, preparers and finalizers of the
+# runtime tier's kinds (research_jobs.RUNTIME), and of no other tier's.
+RUNTIME = {"backend.services.shadow_runs"}
 
 
 def _path(module: str) -> Path | None:
@@ -83,16 +87,18 @@ def _chain(reached: dict, module: str) -> str:
 
 def test_every_job_kind_runs_research_code():
     for name, kind in research_jobs.KINDS.items():
+        runtime = kind.tier == research_jobs.RUNTIME
+        targets, hooks = (RUNTIME, RUNTIME) if runtime else ({RESEARCH_TASKS}, FINALIZERS)
         module, _, attr = kind.target.partition(":")
-        assert module == RESEARCH_TASKS, name
-        assert getattr(importlib.import_module(module), attr).__module__ == RESEARCH_TASKS, name
+        assert module in targets, name
+        assert getattr(importlib.import_module(module), attr).__module__ == module, name
         for hook in (kind.finalize, kind.prepare):
             if hook is not None:
-                assert hook.partition(":")[0] in FINALIZERS, name
+                assert hook.partition(":")[0] in hooks, name
                 assert callable(getattr(importlib.import_module(hook.partition(":")[0]), hook.partition(":")[2]))
 
 
-@pytest.mark.parametrize("root", ["backend.worker", RESEARCH_TASKS, *sorted(FINALIZERS)])
+@pytest.mark.parametrize("root", ["backend.worker", RESEARCH_TASKS, *sorted(FINALIZERS), *sorted(RUNTIME)])
 def test_research_code_cannot_reach_trading_or_identity(root):
     reached = closure(root)
     assert {_chain(reached, module) for module in FORBIDDEN & set(reached)} == set()
@@ -117,7 +123,16 @@ def _imports_yfinance(module: str) -> bool:
 def test_research_code_fetches_prices_only_through_the_dataset_provider():
     reached = closure("backend.worker", RESEARCH_TASKS, *sorted(FINALIZERS))
     assert {module for module in reached if _imports_yfinance(module)} == YFINANCE_IMPORTERS
+    assert not RUNTIME & set(reached)
     assert _imports_yfinance("backend.main")  # the check sees function-level imports
+
+
+def test_the_runtime_also_reads_live_quotes_and_nothing_else_from_yfinance():
+    """A shadow session sizes its orders on bars from the dataset provider and
+    notes the live quote of each one (services/live_quotes.py)."""
+    reached = closure(*sorted(RUNTIME))
+    assert ({module for module in reached if _imports_yfinance(module)}
+            == YFINANCE_IMPORTERS | {"backend.services.live_quotes"})
 
 
 def test_the_check_sees_every_kind_of_import():

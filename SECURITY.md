@@ -204,15 +204,19 @@
   manifests, so even the API's role cannot record an approval its evidence
   does not support.
 - A strategy deployment (`strategy_deployments`) is append-only and only
-  the API can write it; no worker role can read it. A foreign key ties each
-  start to an approval row of the same user and version, and the last row
-  of a version is its stop flag.
-- The strategy runtime, which will run approved strategy versions in
-  shadow, connects as `qs_runtime`. It holds no privilege on `trades`,
+  the API can write it; of the workers only the strategy runtime can read
+  it. A foreign key ties each start to an approval row of the same user and
+  version, and the last row of a version is its stop flag.
+- The strategy runtime, which runs the shadow sessions of started
+  deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
   `positions`, `paper_accounts` or `order_security_records`, so the
   database refuses any order it might place; it claims and finishes only
   its own tier's jobs, can neither queue nor delete one, and holds none of
-  the API's secrets.
+  the API's secrets. Its sessions read past the dataset holdouts, but it
+  holds no privilege on the holdout tables, and a session that applied or
+  reported a holdout is refused. It records a session only while its
+  deployment runs, checked under the version's lock; sessions and their
+  orders are append-only, and the database stamps them with its own clock.
 - The AI tier (`backend/ai`), which will handle untrusted input such as
   paper metadata, runs as `qs_ai_worker`: a role with no privilege on the
   application schema, not even `USAGE`, whose tables are in a schema of

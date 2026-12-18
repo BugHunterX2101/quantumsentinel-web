@@ -435,11 +435,12 @@ def test_only_the_app_records_an_approval_and_no_role_changes_one(provisioned):
 def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
     """A person starts and stops a shadow deployment through the API only:
     the app may add starts and stops, and no worker (research, evaluator,
-    strategy runtime or AI) can write them. The strategy runtime cannot read
-    them yet either: that comes with its shadow runs (R7-3b)."""
+    strategy runtime or AI) can write them. The strategy runtime reads them,
+    to run a session only for a deployment that is still started."""
     assert db_roles.APP_TABLE_PRIVILEGES["strategy_deployments"] == ("SELECT", "INSERT")
+    assert db_roles.RUNTIME_TABLE_PRIVILEGES["strategy_deployments"] == ("SELECT",)
     for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
-                       db_roles.RUNTIME_TABLE_PRIVILEGES, db_roles.AI_WORKER_TABLE_PRIVILEGES):
+                       db_roles.AI_WORKER_TABLE_PRIVILEGES):
         assert "strategy_deployments" not in allow_list
     roles = provisioned.roles
     app = provisioned.connect(roles.app)
@@ -448,11 +449,18 @@ def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
                       "TRUNCATE strategy_deployments"):
         with pytest.raises(errors.InsufficientPrivilege):
             app.execute(statement)
-    for role in (roles.research_worker, roles.evaluator, roles.runtime):
+    for role in (roles.research_worker, roles.evaluator):
         connection = provisioned.connect(role)
         for statement in ("SELECT 1 FROM strategy_deployments", "INSERT INTO strategy_deployments (id) VALUES ('x')"):
             with pytest.raises(errors.InsufficientPrivilege):
                 connection.execute(statement)
+    runtime = provisioned.connect(roles.runtime)
+    assert runtime.execute("SELECT count(*) FROM strategy_deployments").fetchone() == (0,)
+    for statement in ("INSERT INTO strategy_deployments (id) VALUES ('x')",
+                      "UPDATE strategy_deployments SET action = 'stopped'", "DELETE FROM strategy_deployments",
+                      "TRUNCATE strategy_deployments"):
+        with pytest.raises(errors.InsufficientPrivilege):
+            runtime.execute(statement)
     with pytest.raises(errors.InsufficientPrivilege):
         provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_deployments')
 
@@ -548,7 +556,8 @@ def test_the_evaluator_cannot_reach_beyond_its_jobs(provisioned):
 # each added here on purpose.
 SHADOW_TABLES = ("shadow_sessions", "shadow_orders")
 RUNTIME_TABLES = {"alembic_version", "server_signing_keys", "research_workers", "research_jobs", "audit_logs",
-                  "audit_chain_links", *SHADOW_TABLES}
+                  "audit_chain_links", "dataset_versions", "user_datasets", "strategy_deployments",
+                  "strategy_versions", *SHADOW_TABLES}
 # The paper-trading tables a shadow run must never write: it records what a
 # strategy would have done, and never places, fills or books an order.
 PAPER_TRADING = ("trades", "positions", "paper_accounts", "order_security_records")
@@ -561,6 +570,11 @@ def test_the_runtime_allow_list_is_a_subset_that_neither_trades_nor_queues_jobs(
             assert set(privileges) <= set(db_roles.APP_TABLE_PRIVILEGES[table]), table
     assert not set(db_roles.RUNTIME_TABLE_PRIVILEGES) & TRADING_AND_IDENTITY
     assert set(db_roles.RUNTIME_TABLE_PRIVILEGES["research_jobs"]) == {"SELECT", "UPDATE"}
+    # It reads the deployments and versions it runs, and never writes one;
+    # it applies no holdout, so it cannot read one either.
+    assert db_roles.RUNTIME_TABLE_PRIVILEGES["strategy_deployments"] == ("SELECT",)
+    assert db_roles.RUNTIME_TABLE_PRIVILEGES["strategy_versions"] == ("SELECT",)
+    assert "dataset_holdouts" not in db_roles.RUNTIME_TABLE_PRIVILEGES
 
 
 def test_the_runtime_runs_its_jobs_as_its_own_role(provisioned, monkeypatch):
@@ -656,15 +670,14 @@ SHADOW_ORDER = ("INSERT INTO shadow_orders (id, deployment_id, as_of, symbol, qu
 def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned):
     """The strategy runtime records each shadow session and the orders it
     intends, the API reads them, no other worker reaches them, and no role can
-    change or remove one. The runtime needs no privilege on the deployments
-    for the foreign key to check its session against them."""
+    change or remove one. The foreign key checks a session against its
+    deployment as the table's owner, whatever the runtime may read."""
     for table in SHADOW_TABLES:
         assert db_roles.RUNTIME_TABLE_PRIVILEGES[table] == ("SELECT", "INSERT"), table
         assert db_roles.APP_TABLE_PRIVILEGES[table] == ("SELECT",), table
         for allow_list in (db_roles.WORKER_TABLE_PRIVILEGES, db_roles.EVALUATOR_TABLE_PRIVILEGES,
                            db_roles.AI_WORKER_TABLE_PRIVILEGES):
             assert table not in allow_list, table
-    assert "strategy_deployments" not in db_roles.RUNTIME_TABLE_PRIVILEGES
     _a_start_past_its_parents(provisioned)
     roles = provisioned.roles
     runtime = provisioned.connect(roles.runtime)
@@ -1373,6 +1386,90 @@ def test_the_evaluator_grades_a_strategy_on_its_holdout_as_its_own_role(provisio
                       "TRUNCATE holdout_evaluations"):
         with pytest.raises(errors.InsufficientPrivilege):
             evaluator.execute(statement)
+
+def test_the_runtime_runs_a_shadow_session_as_its_own_role(provisioned, monkeypatch, tmp_path):
+    """A deployment's session under the production roles: once the research
+    worker has validated the version and the evaluator graded it, the API
+    approves, starts and queues it (qs_app); the strategy runtime
+    (qs_runtime) reads the deployment and its version, takes a snapshot of
+    the prices past the holdout, registers it, and records the session and
+    the order it intends, without reading the holdouts or reaching a trading
+    table."""
+    import datetime as dt
+
+    import numpy as np
+    import pandas as pd
+
+    from backend.services import (dataset_holdouts, holdout_evaluation, live_quotes, shadow_runs,
+                                  strategy_approvals, strategy_deployments, validation_policy)
+    from market_helpers import fake_market
+    from test_trial_evaluations import SYMBOLS, strategy
+
+    # test_trial_evaluations' market, on which BBB's averages cross up on 2024-02-21.
+    days = pd.bdate_range("2023-01-02", "2024-03-29")
+    rng = np.random.default_rng(23)
+    data = {}
+    for i, t in enumerate(SYMBOLS):
+        data[("Close", t)] = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.015, len(days))))
+        data[("Volume", t)] = 1e6 + i
+    fake_market(monkeypatch, tmp_path, pd.DataFrame(data, index=days))
+    verdict, grade = validation_policy.evaluate, holdout_evaluation.grade  # the synthetic market passes neither
+    monkeypatch.setattr(validation_policy, "evaluate", lambda *a, **k: {**verdict(*a, **k), "passed": True})
+    monkeypatch.setattr(holdout_evaluation, "grade",
+                        lambda *a, **k: {**grade(*a, **k), "passed": True, "reason": None})
+    monkeypatch.setattr(live_quotes, "live_quote", lambda asset: (123.45, 1_708_549_200))
+    monkeypatch.setattr(security_service.server_identity, "_registered", False)
+    roles = provisioned.roles
+
+    def worker_as(login, **options):
+        return worker.Worker(job_process=InlineJobProcess(), session_factory=sessionmaker(
+            bind=provisioned.engine_as(login)), lease_seconds=60, timeout_seconds=300, poll_seconds=0.1, **options)
+
+    api = sessionmaker(bind=provisioned.engine_as(roles.app))()
+    research = worker_as(roles.research_worker)
+    evaluator = worker_as(roles.evaluator, role=research_jobs.EVALUATOR_ROLE)
+    runtime = worker_as(roles.runtime, role=research_jobs.RUNTIME_ROLE)
+    with sessionmaker(bind=provisioned.engine_as(roles.research_worker))() as db:
+        security_service.server_identity.ensure_registered(db)
+    dataset_holdouts.set_start(api, "EQUITY_EOD", dt.date(2023, 12, 1), set_by="ops", reason="test")
+    user = models.User(email="runtime-role@example.com", password_hash="x", role="user")
+    api.add(user)
+    api.commit()
+    main.register_strategy(schemas.StrategyRegisterRequest(spec=strategy(), tag="v1"), user=user, db=api)
+    backtest = main.strategy_backtest(schemas.StrategyBacktestRequest(strategy="v1", period="1y"), user=user, db=api)
+    assert research.run_once() is True
+    evaluation = json.loads(backtest.body)["job_id"]
+    capital = api.get(models.ResearchJob, evaluation).params_json["initial_capital"]
+    validation = main.validate_strategy(schemas.StrategyValidationRequest(
+        evaluation=evaluation, period="1y", initial_capital=capital), user=user, db=api)
+    assert research.run_once() is True
+    holdout = holdout_evaluation.queue(api, json.loads(validation.body)["job_id"], "1y", capital)
+    assert evaluator.run_once() is True
+    api.expire_all()
+    approval = strategy_approvals.approve(api, user.id, holdout.id).row
+    api.commit()
+    deployment = strategy_deployments.start(api, user.id, approval.id, "1y", capital).row
+    api.commit()
+    job = shadow_runs.queue(api, deployment.id, dt.date(2024, 2, 21))
+
+    assert research.run_once() is False and evaluator.run_once() is False
+    assert runtime.run_once() is True
+    api.expire_all()
+    view = research_jobs.view(api, api.get(models.ResearchJob, job.id))
+    assert view["status"] == "succeeded", view
+    assert (view["result"]["seq"], view["result"]["market_data"]["holdouts"]) == (1, {})
+    [session] = api.query(models.ShadowSession).all()
+    [order] = api.query(models.ShadowOrder).all()
+    assert (session.as_of, session.job_id, order.symbol, order.quote_price) == (
+        dt.date(2024, 2, 21), job.id, "BBB", 123.45)
+    assert api.query(models.UserDataset).filter_by(user_id=user.id).count() >= 1
+    assert security_service.audit_chain_status(api, full=True)["valid"]
+    api.close()
+    runtime_connection = provisioned.connect(roles.runtime)
+    for table in ("dataset_holdouts", "holdout_evaluations", *PAPER_TRADING):
+        with pytest.raises(errors.InsufficientPrivilege):
+            runtime_connection.execute(f"SELECT 1 FROM {table}")
+
 
 def test_the_research_worker_runs_a_dataset_snapshot_as_its_own_role(provisioned, monkeypatch, tmp_path):
     """The snapshot finalizer reads the blobs back and registers them as

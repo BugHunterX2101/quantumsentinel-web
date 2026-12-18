@@ -176,6 +176,26 @@ def test_a_rerun_on_the_snapshots_datasets_sees_the_same_frame(monkeypatch, tmp_
                               "snapshots": [], "holdouts": {}, "bar_checks": record["bar_checks"]}
 
 
+def test_two_datasets_that_disagree_on_what_a_symbol_is_are_refused(monkeypatch, tmp_path):
+    """The same bars, said to trade on two exchanges: which market's calendar
+    a session follows would depend on which dataset was read first."""
+    days = pd.bdate_range("2023-01-02", "2024-03-29")
+    yahoo = fake_market(monkeypatch, tmp_path, pd.DataFrame(
+        {("Close", "AAPL"): np.linspace(100, 150, len(days)), ("Volume", "AAPL"): 5e5}, index=days))
+    with market_data.session() as nasdaq:
+        market_data.download(["AAPL"], "1mo")
+        assert nasdaq.instruments()["AAPL"]["exchange"] == "NMS"
+    yahoo.meta["AAPL"] = {**yahoo.meta["AAPL"], "exchangeName": "NYQ"}
+    with market_data.session() as nyse:
+        market_data.download(["AAPL"], "1mo")
+        assert nyse.instruments()["AAPL"]["exchange"] == "NYQ"
+    with market_data.session(nasdaq.record()["datasets"] + nyse.record()["datasets"]) as both:
+        market_data.download(["AAPL"], "1mo")
+        assert len(both.record()["datasets"]) == 2
+        with pytest.raises(MarketDataError, match="the datasets disagree on what AAPL is"):
+            both.instruments()
+
+
 def test_a_dataset_missing_from_the_store_is_an_error(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATASET_ROOT", tmp_path)
     with market_data.session(["qs-ds-sha256-v1:" + "0" * 64]):
@@ -223,12 +243,28 @@ def correlation(db, user, **fields):
         schemas.CorrelationRequest(assets=ASSETS, period="1y", **fields), user=user, db=db))
 
 
+def test_a_read_until_a_session_cuts_where_a_holdout_from_the_next_day_would():
+    """``until`` (a shadow session's date) and a holdout start cut a dataset
+    at whichever comes first."""
+    cut = market_data._cut
+    day = dt.date(2024, 3, 5)
+    assert cut(None, None) is None
+    assert cut(dt.date(2024, 3, 1), None) == dt.date(2024, 3, 1)
+    assert cut(None, day) == dt.date(2024, 3, 6)
+    assert cut(dt.date(2024, 3, 1), day) == dt.date(2024, 3, 1)
+    assert cut(dt.date(2024, 3, 9), day) == dt.date(2024, 3, 6)
+    with pytest.raises(TypeError, match="until must be a date"):
+        market_data.MarketData(until=dt.datetime(2024, 3, 5))
+
+
 def test_every_kind_that_reads_prices_runs_in_a_market_data_session():
     for name, kind in research_jobs.KINDS.items():
-        task = getattr(research_tasks, kind.target.partition(":")[2])
+        task = research_jobs._resolve(kind.target)
         assert kind.market_data == getattr(task, "uses_market_data", False), name
-        assert ("dataset_ids" in kind.schema.model_fields) == kind.market_data, name
-    assert sum(kind.market_data for kind in research_jobs.KINDS.values()) == 16
+        # A kind that reads past the holdouts reads only a snapshot it takes.
+        assert ("dataset_ids" in kind.schema.model_fields) == (kind.market_data and not kind.unsealed), name
+    assert sum(kind.market_data for kind in research_jobs.KINDS.values()) == 17
+    assert [name for name, kind in research_jobs.KINDS.items() if kind.unsealed] == ["shadow_session"]
 
 
 def test_a_job_registers_its_snapshot_and_names_it_in_the_result_and_audit(db, market):

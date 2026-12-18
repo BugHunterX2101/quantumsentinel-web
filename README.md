@@ -514,8 +514,10 @@ A started deployment then runs in shadow, one session at a time
 ([`shadow_runs.py`](backend/services/shadow_runs.py), migration 0026): a
 `shadow_session` job, which only the strategy runtime claims, continues the
 deployment's book on one new session and records the orders the strategy
-would place, without placing any. No endpoint queues one yet; the scheduler
-that queues each session once its market has closed comes next (R7-3b-4).
+would place, without placing any. A scheduler in the API queues each
+session as it falls due
+([`shadow_scheduler.py`](backend/services/shadow_scheduler.py)); no endpoint
+queues one.
 
 - **On a fresh snapshot, past the holdout.** A session takes a snapshot of
   the universe's prices up to its date and reads past the dataset holdouts:
@@ -543,6 +545,24 @@ that queues each session once its market has closed comes next (R7-3b-4).
   the job fails with `409` and waits for the next session. Both reads are
   registered with the job, and if the markets differ between them it fails
   with `409`.
+- **Queued by a scheduler in the API.** Every API process ticks it each
+  `SHADOW_SCHEDULE_INTERVAL_SECONDS`, and an advisory lock lets one of them
+  queue at a time. It reads only the database, as the app role. For each
+  running deployment with a recorded period and capital and no shadow job of
+  its own queued or running, it queues the first session without a date, or
+  the session after the last one recorded: the first day after it that is a
+  session of every market that session recorded, once its bar is final in
+  each. A session past its deadline is still queued and recorded late, so
+  missed sessions are caught up in date order, one at a time. One refused
+  with `422` is never queued again; one refused otherwise, or cancelled, is
+  queued again `SHADOW_RETRY_PAUSE_SECONDS` later. A day some calendar
+  cannot answer (a year not yet reviewed) stops the chain there, and every
+  tick logs it. Shadow jobs count towards their owner's active-job limit, so
+  a person at the limit holds back their own sessions and no one else's.
+  Only a `strategy-runtime` worker runs them: where none runs (the
+  development Compose file, the embedded worker), set
+  `SHADOW_SCHEDULER_ENABLED=false`, or each running deployment's next
+  session waits queued and holds one of its owner's job slots.
 - **What it would do, labelled.** Each order is the strategy's intent for
   the next session's close (`fill_model` `next_bar_close`,
   `execution_environment` `SIMULATION`), netted per symbol and, for a
@@ -630,6 +650,7 @@ quantumsentinel-web/
 │       ├── strategy_approvals.py        ← A person approves a version on its passing grade · append-only, session only
 │       ├── strategy_deployments.py      ← A person starts an approved version in shadow · stop flag · canary record
 │       ├── shadow_runs.py               ← A deployment's shadow sessions · one book in date order · intended orders
+│       ├── shadow_scheduler.py          ← Queues each running deployment's next shadow session as it falls due
 │       ├── live_quotes.py               ← The live quote of one asset (yfinance), for paper fills and shadow orders
 │       ├── market_data.py               ← Research prices from frozen datasets · total return · trailing windows
 │       ├── security_service.py          ← server identity · signed audit hash chain · key health
@@ -1014,6 +1035,9 @@ Configuration defaults and production checks live in [`backend/config.py`](backe
 | `PAPER_INITIAL_CASH` | No | Starting cash of every paper account (default 100000) |
 | `PAPER_MAX_POSITION_FRACTION` | No | Per-asset concentration cap as a fraction of equity (default 0.05) |
 | `ORDER_SWEEP_INTERVAL_SECONDS` | No | How often resting orders are checked for fills (default 5) |
+| `SHADOW_SCHEDULER_ENABLED` | No | `true` (default): every API process ticks the shadow-session scheduler, which queues the sessions of started deployments as they fall due, for a `strategy-runtime` worker to run; `false`: nothing queues them (set it where no such worker runs) |
+| `SHADOW_SCHEDULE_INTERVAL_SECONDS` | No | How often the shadow-session scheduler ticks (default 300) |
+| `SHADOW_RETRY_PAUSE_SECONDS` | No | How long a shadow session refused for now, or cancelled, waits before it is queued again (default 1800); one refused with `422` never is |
 | `RESEARCH_WORKER_MODE` | No | `embedded` (default): every API process runs one research worker subprocess and stops it with itself; `external`: the API runs none, start workers with `python -m backend.worker`; `off`: nothing runs queued jobs |
 | `RESEARCH_JOB_TIMEOUT_SECONDS` | No | Hard run-time limit of one job; its process is killed when it passes (default 900) |
 | `RESEARCH_JOB_LEASE_SECONDS` | No | A running job goes back to the queue when its worker stops renewing it for this long (default 60) |

@@ -1,0 +1,164 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
+"""QuantumSentinel — the shadow-session scheduler (R7-3b-4).
+
+A loop in the API (main._shadow_scheduler) that keeps each running
+deployment's shadow sessions (shadow_runs.py) coming in date order. It runs
+as the app role and reads only the database: the datasets that say where a
+universe trades live in a volume the API does not mount, so it takes the
+markets from the last session recorded (``shadow_sessions.markets``).
+
+It works from state, not from a timetable. On each tick, for each running
+deployment that recorded the period and capital its sessions run with
+(migration 0027), with no shadow job of its own queued or running:
+
+* with no session recorded, it queues the first one without a date, and
+  the runtime picks it (shadow_runs.first_session);
+* otherwise it queues the session after the last one recorded: the first
+  day after it that is a session of every market the last one recorded,
+  which is the only session the job accepts (its prices keep only the days
+  every symbol has one), once that session's bar is final in every market
+  (market_calendars.run_window). A session whose deadline has passed is
+  still queued: it is recorded late, and the chain goes on.
+
+A day some calendar cannot answer (a year not yet reviewed) stops the chain
+there: nothing past it is queued, and each tick logs it. A session refused
+with 422 can never run as asked and is not queued again; one refused
+otherwise is queued again RETRY_PAUSE after the refusal. Only a failed
+job's row says why it failed, so once research_jobs.purge_finished deletes
+it, the session is queued once more (and refused again, at worst once per
+retention period).
+
+Misses are not stored here: a session is missed when its row is late, or
+when the calendars say it existed and no row came by its deadline (R7-4).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import logging
+
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session, aliased
+
+from .. import models
+from ..config import SHADOW_RETRY_PAUSE_SECONDS
+from . import market_calendars, market_data, research_jobs, shadow_runs, strategy_deployments
+
+log = logging.getLogger(__name__)
+
+RETRY_PAUSE = dt.timedelta(seconds=SHADOW_RETRY_PAUSE_SECONDS)
+
+
+def next_session(markets: list[str], after: dt.date) -> dt.date | None:
+    """The first day after ``after`` that is a session of every one of
+    ``markets``, or None if a day some calendar cannot answer comes first
+    (or none falls within market_calendars.MAX_GAP_DAYS)."""
+    calendars = [market_calendars.calendar(market) for market in markets]
+    day = after
+    for _ in range(market_calendars.MAX_GAP_DAYS):
+        day += dt.timedelta(days=1)
+        statuses = [c.status(day) for c in calendars]
+        if any(s is market_calendars.Status.UNKNOWN for s in statuses):
+            return None
+        if all(s is market_calendars.Status.SESSION for s in statuses):
+            return day
+    return None
+
+
+def _opens(markets: list[str], day: dt.date) -> dt.datetime | None:
+    """When the bar of ``day`` is final in every one of ``markets``, or None
+    if a calendar does not know the session after it (the fill session)."""
+    windows = [market_calendars.calendar(market).run_window(day) for market in markets]
+    return None if any(w is None for w in windows) else max(w[0] for w in windows)
+
+
+def _running(db: Session) -> list[tuple[str, str]]:
+    """(id, user id) of every running deployment with a recorded period,
+    oldest first."""
+    start, stop = models.StrategyDeployment, aliased(models.StrategyDeployment)
+    stopped = exists().where(stop.user_id == start.user_id,
+                             stop.strategy_version_id == start.strategy_version_id,
+                             stop.seq == start.seq + 1)
+    return [tuple(row) for row in db.execute(
+        select(start.id, start.user_id).where(start.action == strategy_deployments.STARTED, ~stopped,
+                                              start.period.is_not(None), start.initial_capital.is_not(None))
+        .order_by(start.created_at, start.id)).all()]
+
+
+def _jobs(db: Session, user_id: str, deployment_id: str) -> list[models.ResearchJob]:
+    """The deployment's shadow jobs that are kept, newest first."""
+    jobs = db.execute(select(models.ResearchJob).where(
+        models.ResearchJob.user_id == user_id, models.ResearchJob.kind == shadow_runs.KIND)
+        .order_by(models.ResearchJob.created_at.desc())).scalars().all()
+    return [j for j in jobs if (j.params_json or {}).get("deployment_id") == deployment_id]
+
+
+def _held(jobs: list[models.ResearchJob], as_of: dt.date | None, now: dt.datetime) -> str | None:
+    """Why the session ``as_of`` is not queued now, given the deployment's
+    jobs: its last job was refused for good (422), or ended otherwise
+    without it (refused, cancelled, lost) less than RETRY_PAUSE ago."""
+    wanted = None if as_of is None else as_of.isoformat()
+    last = next((j for j in jobs if j.status in research_jobs.TERMINAL
+                 and (j.params_json or {}).get("as_of") == wanted), None)
+    if last is None or last.status == research_jobs.SUCCEEDED:
+        return None
+    if last.status == research_jobs.FAILED and last.error_status == 422:
+        return "refused for good"
+    finished = last.finished_at
+    if finished is not None and finished.tzinfo is None:
+        finished = finished.replace(tzinfo=dt.timezone.utc)
+    if finished is not None and now - finished < RETRY_PAUSE:
+        return "waiting to queue it again"
+    return None
+
+
+def due(db: Session, deployment_id: str, user_id: str) -> tuple[bool, dt.date | None]:
+    """Whether the deployment's next session should be queued now, and its
+    date (None: the first session, on a date the runtime picks)."""
+    jobs = _jobs(db, user_id, deployment_id)
+    if any(j.status in research_jobs.ACTIVE for j in jobs):
+        return False, None
+    last = shadow_runs._latest(db, deployment_id)
+    if last is None:
+        target = None
+    else:
+        target = next_session(list(last.markets), last.as_of)
+        opens = None if target is None else _opens(list(last.markets), target)
+        if opens is None:
+            log.warning("shadow scheduler: deployment %s stops after %s: a calendar of %s cannot answer for "
+                        "the session after it", deployment_id, last.as_of.isoformat(), ", ".join(last.markets))
+            return False, None
+        if opens > market_data.utcnow():
+            return False, target
+    held = _held(jobs, target, research_jobs.utcnow())
+    if held is not None:
+        log.info("shadow scheduler: deployment %s session %s not queued: %s", deployment_id,
+                 "first" if target is None else target.isoformat(), held)
+        return False, target
+    return True, target
+
+
+def schedule_once(db: Session) -> int:
+    """One tick: queue every running deployment's due session, and return
+    how many were due."""
+    queued = 0
+    deployments = _running(db)
+    db.rollback()
+    for deployment_id, user_id in deployments:
+        try:
+            ok, as_of = due(db, deployment_id, user_id)
+            db.rollback()
+            if not ok:
+                continue
+            shadow_runs.queue(db, deployment_id, as_of)
+            queued += 1
+        except research_jobs.QueueFull:
+            db.rollback()
+            log.warning("shadow scheduler: deployment %s waits: its owner is at the active job limit", deployment_id)
+        except shadow_runs.ShadowRunError as exc:
+            db.rollback()
+            log.info("shadow scheduler: deployment %s not queued: %s", deployment_id, exc)
+        except Exception:
+            # One deployment's failure must not hold back the others.
+            db.rollback()
+            log.exception("shadow scheduler: deployment %s could not be scheduled", deployment_id)
+    return queued

@@ -96,6 +96,10 @@
 
 ## Architecture
 
+From the deployment down to the tables: [deployment](#deployment) · [request path](#request-path) · [job queue](#job-queue) · [shadow session](#shadow-session) · [hybrid handshake](#hybrid-handshake) · [AI tier](#ai-tier) · [data model](#data-model).
+
+### Deployment
+
 ```mermaid
 flowchart LR
     B["Browser SPA<br/>vanilla JS · no build step"] -->|"HTTPS · TLS 1.3"| N["nginx"]
@@ -128,6 +132,210 @@ flowchart LR
 - **Networks.** `data`, `ai_db` and `ai_egress` have no route out. Only the API, the research worker and the strategy runtime join `edge`, for market data. Only smokescreen joins `ai_out`.
 - **Release order.** A one-off `migrate` service applies migrations as `qs_migrator`. The API, the workers, the evaluator and the strategy runtime start only after it succeeds.
 - **Backups.** A `backup` service dumps as `qs_backup` every 6 hours, then copies the new dataset blobs.
+
+### Request path
+
+```mermaid
+flowchart LR
+    B["Browser SPA"] -->|"HTTPS"| N["nginx<br/>TLS 1.3 · HSTS"]
+    K["SDK client<br/>scoped API key"] -->|"HTTPS"| N
+    N --> RL["SecurityHeadersAndRateLimit<br/>60 s window per principal and path:<br/>10 on /api/auth/*, 240 elsewhere"]
+    RL --> CO["CORS"] --> GZ["GZip"] --> TH["TrustedHost"] --> RT{"route"}
+    RL -. "counters" .-> RD[("Redis")]
+    RT -->|"/api/*"| AU["get_current_user<br/>HttpOnly JWT cookie,<br/>X-CSRF-Token on writes"]
+    RT -->|"/api/sdk/*"| SK["require_api_scope<br/>HMAC-signed request,<br/>or X-QS-API-KEY"]
+    RT -->|"/api/signals/stream"| WS["WebSocket stream"]
+    RT -->|"/assets · any other path"| SP["static files · index.html"]
+    AU --> SV["backend/services/"]
+    SK --> SV
+    SV --> PG[("PostgreSQL")]
+    SV --> RD
+    SV -->|"research POST"| Q["research_jobs row<br/>202 + Location"]
+```
+
+The middleware runs in this order, outermost first. Every response gets `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`, plus the rate-limit headers.
+
+### Job queue
+
+Every research computation runs as a job: the API queues it and a worker of the right tier runs it in a child process.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as API (qs_app)
+    participant D as PostgreSQL
+    participant W as Worker of the kind's tier
+    participant P as Job process (no database)
+    C->>A: POST /api/research/… with Idempotency-Key
+    A->>D: validate · per-user active limit · insert research_jobs (queued)
+    A-->>C: 202 Accepted · Location: /api/research/jobs/{id}
+    W->>D: claim the oldest queued job of its tier (FOR UPDATE SKIP LOCKED) · take a lease
+    W->>D: prepare: read what the task needs
+    W->>P: run the kind's target in a spawned child process
+    loop while it runs
+        W->>D: renew the lease · check for a cancel
+    end
+    Note over W,P: a timeout or a cancel kills the child
+    P-->>W: result + audit fields
+    W->>D: one transaction: register the datasets read · kind's finalizer · store the result
+    W->>D: append the audit event
+    C->>A: GET /api/research/jobs/{id}
+    A-->>C: status, then the result
+```
+
+| Tier | Process roles | Claims |
+|---|---|---|
+| research | `api` (embedded worker), `research-worker` | every other kind: backtests, walk-forward, statistics, alpha and factor research, reports, experiments, dataset snapshots, strategy backtests and validations |
+| evaluator | `research-evaluator` | `final_evaluation`: the one-shot holdout grade |
+| strategy-runtime | `strategy-runtime` | `shadow_session` |
+
+A worker claims only its own tier's kinds, and none it does not know (`research_jobs.claimable_kinds`). The job process gets an allow-listed environment and no database connection. The worker recycles it every 50 jobs.
+
+### Shadow session
+
+How the strategy runtime runs one session of a started deployment. It records the orders the strategy would place and places none.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Scheduler (loop in the API)
+    participant D as PostgreSQL
+    participant R as strategy-runtime worker
+    participant P as Job process
+    participant Y as Yahoo Finance
+    participant C as Coinbase Exchange
+    S->>D: deployment due and nothing queued: queue a shadow_session job
+    R->>D: claim · inputs(): strategy version, period, capital, last session's book
+    R->>P: run shadow_session
+    P->>Y: snapshot daily bars up to the session
+    P->>P: calendar checks: the bar is final, no bar on a closed day
+    opt crypto symbols
+        P->>C: second snapshot of the same day (unadjusted, UTC days)
+        P->>P: each close: verified (≤ 100 bp), disagree or single_source
+    end
+    P->>P: continue the last book one bar · stage the intended orders
+    P->>Y: live quote per order, for reference
+    P-->>R: session, orders, provenance, labels
+    R->>D: finalize: check the provenance · append shadow_sessions + shadow_orders
+```
+
+- A session refused as not ready (`409`, for example a bar not yet published) is queued again by the scheduler, not retried by the worker.
+- A session's labels say what it ran on, for example `single_source`, `sources_disagree`, `bar_gaps` or `no_quote`.
+- Both tables are append-only, and each session names the one before it.
+
+### Hybrid handshake
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant A as API
+    participant R as Redis
+    participant Q as pqc.py
+    Note over B,A: needs a signed-in session: qs_access cookie + X-CSRF-Token
+    B->>B: X25519 key pair (Web Crypto) · 32-byte nonce
+    B->>A: POST /api/auth/pqc-handshake {x25519_public_key, client_nonce}
+    A->>R: SET NX EX 300 on the nonce
+    alt nonce seen before
+        A-->>B: 409 HANDSHAKE_REPLAY
+    end
+    Note over A,Q: the browser sends no ML-KEM key, so the server makes a stand-in<br/>key pair and says so (simulated_client_kem_keypair: true)
+    A->>Q: X25519 shared secret · ML-KEM-768 encapsulation
+    A->>Q: HKDF-SHA256(X25519 ‖ ML-KEM secrets, salt = both nonces) → session key
+    A->>Q: ML-DSA-65 signature over the SHA-256 of the canonical transcript
+    A-->>B: ciphertext · server X25519 key · server nonce · signature · key fingerprint · session id
+    B->>B: compare the fingerprint with the one pinned in this browser (trust on first use)
+```
+
+- Production requires Redis and refuses the handshake with `503` when it cannot reach it. Without Redis, development checks nonces per process.
+- **Caveat:** this is a research prototype. The browser does not verify the ML-DSA signature, and browser sessions are protected by TLS and HttpOnly cookies.
+
+### AI tier
+
+The AI tier reads untrusted papers and never writes a strategy: a person accepts a proposal in the trusted tier. Details are in [docs/ai-tier.md](docs/ai-tier.md).
+
+```mermaid
+flowchart LR
+    ARX[arXiv OAI-PMH] --> H[arxiv_sync]
+    OA[OpenAlex / Crossref] --> M[metadata_sync]
+    H --> D[(ai.documents)]
+    M --> DM[(ai.document_metadata)]
+    D --> E[extract]
+    E --> HY[(ai.hypotheses)]
+    HY --> P[propose]
+    P --> PR[(ai.proposals)]
+    PR -->|person accepts, trusted tier| SV[strategy version]
+    Q[qualify] -. gates .-> E
+    Q -. gates .-> P
+```
+
+### Data model
+
+Schema `public` has 41 tables, defined in [`backend/models.py`](backend/models.py). The two diagrams below show every foreign key in it.
+
+**Accounts, trading and audit.**
+
+```mermaid
+erDiagram
+    users ||--o{ trades : "user_id"
+    users ||--o{ positions : "user_id"
+    users ||--o| paper_accounts : "user_id"
+    users ||--o{ order_security_records : "user_id"
+    trades ||--o| order_security_records : "trade_id"
+    users ||--o{ idempotency_records : "user_id"
+    users |o--o{ audit_logs : "user_id"
+    audit_logs ||--o| audit_chain_links : "audit_log_id"
+    users ||--o{ refresh_tokens : "user_id"
+    users ||--o{ key_pairs : "user_id"
+    users ||--o{ api_keys : "user_id"
+    users ||--o{ webhooks : "user_id"
+    users ||--o{ strategies : "user_id"
+    strategies |o--o{ backtests : "strategy_id"
+    users ||--o{ backtests : "user_id"
+    users ||--o{ research_experiments : "user_id"
+    users |o--o{ research_experiments : "approved_by"
+```
+
+**Research lifecycle.** Most of these tables also carry a `user_id`. Several foreign keys span more than one column, for example `(user_id, strategy_version_id)`, so a row can only point at the same user's rows.
+
+```mermaid
+erDiagram
+    dataset_versions ||--o{ user_datasets : "dataset_id"
+    strategy_versions ||--o{ user_strategy_versions : "version_id"
+    user_strategy_versions ||--o{ user_strategy_tags : "user_id, version_id"
+    research_pipelines |o--o{ research_jobs : "pipeline_id"
+    research_pipelines ||--o{ research_sweeps : "pipeline_id"
+    strategy_versions ||--o{ research_sweeps : "base_version_id"
+    research_sweeps ||--o{ research_sweep_candidates : "sweep_id"
+    strategy_versions |o--o{ research_sweep_candidates : "strategy_version_id"
+    research_trials ||--o{ research_trial_evaluations : "user_id, family_hash, config_hash"
+    strategy_versions ||--o{ research_trial_evaluations : "strategy_version_id"
+    trial_matrices ||--o{ strategy_validations : "matrix_id"
+    research_trial_evaluations ||--o{ strategy_validations : "evaluation_job_id"
+    strategy_versions ||--o{ strategy_validations : "strategy_version_id"
+    strategy_validations ||--o| validation_manifests : "job_id"
+    server_signing_keys |o--o{ validation_manifests : "signing_key_id"
+    strategy_validations ||--o{ holdout_attempts : "validation_job_id"
+    strategy_versions ||--o{ holdout_attempts : "strategy_version_id"
+    holdout_attempts ||--o| holdout_evaluations : "job_id"
+    server_signing_keys |o--o{ holdout_evaluations : "signing_key_id"
+    user_strategy_versions ||--o{ strategy_approvals : "user_id, strategy_version_id"
+    strategy_validations |o--o{ strategy_approvals : "validation_job_id"
+    validation_manifests |o--o{ strategy_approvals : "validation_manifest_id"
+    holdout_attempts |o--o{ strategy_approvals : "holdout_job_id"
+    holdout_evaluations |o--o{ strategy_approvals : "holdout_manifest_id"
+    strategy_approvals |o--o{ strategy_approvals : "follows"
+    strategy_approvals |o--o{ strategy_deployments : "approval_id"
+    user_strategy_versions ||--o{ strategy_deployments : "user_id, strategy_version_id"
+    strategy_deployments |o--o{ strategy_deployments : "follows"
+    strategy_deployments ||--o{ shadow_sessions : "deployment_id"
+    shadow_sessions |o--o{ shadow_sessions : "follows, previous_as_of"
+    shadow_sessions ||--o{ shadow_orders : "deployment_id, as_of, write_txid"
+    strategy_versions |o--o{ proposal_acceptances : "strategy_version_id"
+```
+
+Tables with no foreign key: `dataset_holdouts`, `research_workers`, `signals`, and the user-keyed `research_pipeline_days` and `research_trials`. The AI tier keeps its own tables in schema `ai`.
 
 ## Research lifecycle
 
@@ -334,21 +542,118 @@ docker compose -f docker-compose.production.yml --env-file .env.production up -d
 | [docs/ai-tier.md](docs/ai-tier.md) | The isolated AI tier: arXiv harvest, metadata lookups, hypothesis extraction, strategy-signal proposals, model qualification |
 | [SECURITY.md](SECURITY.md) | Threat model, hardening, responsible disclosure |
 
-## Repository map
+## Repository structure
 
-| Path | Contents |
-|---|---|
-| `backend/main.py` | FastAPI app: routes, middleware, WebSocket stream, SPA fallback |
-| `backend/services/` | Trading, research, dataset, validation, holdout, approval, deployment and shadow services |
-| `backend/crypto/pqc.py` | ML-KEM-768, ML-DSA-65, X25519, HKDF, provider registry |
-| `backend/worker.py` | Job worker: claims its tier's jobs and runs them in a spawned child process, killed on timeout or cancel and recycled every 50 jobs |
-| `backend/ai/` | The AI tier (no imports from the rest of `backend`) |
-| `backend/db_roles.py` | Database roles and their privilege allow-lists |
-| `backend/manage.py` | Operator CLI: migrations, roles, keys, holdouts, AI jobs |
-| `backend/migrations/` | Alembic revisions |
-| `cpp/` | pybind11 kernels (`qs_fast.cpp`) |
-| `frontend/` | Vanilla JS single-page app, no build step |
-| `deploy/` | nginx (TLS 1.3, HSTS), smokescreen, backup script |
+```
+quantumsentinel-web/
+├── backend/
+│   ├── main.py                     FastAPI app: routes, middleware, WebSocket stream, shadow scheduler loop, SPA fallback
+│   ├── config.py                   Settings from the environment, with production safety checks
+│   ├── database.py                 PostgreSQL via SQLAlchemy 2 and psycopg 3; migrations at startup
+│   ├── models.py                   ORM models: the 41 tables of schema public
+│   ├── schemas.py                  Pydantic v2 request and job schemas
+│   ├── db_roles.py                 Least-privilege PostgreSQL roles and their privilege allow-lists
+│   ├── manage.py                   Operator CLI: migrations, roles, keys, holdouts, flags, AI jobs, audit-chain check
+│   ├── worker.py                   Job worker: claims its tier's jobs, runs each in a killable child process
+│   ├── crypto/
+│   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
+│   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0028
+│   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
+│   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
+│   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
+│   │   ├── harvest.py · oai.py · oai_fetch.py              arXiv OAI-PMH harvest (arxiv_sync)
+│   │   ├── enrich.py · metadata_fetch.py                   OpenAlex and Crossref lookups (metadata_sync)
+│   │   ├── documents.py                                    Document registry
+│   │   ├── extract.py · hypotheses.py                      Hypotheses read out of papers (extract)
+│   │   ├── propose.py · proposals.py                       Strategy-signal proposals (propose)
+│   │   ├── qualify.py · qualifications.py · benchmark.py   Model qualification gate and benchmark
+│   │   ├── models.py                                       Research model adapters (Anthropic, OpenAI-compatible)
+│   │   └── selftest.py                                     ai_selftest job
+│   └── services/
+│       │   Trading, accounts and security
+│       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
+│       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
+│       ├── paper_broker.py         Paper cash ledger, reservations, fills, order sweeper
+│       ├── trading_service.py      Market prices and the paper broker's fill rules
+│       ├── portfolio_service.py    Positions, P&L, VaR, Sharpe, drawdown
+│       ├── live_quotes.py          Live last-trade quote from Yahoo Finance
+│       ├── signal_engine.py        SBA signal, RSI, MACD, cached prices
+│       ├── security_service.py     Server ML-DSA identity, signed audit hash chain, key rotation
+│       ├── integration_service.py  Scoped SDK API keys, HMAC-signed requests, signed webhooks
+│       ├── redis_store.py          Shared state in Redis: nonces, kill switches, sessions, refresh tokens
+│       │   Datasets and market data
+│       ├── dataset_format.py       Dataset tables, their logical hash, file format
+│       ├── dataset_store.py        Content-addressed, write-once dataset blobs, verified on read
+│       ├── dataset_providers.py    Providers of frozen datasets: Yahoo Finance, Coinbase Exchange
+│       ├── dataset_registry.py     Append-only dataset_versions; who holds which dataset
+│       ├── dataset_holdouts.py     Sealed holdout start per dataset family
+│       ├── market_data.py          Research prices from frozen datasets only
+│       ├── historical_data.py      Date-aligned price panels
+│       ├── market_calendars.py     Which days each market trades and when its session closes
+│       ├── bar_checks.py           A provider's daily bars checked against the calendar
+│       │   Research jobs
+│       ├── research_jobs.py        Job queue: tiers, leases, per-user limit, cancel, results
+│       ├── research_tasks.py       The computation each job kind runs
+│       ├── research_pipelines.py   Bounded runs of jobs with budgets fixed in advance
+│       ├── research_sweeps.py      One strategy over a parameter grid, MinBTL admission
+│       ├── research_trials.py      Server-side trial count
+│       ├── research_metadata.py    Reproducibility and point-in-time metadata
+│       ├── experiment_registry.py  Experiments and ML-DSA signed manifests
+│       │   Strategies, validation and deployment
+│       ├── strategy_spec.py        Strategy language (DSL v1), version ids, compiler
+│       ├── strategy_signals.py     Each built-in strategy's signal
+│       ├── strategy_registry.py    Immutable strategy versions, per-user tags
+│       ├── trial_matrix.py         Trial matrix
+│       ├── validation_stats.py     DSR, PBO, MinBTL, haircut
+│       ├── validation_policy.py    Validation policy gates
+│       ├── strategy_validation.py  Strategy validation jobs
+│       ├── validation_manifest.py  Signed validation manifests (v3)
+│       ├── holdout_evaluation.py   One-shot holdout grade, research evaluator only
+│       ├── strategy_approvals.py   A person approves a validated version (gate G2)
+│       ├── strategy_deployments.py A person deploys an approved version in shadow (gate G3)
+│       ├── shadow_runs.py          Shadow sessions: intended orders, provenance, none placed
+│       ├── shadow_scheduler.py     Queues each running deployment's next session as it falls due
+│       ├── proposal_acceptance.py  A person accepts a model's proposed signal
+│       │   Research engine
+│       ├── backtest_service.py · event_simulator.py · execution_model.py   Backtests and the cost model
+│       ├── walk_forward.py         Rolling and expanding walk-forward validation
+│       ├── alpha_research.py       IC, rank IC, ICIR, decay, quintile returns
+│       ├── factor_model.py         Fama-MacBeth regression, Newey-West
+│       ├── correlation_engine.py   Ledoit-Wolf shrinkage, PCA denoising
+│       ├── portfolio_optimization.py  Mean-variance, turnover-aware MVO, risk parity, frontier
+│       ├── regime_detection.py     Two-state HMM, Viterbi
+│       ├── stat_tests.py           DSR, bootstrap, permutation, ADF, cointegration
+│       ├── neutral_strategies.py   Pairs trading, Kalman filter, OU half-life
+│       ├── report_generator.py     Seven-section JSON research report
+│       ├── cpp_ext.py · latency_bench.py   C++ kernels with NumPy fallback; latency profiler
+│       │   Market microstructure (paper simulation)
+│       ├── order_book.py · matching_engine.py · paper_exchange.py   L2 book, queue-aware matching, paper exchange
+│       ├── market_microstructure.py · l2_event_replay.py           L2 analytics and replay
+│       └── latency_model.py · execution_analytics.py               Latency presets, shortfall, adverse selection
+├── frontend/                       Single-page app, no build step
+│   ├── index.html · app.js · styles.css
+│   ├── bg3d.js                     three.js background
+│   └── vendor/                     three.js 0.161.0 (MIT)
+├── cpp/
+│   ├── qs_fast.cpp                 pybind11 kernels: rolling_corr, hmm_forward, backtest_loop
+│   └── setup.py · pyproject.toml   Build for MinGW, GCC or Clang
+├── deploy/
+│   ├── nginx.conf                  TLS 1.3 reverse proxy, HSTS
+│   ├── smokescreen/                The AI tier's egress proxy and its host allow-list
+│   └── backup.sh                   Database dump and dataset-blob copy
+├── docs/                           research-lifecycle.md · api.md · operations.md · ai-tier.md
+├── tests/                          78 test modules run against PostgreSQL, with helpers and fixtures
+├── .github/
+│   ├── workflows/ci.yml            Tests on Linux, macOS and Windows; compose deploy; bandit, pip-audit, gitleaks, semgrep, trivy
+│   └── scripts/                    Compose cutover and smoke checks
+├── docker-compose.yml              Development: app + PostgreSQL
+├── docker-compose.production.yml   Production: PostgreSQL, Redis, API, workers, evaluator, runtime, AI tier, nginx, backups
+├── Dockerfile
+├── requirements.txt
+├── SECURITY.md · CONTRIBUTING.md · NOTICE · LICENSE
+└── README.md
+```
 | `tests/` | Pytest suite, run against PostgreSQL |
 
 ---

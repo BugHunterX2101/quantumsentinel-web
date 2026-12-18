@@ -81,6 +81,44 @@ def test_a_row_without_a_close_is_dropped_and_missing_prices_are_null():
     assert np.isnan(bars.columns["open"][0]) and bars.columns["open"][1] == 2.0
 
 
+def test_a_completed_row_without_a_close_keeps_its_corporate_actions():
+    """Yahoo serves a completed session with no close until it publishes one
+    (LSE and XETRA stocks the morning after). A dividend going ex on it still
+    adjusts every earlier close, so it is kept though the bar is not; the
+    session still open at retrieval keeps neither."""
+    frames = {"VOD.L": frame("VOD.L", WEEK, closes=[70.1, 70.2, np.nan, 70.4, 70.5, 70.6, np.nan],
+                             Dividends=[0, 0, 0.5, 0, 0, 0, 0.7])}
+    dataset = snapshot(("VOD.L",), frames=frames).datasets[0]
+    assert "2024-01-04" not in dates(dataset.table("bars"))
+    actions = dataset.table("corporate_actions")
+    assert dates(actions, "ex_date") == ["2024-01-04"] and list(actions.columns["value"]) == [0.5]
+
+
+def test_closes_from_the_quote_api_are_one_bar_datasets_of_their_own_provider():
+    vod = dataset_providers.QuoteClose("VOD.L", dt.date(2024, 1, 9), 70.65, "EQUITY_EOD", "exchange-local",
+                                       {"instrument_type": "equity", "exchange": "LSE", "timezone": "Europe/London",
+                                        "currency": "GBp"})
+    request = SnapshotRequest(("VOD.L", "AAPL"), dt.date(2024, 1, 9), dt.date(2024, 1, 10))
+    snap = dataset_providers.YahooQuoteCloses([vod], NOW, client="yfinance test").snapshot(request)
+    [dataset] = snap.datasets
+    assert (snap.provider, snap.client, snap.retrieved_at) == ("yahoo_quote", "yfinance test", NOW)
+    assert dict(snap.unavailable) == {"AAPL": "no quote close in the requested range"}
+    assert dataset.identity.as_dict() == {
+        "family": "EQUITY_EOD", "provider": "yahoo_quote", "licence_id": "yahoo-personal-use", "frequency": "1d",
+        "session_boundary": "exchange-local", "adjustment": "split", "survivorship": "current_listings"}
+    bars = dataset.table("bars")
+    assert dates(bars) == ["2024-01-09"] and list(bars.columns["close"]) == [70.65]
+    assert all(np.isnan(bars.columns[name]).all() for name in ("open", "high", "low", "volume"))
+    assert len(dataset.table("corporate_actions")) == 0
+    # Checked against the calendar as every bar is: a session, so nothing found.
+    assert dataset.table("bar_checks").columns["market"].tolist() != [None]
+    assert len(dataset.table("bar_findings")) == 0
+    # A close outside the request is not served.
+    with pytest.raises(ProviderError, match="no quote close"):
+        dataset_providers.YahooQuoteCloses([vod], NOW).snapshot(
+            SnapshotRequest(("VOD.L",), dt.date(2024, 1, 10), dt.date(2024, 1, 11)))
+
+
 def test_dividends_and_splits_become_dated_corporate_actions():
     actions = snapshot(("AAPL",)).datasets[0].table("corporate_actions")
     assert dates(actions, "ex_date") == ["2024-01-04", "2024-01-08"]

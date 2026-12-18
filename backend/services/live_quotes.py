@@ -8,10 +8,15 @@ strategy runtime, which records the quote seen next to each order a shadow
 session intends (shadow_runs). It lives apart from trading_service so the
 runtime can read a quote without being able to reach trading code
 (tests/test_research_boundary.py).
+
+The runtime also reads ``session_quote``: the quote's previous close, with
+the times that say which session it is the close before. shadow_runs uses
+it as a session's close when the history API has none yet (R7-3c-3).
 """
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import yfinance as yf
@@ -59,3 +64,49 @@ def live_quote(asset: str) -> tuple[float, float] | None:
         if price is not None and hasattr(stamp, "timestamp"):
             return price, float(stamp.timestamp())
     return None
+
+
+@dataclass(frozen=True)
+class SessionQuote:
+    """What one chart response says about a symbol's sessions. Times are
+    epoch seconds.
+
+    * ``previous_close``: the close of the session before the one the quote
+      is in;
+    * ``market_time``: the time of the last regular-session trade;
+    * ``period_start``, ``period_end``: the regular session of the current
+      trading period, in the exchange's time zone ``timezone``.
+
+    Measured on 2026-12-18 (yfinance 1.5.1): before a session opens, the
+    current period is already that session, while the previous close is
+    still the one before the last session's, and a pre-open trade can carry
+    a time before the period starts (AZN.L at 07:23 London). Once the session
+    has opened and traded, the previous close equals the history API's close
+    of the last session, to float32."""
+    previous_close: float
+    market_time: float
+    period_start: float
+    period_end: float
+    timezone: str
+
+
+def session_quote(asset: str) -> SessionQuote | None:
+    """``asset``'s SessionQuote, every field from one chart response (two
+    reads could straddle the moment the quote moves on), or None when the
+    provider gives no such response or a field is missing."""
+    try:
+        ticker = yf.Ticker(asset)
+        ticker.history(period="1d", interval="1m")
+        meta = getattr(ticker, "history_metadata", None) or {}
+    except Exception:
+        return None
+    regular = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    previous_close = valid_price(meta.get("previousClose"))
+    times = [meta.get("regularMarketTime"), regular.get("start"), regular.get("end")]
+    timezone = meta.get("exchangeTimezoneName")
+    if (previous_close is None or not isinstance(timezone, str) or not timezone
+            or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0
+                       for t in times)):
+        return None
+    market_time, start, end = (float(t) for t in times)
+    return SessionQuote(previous_close, market_time, start, end, timezone)

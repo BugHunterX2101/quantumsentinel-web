@@ -568,6 +568,7 @@ def test_a_risk_must_cover_the_book_the_session_ended_with():
     assert ok(100.0, 0.3, True)  # used up before its fills: the job process's word
     for equity in (0.0, -5.0):  # no share of it means anything, and it is used up
         assert ok(equity, 0.0, True) and not ok(equity, 0.0, False)
+        assert not ok(equity, -0.1, True)
     assert not ok(float("nan"), 0.3) and not ok(None, 0.3) and not ok(100, 0.3)
 
 

@@ -11,9 +11,9 @@ import json
 import pytest
 
 from test_shadow_runs import CAPITAL, QUOTE, deployed, orders, quotes, run, sessions  # noqa: F401
-from test_shadow_tables import insert, session_row
+from test_shadow_tables import insert, order_row, session_row
 from test_strategy_approvals import bearer, client, session  # noqa: F401
-from test_strategy_deployments import URL, stop
+from test_strategy_deployments import URL, start, stop
 from test_trial_evaluations import Session, db, make_user, market  # noqa: F401
 
 
@@ -78,3 +78,19 @@ def test_a_closed_position_is_not_held_and_a_book_without_cash_is_still_listed(c
     [one] = read(client, user, deployment["id"]).json()
     assert one["positions"] == [{"symbol": "BBB", "quantity": -2.0, "close": 2.5}]
     assert (one["equity"], one["cash"], one["orders"]) == (5.0, None, [])
+
+
+def test_two_deployments_that_ran_the_same_day_each_show_their_own_orders(client, db, market, monkeypatch):
+    user, first = deployed(client, db, monkeypatch)
+    assert stop(client, user, first["id"]).status_code == 201
+    again = start(client, user, first["approval_id"])
+    assert again.status_code == 201, again.text
+    book = json.dumps({"equity": 5.0, "positions": [], "closes": []})
+    for deployment, symbol in ((first["id"], "AAA"), (again.json()["id"], "BBB")):
+        insert(db, "shadow_sessions", session_row(user, first["strategy_version_id"], deployment, id=deployment,
+                                                  end_state=book))
+        insert(db, "shadow_orders", order_row(deployment, id=deployment, symbol=symbol))
+        db.commit()
+    for deployment, symbol in ((first["id"], "AAA"), (again.json()["id"], "BBB")):
+        [one] = read(client, user, deployment).json()
+        assert [order["symbol"] for order in one["orders"]] == [symbol]

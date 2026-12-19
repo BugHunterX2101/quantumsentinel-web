@@ -506,7 +506,10 @@ def test_a_carried_close_whose_anchor_left_the_window_does_not_stop_the_deployme
     [carried] = view["result"]["provenance"]["carried"]
     assert (carried["as_of"], carried["anchor"]["as_of"]) == (second, "2024-03-21")
 
-    monkeypatch.setattr(market_data, "period_start", lambda end, period: dt.date.fromisoformat(first))
+    # Only for the session of FILL: a window follows from its session's date, so T's, run again, keeps its own.
+    period_start, fill = market_data.period_start, dt.date.fromisoformat(FILL)
+    monkeypatch.setattr(market_data, "period_start", lambda end, period: (
+        dt.date.fromisoformat(first) if end > fill else period_start(end, period)))
     monkeypatch.setattr(research_tasks, "STRATEGY_MIN_SESSIONS", 2)
     serve(monkeypatch, tmp_path, FILL, at(NEXT, 12), rowless={second: "BBB"})
     view = run(db, deployment["id"], FILL)
@@ -594,7 +597,8 @@ def test_a_revised_provisional_close_moves_the_books_value_and_never_its_holding
     view = run(db, deployment["id"], FILL)
 
     assert view["status"] == "succeeded", view
-    [start] = starts
+    assert len(starts) == 2  # T's session run again, then this one
+    start = starts[-1]
     started = _book(start)
     # A dividend going ex on FILL lowers every earlier close by one factor (CRSP), the close of T included.
     units = 1 - dividend / history

@@ -16,6 +16,11 @@ A deployment starts under the approval in force for the version
   transaction (``stop_under``), so nothing runs on a withdrawn approval;
 * stopping it twice returns the first stop.
 
+The runtime stops a deployment too, on a trigger of design review decision 7
+(``demote``, from shadow_scheduler): the stop names the trigger and keeps
+what showed it, and only a new start, a person's action, runs the version
+again.
+
 The rows of ``strategy_deployments`` (migration 0025) are append-only and
 alternate per user and version: started, stopped, started... The last row is
 the version's stop flag: a deployment runs while it is the last row. Changes
@@ -66,6 +71,10 @@ OWNER_STOPPED = "owner_stopped"
 APPROVAL_WITHDRAWN = "approval_withdrawn"
 AUDIT_STARTED = "STRATEGY_DEPLOYMENT_STARTED"
 AUDIT_STOPPED = "STRATEGY_DEPLOYMENT_STOPPED"
+AUDIT_DEMOTED = "STRATEGY_DEPLOYMENT_DEMOTED"
+# Design review decision 7's triggers, each a stop_reason (migration 0029).
+DEMOTIONS = frozenset({"run_error", "missed_sessions", "risk_breach", "equity_exhausted", "engine_mismatch",
+                       "not_reproducible", "bar_restated"})
 
 # Decision 4's limits for a canary the broker can run unchanged.
 CANARY_MAX_POSITION_BPS = 500
@@ -225,14 +234,15 @@ def _stop_of(db: Session, deployment: models.StrategyDeployment) -> models.Strat
         models.StrategyDeployment.seq == deployment.seq + 1)).scalar_one_or_none()
 
 
-def _stop(db: Session, deployment: models.StrategyDeployment, reason: str) -> Change:
+def _stop(db: Session, deployment: models.StrategyDeployment, reason: str, demotion: dict | None = None) -> Change:
     """Stop ``deployment`` under its version's lock, held by the caller."""
     found = _stop_of(db, deployment)
     if found is not None:
         return Change(found, created=False)
     row = models.StrategyDeployment(user_id=deployment.user_id, strategy_version_id=deployment.strategy_version_id,
                                     seq=deployment.seq + 1, follows=deployment.seq, action=STOPPED,
-                                    stop_reason=reason, created_at=dt.datetime.now(dt.timezone.utc))
+                                    stop_reason=reason, demotion=demotion,
+                                    created_at=dt.datetime.now(dt.timezone.utc))
     if _insert(db, row):
         return Change(row, created=True)
     return Change(_stop_of(db, deployment), created=False)
@@ -259,6 +269,22 @@ def stop_under(db: Session, approval: models.StrategyApproval) -> models.Strateg
     if row is None:
         return None
     change = _stop(db, row, APPROVAL_WITHDRAWN)
+    return change.row if change.created else None
+
+
+def demote(db: Session, deployment_id: str, reason: str, demotion: dict) -> models.StrategyDeployment | None:
+    """Stop the deployment ``deployment_id`` on decision 7's trigger
+    ``reason`` (one of DEMOTIONS), with what showed it (``demotion``, a
+    JSON object), in the caller's transaction and under its version's lock:
+    the new stop row, or None if it no longer runs (its owner stopped it, or
+    its approval was withdrawn, first). Only a new start, a person's action,
+    runs the version again."""
+    if reason not in DEMOTIONS or not isinstance(demotion, dict):
+        raise ValueError(f"not a demotion: {reason!r}")
+    deployment = db.get(models.StrategyDeployment, deployment_id)
+    if deployment is None or deployment.action != STARTED or not is_running(db, deployment):
+        return None
+    change = _stop(db, deployment, reason, demotion)
     return change.row if change.created else None
 
 
@@ -292,6 +318,8 @@ def _view(row: models.StrategyDeployment, next_id: str | None, previous_id: str 
         "period": row.period,
         "initial_capital": row.initial_capital,
         "stop_reason": row.stop_reason,
+        # What showed the trigger a demotion stopped it on (None otherwise).
+        "demotion": row.demotion,
         "created_at": row.created_at.astimezone(dt.timezone.utc).isoformat(),
     }
 

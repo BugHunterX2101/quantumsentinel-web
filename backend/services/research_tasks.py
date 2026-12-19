@@ -25,13 +25,21 @@ from . import market_data, research_trials
 log = logging.getLogger(__name__)
 
 
-class TaskError(Exception):
-    """A user-facing failure: ``status_code`` and a safe ``detail`` message."""
+# A shadow session refused because the version's spec cannot run as asked:
+# design review decision 7 demotes its deployment at once (shadow_scheduler).
+RUN_ERROR = "run_error"
 
-    def __init__(self, status_code: int, detail: str):
+
+class TaskError(Exception):
+    """A user-facing failure: ``status_code`` and a safe ``detail`` message,
+    and ``error_code`` where the status does not say enough (RUN_ERROR),
+    which the failed job keeps (research_jobs.fail)."""
+
+    def __init__(self, status_code: int, detail: str, error_code: str | None = None):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.error_code = error_code
 
 
 @dataclass

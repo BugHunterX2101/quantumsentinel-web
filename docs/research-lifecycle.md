@@ -187,7 +187,8 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Stopping is a new row.**
   - `strategy_deployments` is append-only: rows alternate started and stopped, and the last one is the stop flag, read under the version's lock.
   - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
-  - Each row is a signed audit event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`). A start's event names the approval and both signed manifests it binds.
+  - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the trigger is a run error: a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers). The stop names the trigger (`run_error`), keeps what showed it in `demotion`, and is a signed `STRATEGY_DEPLOYMENT_DEMOTED` event. Only a new start runs the version again.
+  - Each row is a signed audit event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`, or `STRATEGY_DEPLOYMENT_DEMOTED` for a demotion). A start's event names the approval and both signed manifests it binds.
 - **Canary eligibility is recorded.**
   - Each start records `canary_eligible` and the reasons it could not be: shorting, over 5% in one asset or over 1× gross as the spec declares them, or a validation on datasets snapshotted before the bar checks.
   - The API cannot read dataset blobs, so every start lists `instruments_not_determined`.

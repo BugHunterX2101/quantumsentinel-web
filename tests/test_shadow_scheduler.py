@@ -12,13 +12,15 @@ import types
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from backend import main, models
 from backend.services import (dataset_holdouts, dataset_providers, market_calendars, market_data, research_jobs,
-                              shadow_runs, shadow_scheduler)
-from test_shadow_runs import deployed, finish, longer_market, refused, sessions, windowed  # noqa: F401
-from test_strategy_approvals import client  # noqa: F401
-from test_strategy_deployments import _insert, approved, start, stop
+                              security_service, shadow_runs, shadow_scheduler, strategy_deployments)
+from backend.services.research_tasks import RUN_ERROR, TaskError
+from test_shadow_runs import deployed, finish, longer_market, refused, run, sessions, windowed  # noqa: F401
+from test_strategy_approvals import bearer, client  # noqa: F401
+from test_strategy_deployments import URL, _insert, approved, audits, rows, start, stop
 from test_trial_evaluations import Session, db, make_user, market  # noqa: F401
 
 UTC = dt.timezone.utc
@@ -279,3 +281,147 @@ def test_one_api_process_schedules_at_a_time(client, db, Session, market, monkey
     assert active(db) == []
     assert main.schedule_shadow_sessions_once() == 1
     assert [j.params_json for j in active(db)] == [{"deployment_id": deployment["id"], "as_of": None}]
+
+
+# --------------------------------------------------------------------------
+# Demotion (R7-4a): a run error stops the deployment at once
+# --------------------------------------------------------------------------
+
+def _utc(when):
+    return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+
+
+def test_a_session_the_version_cannot_run_demotes_its_deployment_at_once(client, db, market, monkeypatch):
+    """Decision 7: a run error demotes at once. The stop names the trigger
+    and keeps what showed it; only a new start runs the version again."""
+    user, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(shadow_runs, "REFUSED_FAMILIES", frozenset({"EQUITY_EOD"}))
+    done = run(db, deployment["id"], "2024-03-26")
+    refused(done, 422, "Shadow sessions of EQUITY_EOD strategies are not supported")
+    assert done["error"]["code"] == RUN_ERROR
+
+    at(monkeypatch, 2024, 3, 31, 12)
+    assert tick(db) == 0 and active(db) == []
+    job = db.get(models.ResearchJob, done["job_id"])
+    expected = {"job_id": done["job_id"], "as_of": "2024-03-26", "error_status": 422,
+                "error_detail": done["error"]["detail"]}
+    [begun, stopped] = rows(db)
+    assert (begun.id, stopped.seq, stopped.follows, stopped.action, stopped.stop_reason) == (
+        deployment["id"], 2, 1, "stopped", RUN_ERROR)
+    demotion = dict(stopped.demotion)
+    failed_at = demotion.pop("failed_at")
+    assert demotion == expected
+    assert dt.datetime.fromisoformat(failed_at) == _utc(job.finished_at) and failed_at.endswith("+00:00")
+
+    [(started, _, _), (action, resource, details)] = audits(db, user)
+    assert (started, action, resource) == (
+        "STRATEGY_DEPLOYMENT_STARTED", strategy_deployments.AUDIT_DEMOTED, deployment["strategy_version_id"])
+    assert details == {"deployment_id": deployment["id"], "stop_id": stopped.id, "seq": 2,
+                       "stop_reason": RUN_ERROR, "demotion": stopped.demotion}
+    assert security_service.verify_audit_chain(db)
+
+    # The person sees the deployment stopped, and why.
+    shown = client.get(f"{URL}/{deployment['id']}", headers=bearer(user)).json()
+    assert (shown["running"], shown["stopped_by"]) == (False, stopped.id)
+    [stop_view] = [r for r in client.get(URL, headers=bearer(user)).json() if r["id"] == stopped.id]
+    assert (stop_view["stop_reason"], stop_view["demotion"]) == (RUN_ERROR, stopped.demotion)
+
+    # Nothing more happens on later ticks,
+    assert tick(db) == 0 and active(db) == [] and len(rows(db)) == 2
+    assert len(audits(db, user)) == 2
+    # until a person starts the version again: a new deployment, scheduled as any.
+    again = start(client, user, deployment["approval_id"])
+    assert again.status_code == 201, again.text
+    assert tick(db) == 1
+    assert [j.params_json for j in active(db)] == [{"deployment_id": again.json()["id"], "as_of": None}]
+
+
+def test_a_symbol_trading_where_no_calendar_covers_demotes_its_deployment(client, db, market, monkeypatch):
+    """A run error raised in the job process reaches the job's row (the
+    worker's error tuple carries its code), and the scheduler demotes on it."""
+    user, deployment = deployed(client, db, monkeypatch)
+    instruments = market_data.MarketData.instruments
+
+    def elsewhere(self):
+        found = instruments(self)
+        return {**found, "BBB": {**found["BBB"], "exchange": "XYZ"}} if "BBB" in found else found
+
+    monkeypatch.setattr(market_data.MarketData, "instruments", elsewhere)
+    done = run(db, deployment["id"], "2024-03-26")
+    refused(done, 422, "No market calendar covers BBB, so its sessions cannot be known")
+    assert done["error"]["code"] == RUN_ERROR
+    at(monkeypatch, 2024, 3, 31, 12)
+    assert tick(db) == 0 and active(db) == []
+    [_, stopped] = rows(db)
+    assert (stopped.stop_reason, stopped.demotion["job_id"], stopped.demotion["error_status"]) == (
+        RUN_ERROR, done["job_id"], 422)
+    assert [action for action, _, _ in audits(db, user)] == [
+        "STRATEGY_DEPLOYMENT_STARTED", strategy_deployments.AUDIT_DEMOTED]
+
+
+def test_a_symbol_the_provider_did_not_answer_for_demotes_nothing(client, db, market, monkeypatch):
+    """A symbol missing from the prices because its fetch failed is data,
+    not the version: the session waits (409) with no run error, and the
+    deployment keeps running."""
+    user, deployment = deployed(client, db, monkeypatch)
+    fake = dataset_providers._yahoo_fetch
+
+    def fetch(symbol, start, end):
+        if symbol == "BBB":
+            raise dataset_providers.ProviderError("the provider failed (ConnectionError)")
+        return fake(symbol, start, end)
+
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", fetch)
+    done = run(db, deployment["id"], "2024-03-26")
+    assert (done["status"], done["error"]["status_code"]) == ("failed", 409), done
+    assert "code" not in done["error"], done
+    at(monkeypatch, 2024, 3, 31, 12)
+    tick(db)
+    assert [(r.seq, r.action) for r in rows(db)] == [(1, "started")]
+    assert [action for action, _, _ in audits(db, user)] == ["STRATEGY_DEPLOYMENT_STARTED"]
+
+
+def test_only_a_symbol_known_to_trade_where_no_calendar_covers_is_a_run_error():
+    us = {"instrument_type": "equity", "exchange": "NMS", "currency": "USD"}
+    with pytest.raises(TaskError) as unknown:  # the prices do not describe X
+        shadow_runs._markets(["AAA", "X"], {"AAA": us})
+    with pytest.raises(TaskError) as elsewhere:  # they do, on an exchange no calendar covers
+        shadow_runs._markets(["AAA", "X"], {"AAA": us, "X": {**us, "exchange": "XYZ"}})
+    assert (unknown.value.status_code, unknown.value.error_code) == (422, None)
+    assert (elsewhere.value.status_code, elsewhere.value.error_code) == (422, RUN_ERROR)
+    assert shadow_runs._markets(["AAA"], {"AAA": us}) == ["US"]
+
+
+def test_a_deployment_stopped_before_its_run_error_is_read_is_not_demoted(client, db, market, monkeypatch):
+    user, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(shadow_runs, "REFUSED_FAMILIES", frozenset({"EQUITY_EOD"}))
+    assert run(db, deployment["id"], "2024-03-26")["error"]["code"] == RUN_ERROR
+    assert stop(client, user, deployment["id"]).status_code == 201
+    db.rollback()
+    assert shadow_scheduler.demote_if_due(db, deployment["id"], user.id) is None
+    assert [(r.seq, r.stop_reason, r.demotion) for r in rows(db)] == [(1, None, None), (2, "owner_stopped", None)]
+    assert [action for action, _, _ in audits(db, user)] == [
+        "STRATEGY_DEPLOYMENT_STARTED", "STRATEGY_DEPLOYMENT_STOPPED"]
+    # The service demotes only on decision 7's triggers, with what showed them.
+    for reason, demotion in (("owner_stopped", {}), ("approval_withdrawn", {}), (RUN_ERROR, None),
+                             (RUN_ERROR, ["j"])):
+        with pytest.raises(ValueError):
+            strategy_deployments.demote(db, deployment["id"], reason, demotion)
+
+
+def test_the_database_keeps_an_error_code_to_a_failed_job_and_a_known_code(client, db, market, monkeypatch):
+    _, deployment = deployed(client, db, monkeypatch)
+    job = shadow_runs.queue(db, deployment["id"], dt.date(2024, 3, 26))
+    failed = "status = 'failed', finished_at = now(), error_status = 422, error_detail = 'refused'"
+    for changes in ("error_code = 'run_error'",  # a queued job
+                    f"{failed}, error_code = 'made_up'",
+                    "status = 'succeeded', finished_at = now(), result_json = '{}', error_code = 'run_error'"):
+        db.rollback()
+        with pytest.raises(IntegrityError, match="ck_research_jobs_error_code"):
+            db.execute(text(f"UPDATE research_jobs SET {changes} WHERE id = :id"), {"id": job.id})
+    db.rollback()
+    db.execute(text(f"UPDATE research_jobs SET {failed}, error_code = 'run_error' WHERE id = :id"), {"id": job.id})
+    db.commit()
+    db.expire_all()
+    assert research_jobs.view(db, db.get(models.ResearchJob, job.id))["error"] == {
+        "status_code": 422, "detail": "refused", "code": RUN_ERROR}

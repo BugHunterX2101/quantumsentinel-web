@@ -288,7 +288,7 @@ class TestNoRawExceptionLeakage:
         outcome = worker._run_target(research_jobs.KINDS["advanced_backtest"].target,
                                      schemas.AdvancedBacktestRequest().model_dump())
 
-        assert outcome == ("error", 500, "Backtest failed")
+        assert outcome == ("error", 500, "Backtest failed", None)
         assert "psycopg2" not in str(outcome)
         assert "qs_prod" not in str(outcome)
 
@@ -302,7 +302,7 @@ class TestNoRawExceptionLeakage:
         monkeypatch.setattr(research_tasks, "correlation", explode)
         outcome = worker._run_target(research_jobs.KINDS["correlation"].target, {})
 
-        assert outcome == ("error", 500, "Research job failed")
+        assert outcome == ("error", 500, "Research job failed", None)
 
 
 # ---------------------------------------------------------------------------

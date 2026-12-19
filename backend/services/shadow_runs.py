@@ -34,7 +34,11 @@ new snapshot's units (event_simulator.restate_state). A session that cannot
 run yet (its bar is not published, an earlier session has not run, or the
 provider gives no prices of some symbol now: an outage, a rate limit) is
 refused with 409, so that it can be queued again; one that can never run as
-asked (already run, under a stopped deployment) is refused with 422.
+asked (already run, under a stopped deployment) is refused with 422. A 422
+because the version itself cannot run (its spec does not load, its family is
+not supported, the prices place a symbol on an exchange no calendar covers)
+carries RUN_ERROR, on which the scheduler demotes the deployment at once
+(decision 7).
 
 Each session records the markets whose calendars judged its date and
 deadline (``markets``), and the scheduler, which cannot read the datasets
@@ -107,7 +111,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from . import dataset_format, dataset_providers, dataset_store, market_data
-from .research_tasks import TaskError, TaskOutput
+from .research_tasks import RUN_ERROR, TaskError, TaskOutput
 
 log = logging.getLogger(__name__)
 
@@ -229,9 +233,10 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
     try:
         spec = strategy_registry.spec_of(version)
     except strategy_registry.StrategyRegistryError as exc:
-        raise TaskError(422, str(exc)) from exc
+        raise TaskError(422, str(exc), RUN_ERROR) from exc
     if spec.universe.family in REFUSED_FAMILIES:
-        raise TaskError(422, f"Shadow sessions of {spec.universe.family} strategies are not supported yet")
+        raise TaskError(422, f"Shadow sessions of {spec.universe.family} strategies are not supported yet",
+                        RUN_ERROR)
     previous = _latest(db, deployment.id)
     if previous is not None and req.as_of is None:
         raise TaskError(422, "Only a deployment's first session can be queued without its date; this one has run "
@@ -275,7 +280,9 @@ def bars_sha256(dates: list[str], closes: dict[str, list[float]]) -> str:
 
 
 def _markets(tickers: list[str], instruments: dict) -> list[str]:
-    """The markets the universe trades in, sorted (market_calendars.market_for)."""
+    """The markets the universe trades in, sorted (market_calendars.market_for).
+    A ticker the prices describe on an exchange no calendar covers can never
+    run (RUN_ERROR); one they do not describe is data, not the spec."""
     from . import market_calendars
 
     markets = set()
@@ -283,7 +290,8 @@ def _markets(tickers: list[str], instruments: dict) -> list[str]:
         info = instruments.get(ticker)
         market = market_calendars.market_for(info["instrument_type"], info["exchange"]) if info else None
         if market is None:
-            raise TaskError(422, f"No market calendar covers {ticker}, so its sessions cannot be known")
+            raise TaskError(422, f"No market calendar covers {ticker}, so its sessions cannot be known",
+                            None if info is None else RUN_ERROR)
         markets.add(market)
     return sorted(markets)
 

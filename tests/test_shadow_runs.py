@@ -14,12 +14,14 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 import pytest
+import requests
+import yfinance
 from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
 from backend import models, worker
 from backend.services import (dataset_holdouts, dataset_providers, dataset_registry, live_quotes, market_data,
-                              research_jobs, shadow_runs)
+                              research_jobs, shadow_runs, shadow_scheduler)
 from backend.services.research_tasks import TaskError
 from market_helpers import fake_market
 from research_job_helpers import InlineJobProcess
@@ -28,6 +30,7 @@ from test_strategy_approvals import client  # noqa: F401
 from test_strategy_deployments import CAPITAL, _insert, approved, start, stop
 from test_trial_evaluations import SYMBOLS, Session, db, make_user, market  # noqa: F401
 
+YAHOO_FETCH = dataset_providers._yahoo_fetch  # the production fetch, before a fixture replaces it
 QUOTED_AT = 1_708_549_200  # 2024-02-21T21:00:00Z
 QUOTE = {"price": 123.45, "source": "yahoo_quote", "at": "2024-02-21T21:00:00+00:00"}
 
@@ -390,6 +393,72 @@ def test_a_session_waits_for_every_symbols_bar_and_never_carries_one_forward(
     refused(run(db, deployment["id"], "2024-03-28"), 409, "The prices of 2024-03-28 are not all published yet")
     assert sessions(db) == [] and orders(db) == []
     assert run(db, deployment["id"], "2024-03-27")["status"] == "succeeded"
+
+
+@pytest.fixture
+def outage(monkeypatch):
+    """Make Yahoo unreachable for the symbols passed (every symbol if none):
+    their reads go through the production fetch, whose yfinance call raises
+    a connection error, as it does when the network or Yahoo is down.
+    Returns the fetch it replaced, to end the outage with."""
+    def down(*symbols):
+        fake = dataset_providers._yahoo_fetch
+
+        def fetch(symbol, start, end):
+            return (YAHOO_FETCH if not symbols or symbol in symbols else fake)(symbol, start, end)
+
+        def history(self, *args, **kwargs):
+            raise requests.exceptions.ConnectionError("network down")
+
+        monkeypatch.setattr(dataset_providers, "_yahoo_fetch", fetch)
+        monkeypatch.setattr(yfinance.Ticker, "history", history)
+        return fake
+    return down
+
+
+def test_a_provider_outage_holds_a_session_back_until_the_provider_answers(
+        client, db, market, monkeypatch, outage):
+    """Decision 7 retries a provider's errors until the deadline: an outage
+    refuses the session with 409, the scheduler queues it again after its
+    pause, and it runs once Yahoo answers. It was refused for good (422)."""
+    user, deployment = deployed(client, db, monkeypatch)
+    assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
+    working = outage()
+    refused(run(db, deployment["id"], "2024-03-26"), 409,
+            "The prices could not be read now: no data for any requested symbol: "
+            "AAA: the provider failed (ConnectionError)")
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-25"]
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", working)
+    later = research_jobs.utcnow() + shadow_scheduler.RETRY_PAUSE
+    monkeypatch.setattr(research_jobs, "utcnow", lambda: later)
+    db.rollback()
+    assert shadow_scheduler.due(db, deployment["id"], user.id) == (True, dt.date(2024, 3, 26))
+    db.rollback()
+    assert run(db, deployment["id"], "2024-03-26")["status"] == "succeeded"
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-25", "2024-03-26"]
+
+
+def test_one_symbols_outage_holds_a_session_back_not_read_as_a_market_no_calendar_covers(
+        client, db, market, monkeypatch, outage):
+    """Yahoo failing for one symbol leaves it out of the frame. That read as
+    a symbol no market calendar covers, and refused the session for good."""
+    _, deployment = deployed(client, db, monkeypatch)
+    assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
+    working = outage("BBB")
+    view = run(db, deployment["id"], "2024-03-26")
+    refused(view, 409, "The prices could not be read now: BBB: the provider failed (ConnectionError)")
+    assert "AAA" not in view["error"]["detail"] and "calendar" not in view["error"]["detail"]
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", working)
+    assert run(db, deployment["id"], "2024-03-26")["status"] == "succeeded"
+
+
+def test_a_first_session_waits_out_an_outage(client, db, market, monkeypatch, outage):
+    _, deployment = deployed(client, db, monkeypatch)
+    working = outage("CCC")
+    refused(run(db, deployment["id"], None), 409, "The prices could not be read now: CCC: the provider failed")
+    assert sessions(db) == []
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", working)
+    assert run(db, deployment["id"], None)["status"] == "succeeded"
 
 
 def test_a_day_that_is_not_a_session_is_refused_for_good_not_waited_for(client, db, market, monkeypatch):

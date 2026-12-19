@@ -89,6 +89,11 @@ class MarketDataError(ValueError):
     """The requested data cannot be provided; the message is safe to show."""
 
 
+class MarketDataUnavailable(MarketDataError):
+    """The provider gave no data for any requested symbol: an outage, a rate
+    limit or an empty answer, so asking again later may succeed."""
+
+
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -429,7 +434,7 @@ class MarketData:
         try:
             snapshot = (self._provider or default_provider()).snapshot(request)
         except ProviderError as exc:
-            raise MarketDataError(str(exc)) from exc
+            raise MarketDataUnavailable(str(exc)) from exc
         for symbol, why in snapshot.unavailable.items():
             self.unavailable.setdefault(symbol, why)
         return self._kept(snapshot, request)

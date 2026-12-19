@@ -31,7 +31,8 @@ period before it as the strategy's history; each later one must act on the
 session that follows the last one recorded, in the prices of every market
 the universe trades in, and continues that session's book restated in the
 new snapshot's units (event_simulator.restate_state). A session that cannot
-run yet (its bar is not published, or an earlier session has not run) is
+run yet (its bar is not published, an earlier session has not run, or the
+provider gives no prices of some symbol now: an outage, a rate limit) is
 refused with 409, so that it can be queued again; one that can never run as
 asked (already run, under a stopped deployment) is refused with 422.
 
@@ -326,13 +327,32 @@ def first_session(markets: list[str], now: dt.datetime) -> dt.date:
                          f"{FIRST_SESSION_LOOKBACK_DAYS} days before {now.date().isoformat()}")
 
 
+def _read(data: market_data.MarketData, tickers: list[str], period: str) -> pd.DataFrame:
+    """``market_data.download`` of the universe over ``period`` in the
+    session ``data``, refused with 409 while the provider gives no prices of
+    some symbol (an outage, a rate limit, an empty answer), so that the
+    session is queued again: decision 7 retries a provider's errors until
+    the deadline, and only then counts the session missed. Without this, a
+    symbol missing from the frame read as one no calendar covers (``_markets``)
+    and refused the session for good."""
+    try:
+        raw = market_data.download(tickers, period)
+    except market_data.MarketDataUnavailable as exc:
+        raise TaskError(409, f"The prices could not be read now: {exc}") from exc
+    absent = [t for t in tickers if ("Close", t) not in raw.columns]
+    if absent:
+        raise TaskError(409, "The prices could not be read now: "
+                             + "; ".join(f"{t}: {data.unavailable.get(t, 'no prices')}" for t in absent))
+    return raw
+
+
 def _first_as_of(tickers: list[str]) -> tuple[dt.date, list[str], list[dict]]:
     """The date of a deployment's first session (``first_session``), the
     markets it was judged by, and the snapshots read to learn them: a short
     window is read only to learn where the universe trades, and the session
     then reads its own, cut at that date."""
     with market_data.session(None) as data:
-        market_data.download(tickers, FIRST_SESSION_PROBE_PERIOD)
+        _read(data, tickers, FIRST_SESSION_PROBE_PERIOD)
         try:
             instruments = data.instruments()
         except market_data.MarketDataError as exc:
@@ -459,7 +479,7 @@ def _provenance_labels(provenance: dict) -> set[str]:
 def _unpublished(raw: pd.DataFrame, tickers: list[str], as_of: dt.date) -> list[str]:
     """The tickers of ``raw`` (market_data.download's frame) with no usable
     close of ``as_of``, in the universe's order. A ticker missing from
-    ``raw`` altogether is not one: the panel refuses it."""
+    ``raw`` altogether is not one: ``_read`` refuses it first."""
     day = pd.Timestamp(as_of)
     lacking = []
     for ticker in tickers:
@@ -666,7 +686,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     anchors = (previous.get("anchors") or {}) if previous is not None else {}
     with market_data.session(None, until=as_of) as data:
         try:
-            raw = market_data.download(tickers, prepared["period"])
+            raw = _read(data, tickers, prepared["period"])
         except market_data.MarketDataError as exc:
             raise TaskError(422, str(exc)) from exc
         for ticker in tickers:

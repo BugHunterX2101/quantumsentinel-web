@@ -7,6 +7,7 @@ synthetic market of business days, Good Friday 2024-03-29 included, and
 "now" set by each test.
 """
 import datetime as dt
+import json
 import logging
 import types
 
@@ -15,12 +16,13 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from backend import main, models
-from backend.services import (dataset_holdouts, dataset_providers, market_calendars, market_data, research_jobs,
-                              security_service, shadow_runs, shadow_scheduler, strategy_deployments)
+from backend.services import (dataset_holdouts, dataset_providers, event_simulator, market_calendars, market_data,
+                              research_jobs, security_service, shadow_runs, shadow_scheduler, strategy_deployments,
+                              strategy_registry)
 from backend.services.research_tasks import RUN_ERROR, TaskError
 from test_shadow_runs import deployed, finish, longer_market, refused, run, sessions, windowed  # noqa: F401
 from test_strategy_approvals import bearer, client  # noqa: F401
-from test_strategy_deployments import URL, _insert, approved, audits, rows, start, stop
+from test_strategy_deployments import CAPITAL, URL, _insert, approved, audits, rows, start, stop
 from test_trial_evaluations import Session, db, make_user, market  # noqa: F401
 
 UTC = dt.timezone.utc
@@ -593,3 +595,243 @@ def test_the_database_keeps_an_error_code_to_a_failed_job_and_a_known_code(clien
     db.expire_all()
     assert research_jobs.view(db, db.get(models.ResearchJob, job.id))["error"] == {
         "status_code": 422, "detail": "refused", "code": RUN_ERROR}
+
+
+# --------------------------------------------------------------------------
+# Demotion (R7-4a-4): risk past what the version declares, another engine
+# --------------------------------------------------------------------------
+
+def ended_with(db, as_of, *, equity=None, share=None, exhausted=False, written=None, **columns):
+    """The session ``as_of`` as if it had ended with ``equity`` and measured
+    ``share`` and ``exhausted`` on its bar, written on time unless ``written``."""
+    [row] = [s for s in sessions(db) if s.as_of.isoformat() == as_of]
+    if equity is not None:
+        columns["end_state"] = json.dumps({**row.end_state, "equity": equity})
+    risk = {"max_position_share": row.risk["max_position_share"] if share is None else share,
+            "equity_exhausted": exhausted}
+    restamp(db, as_of, written or row.deadline_at - dt.timedelta(hours=1), **{"risk": json.dumps(risk), **columns})
+
+
+@pytest.fixture
+def three_sessions(client, db, longer_market, monkeypatch):
+    """A deployment with the sessions of 2024-03-25 to 27 recorded on time,
+    now 2024-03-28 05:00 UTC, when Wednesday's fill is still ahead. Its
+    version declares at most a 20% drawdown and a 50% position."""
+    user, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    for as_of in ("2024-03-25", "2024-03-26", "2024-03-27"):
+        assert run(db, deployment["id"], as_of)["status"] == "succeeded"
+        ended_with(db, as_of)
+    at(monkeypatch, 2024, 3, 28, 5)
+    db.rollback()
+    version = db.get(models.StrategyVersion, deployment["strategy_version_id"])
+    limits = strategy_registry.spec_of(version).risk_limits
+    assert (limits.max_drawdown_bps, limits.max_position_bps) == (2_000, 5_000)
+    assert shadow_scheduler._trigger(db, deployment["id"], user.id) is None
+    return user, deployment
+
+
+def triggered(db, three_sessions):
+    user, deployment = three_sessions
+    db.rollback()
+    return shadow_scheduler._trigger(db, deployment["id"], user.id)
+
+
+def test_a_deployment_is_held_to_the_drawdown_its_version_declares_from_its_highest_equity(db, three_sessions):
+    # From the initial capital, 100,000: a fall of exactly 20% is within the limit, as in validation.
+    ended_with(db, "2024-03-25", equity=80_000.0)
+    assert triggered(db, three_sessions) is None
+    ended_with(db, "2024-03-25", equity=79_999.0)
+    reason, shown = triggered(db, three_sessions)
+    assert reason == "risk_breach"
+    assert shown == {"breaches": {"max_drawdown_bps": {
+        "as_of": "2024-03-25", "labels": ["single_source"], "limit_bps": 2_000,
+        "value_bps": pytest.approx(2_000.1), "equity": 79_999.0, "peak": CAPITAL, "peak_as_of": None}}}
+    # From the highest of its sessions, over several: no one of them fell 20%.
+    ended_with(db, "2024-03-25", equity=120_000.0)
+    ended_with(db, "2024-03-26", equity=100_000.0)
+    ended_with(db, "2024-03-27", equity=96_000.0)
+    assert triggered(db, three_sessions) is None
+    ended_with(db, "2024-03-27", equity=95_000.0)
+    reason, shown = triggered(db, three_sessions)
+    drawdown = shown["breaches"]["max_drawdown_bps"]
+    assert reason == "risk_breach" and list(shown["breaches"]) == ["max_drawdown_bps"]
+    assert (drawdown["as_of"], drawdown["peak"], drawdown["peak_as_of"]) == ("2024-03-27", 120_000.0, "2024-03-25")
+    # It stays breached once the equity is back, and names the first session past the limit.
+    ended_with(db, "2024-03-26", equity=90_000.0)
+    ended_with(db, "2024-03-27", equity=130_000.0)
+    reason, shown = triggered(db, three_sessions)
+    assert (reason, shown["breaches"]["max_drawdown_bps"]["as_of"]) == ("risk_breach", "2024-03-26")
+    assert shown["breaches"]["max_drawdown_bps"]["value_bps"] == pytest.approx(2_500)
+    # A deeper fall after it does not take its place.
+    ended_with(db, "2024-03-27", equity=80_000.0)
+    assert triggered(db, three_sessions) == (reason, shown)
+
+
+def test_a_deployment_is_held_to_the_position_its_version_declares(db, three_sessions):
+    ended_with(db, "2024-03-26", share=0.5)
+    assert triggered(db, three_sessions) is None
+    ended_with(db, "2024-03-26", share=0.5001)
+    ended_with(db, "2024-03-27", share=0.9, labels='["provisional_close", "single_source"]')
+    reason, shown = triggered(db, three_sessions)
+    assert (reason, shown) == ("risk_breach", {"breaches": {"max_position_bps": {
+        "as_of": "2024-03-26", "labels": ["single_source"], "limit_bps": 5_000, "value_bps": pytest.approx(5_001)}}})
+    # Each limit names its own first session, with the labels that qualify its closes.
+    ended_with(db, "2024-03-26", share=0.1, equity=70_000.0)
+    reason, shown = triggered(db, three_sessions)
+    assert reason == "risk_breach"
+    assert {limit: (b["as_of"], b["labels"]) for limit, b in shown["breaches"].items()} == {
+        "max_drawdown_bps": ("2024-03-26", ["single_source"]),
+        "max_position_bps": ("2024-03-27", ["provisional_close", "single_source"])}
+
+
+@pytest.mark.parametrize("ended", [{"equity": 0.0}, {"equity": -5.0}, {"exhausted": True}], ids=str)
+def test_a_deployment_whose_equity_is_used_up_is_demoted_for_that(db, three_sessions, ended):
+    """Even where the last mark is above zero, when it was not before the
+    session's fills. The drawdown it implies is not what the stop names."""
+    ended_with(db, "2024-03-25", equity=70_000.0)
+    assert triggered(db, three_sessions)[0] == "risk_breach"
+    ended_with(db, "2024-03-26", **ended)
+    [row] = [s for s in sessions(db) if s.as_of.isoformat() == "2024-03-26"]
+    assert triggered(db, three_sessions) == ("equity_exhausted", {
+        "as_of": "2024-03-26", "equity": row.end_state["equity"], "initial_capital": CAPITAL,
+        "labels": ["single_source"]})
+
+
+def test_a_session_from_before_migration_0030_is_held_to_the_drawdown_only(db, three_sessions):
+    db.execute(text("ALTER TABLE shadow_sessions DROP CONSTRAINT ck_shadow_sessions_risk"))
+    db.commit()
+    ended_with(db, "2024-03-26", risk=None)
+    db.rollback()
+    assert [s.risk is None for s in sessions(db)] == [False, True, False]
+    assert triggered(db, three_sessions) is None
+    ended_with(db, "2024-03-27", equity=60_000.0)
+    assert triggered(db, three_sessions)[0] == "risk_breach"
+
+
+def test_a_deployment_on_another_engine_than_it_was_validated_on_is_demoted(client, db, three_sessions, monkeypatch):
+    user, deployment = three_sessions
+    validated = event_simulator.ENGINE_VERSION
+    # The runtime was upgraded first, and ran a session on it.
+    ended_with(db, "2024-03-27", engine_version="qs-event-engine-next")
+    assert triggered(db, three_sessions) == ("engine_mismatch", {
+        "validated": validated, "scheduler": validated, "sessions": [validated, "qs-event-engine-next"]})
+    # The API was.
+    ended_with(db, "2024-03-27", engine_version=validated)
+    assert triggered(db, three_sessions) is None
+    monkeypatch.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+    assert tick(db) == 0 and active(db) == []
+    [_, stopped] = rows(db)
+    assert (stopped.stop_reason, stopped.demotion) == ("engine_mismatch", {
+        "validated": validated, "scheduler": "qs-event-engine-next", "sessions": [validated]})
+    # The version runs again only once validated on this engine.
+    assert start(client, user, deployment["approval_id"]).status_code == 409
+
+
+def test_a_deployment_on_another_engine_is_demoted_before_its_first_session(client, db, market, monkeypatch):
+    deployed(client, db, monkeypatch)
+    at(monkeypatch, 2024, 3, 31, 12)
+    monkeypatch.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+    assert tick(db) == 0 and active(db) == []
+    [_, stopped] = rows(db)
+    assert (stopped.stop_reason, stopped.demotion["sessions"]) == ("engine_mismatch", [])
+
+
+def test_a_version_started_again_is_not_held_to_its_last_deployments_sessions(client, db, three_sessions):
+    """A person's new start has a book and a peak of its own."""
+    user, deployment = three_sessions
+    ended_with(db, "2024-03-26", equity=0.0, share=0.9)
+    ended_with(db, "2024-03-27", equity=60_000.0, share=0.9, engine_version="qs-event-engine-next")
+    assert tick(db) == 0
+    assert [r.stop_reason for r in rows(db)] == [None, "equity_exhausted"]
+    again = start(client, user, deployment["approval_id"])
+    assert again.status_code == 201, again.text
+    assert tick(db) == 1
+    assert [j.params_json for j in active(db)] == [{"deployment_id": again.json()["id"], "as_of": None}]
+    assert [r.action for r in rows(db)] == ["started", "stopped", "started"]
+
+
+def test_the_stop_names_the_first_trigger_that_holds(db, three_sessions, monkeypatch):
+    """All five hold; each is put right in turn, and the next one is named."""
+    user, deployment = three_sessions
+    past = dt.datetime(2024, 4, 5, tzinfo=UTC)  # past every deadline: late, so missed
+    ended_with(db, "2024-03-25", equity=70_000.0)
+    ended_with(db, "2024-03-26", equity=0.0, written=past)
+    ended_with(db, "2024-03-27", written=past)
+    engine = event_simulator.ENGINE_VERSION
+    with monkeypatch.context() as m:
+        m.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+        job = shadow_runs.queue(db, deployment["id"], dt.date(2024, 3, 28))
+        db.execute(text("UPDATE research_jobs SET status = 'failed', finished_at = now(), error_status = 422,"
+                        " error_detail = 'refused', error_code = 'run_error' WHERE id = :id"), {"id": job.id})
+        db.commit()
+        assert triggered(db, three_sessions)[0] == "run_error"
+        db.execute(text("UPDATE research_jobs SET error_code = NULL WHERE id = :id"), {"id": job.id})
+        db.commit()
+        assert triggered(db, three_sessions)[0] == "equity_exhausted"
+        ended_with(db, "2024-03-26", equity=CAPITAL, written=past)
+        assert triggered(db, three_sessions)[0] == "risk_breach"
+        ended_with(db, "2024-03-25", equity=CAPITAL)
+        assert triggered(db, three_sessions)[0] == "engine_mismatch"
+    assert event_simulator.ENGINE_VERSION == engine
+    assert triggered(db, three_sessions)[0] == "missed_sessions"
+    ended_with(db, "2024-03-27")
+    assert triggered(db, three_sessions) is None
+
+
+def test_a_version_that_no_longer_loads_is_demoted_by_its_next_sessions_run_error(
+        db, three_sessions, longer_market, monkeypatch):
+    """Its limits cannot be read, so the scheduler lets its next session run,
+    which the runtime refuses for good; held back, it would never stop."""
+    def unreadable(version):
+        raise strategy_registry.StrategyRegistryError("the stored spec no longer validates")
+
+    monkeypatch.setattr(strategy_registry, "spec_of", unreadable)
+    at(monkeypatch, 2024, 3, 29, 5)
+    assert tick(db) == 1
+    as_of, done = run_queued(db)
+    assert (as_of, done["error"]["code"]) == ("2024-03-28", RUN_ERROR)
+    assert tick(db) == 0 and [r.stop_reason for r in rows(db)] == [None, RUN_ERROR]
+
+
+def test_a_holding_that_outgrows_its_limit_demotes_the_deployment(client, db, market, monkeypatch, caplog):
+    """End to end: the strategy buys BBB with 2% of its equity, which then
+    rises sixtyfold. The engine measures it past half of the equity, the
+    session is recorded, and the next tick stops the deployment."""
+    user, deployment = deployed(client, db, monkeypatch)
+
+    def soared(symbol, start, end):
+        frame, meta = market(symbol, start, end)
+        if symbol == "BBB":
+            frame = frame.copy()
+            late = frame.index.date >= dt.date(2024, 2, 23)
+            prices = [c for c in frame.columns if c in ("Open", "High", "Low", "Close", "Adj Close")]
+            frame.loc[late, prices] = frame.loc[late, prices] * 60
+        return frame, meta
+
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(soared))
+    for as_of in ("2024-02-21", "2024-02-22"):
+        assert run(db, deployment["id"], as_of)["status"] == "succeeded"
+        restamp(db, as_of, dt.datetime.fromisoformat(as_of).replace(tzinfo=UTC) + dt.timedelta(days=1))
+    at(monkeypatch, 2024, 2, 24, 12)
+    assert tick(db) == 1
+    as_of, done = run_queued(db)
+    assert (as_of, done["status"]) == ("2024-02-23", "succeeded"), done
+    share = done["result"]["risk"]["max_position_share"]
+    assert 0.5 < share < 0.6
+    restamp(db, as_of, market_data.utcnow())
+    with caplog.at_level(logging.WARNING, logger=shadow_scheduler.__name__):
+        assert tick(db) == 0 and active(db) == []
+    [_, stopped] = rows(db)
+    assert (stopped.stop_reason, stopped.demotion) == ("risk_breach", {"breaches": {"max_position_bps": {
+        "as_of": "2024-02-23", "labels": ["single_source"], "limit_bps": 5_000, "value_bps": share * 10_000}}})
+    assert [r.getMessage() for r in caplog.records if r.name == shadow_scheduler.__name__] == [
+        f"shadow scheduler: deployment {deployment['id']} demoted (risk_breach): "
+        f"max_position_bps 5000 passed at {share * 10_000:.1f} on 2024-02-23"]
+    [_, (action, resource, details)] = audits(db, user)
+    assert (action, resource) == (strategy_deployments.AUDIT_DEMOTED, deployment["strategy_version_id"])
+    assert details == {"deployment_id": deployment["id"], "stop_id": stopped.id, "seq": 2,
+                       "stop_reason": "risk_breach", "demotion": stopped.demotion}
+    assert security_service.verify_audit_chain(db)
+    [view] = [r for r in client.get(URL, headers=bearer(user)).json() if r["id"] == stopped.id]
+    assert (view["stop_reason"], view["demotion"]) == ("risk_breach", stopped.demotion)

@@ -517,7 +517,62 @@ def test_the_deadline_is_the_earliest_next_close_over_the_universes_markets():
     assert shadow_runs._deadline_of(["US", "XETRA"], dt.date(2024, 4, 1)) is None
 
 
+def test_a_session_records_the_risk_the_engine_measured_on_its_bar(client, db, market, monkeypatch):
+    """A holding the session sells at its close is measured before it is sold,
+    as validation measures it, though the book it ends with holds nothing."""
+    _, deployment = deployed(client, db, monkeypatch)
+    day, held, sold = dt.date(2024, 2, 21), None, None
+    while sold is None:
+        done = run(db, deployment["id"], day.isoformat())
+        assert done["status"] == "succeeded", done
+        row = sessions(db)[-1]
+        assert done["result"]["risk"] == row.risk and row.risk["equity_exhausted"] is False
+        closes, equity = dict(row.end_state["closes"]), row.end_state["equity"]
+        shares = {t: abs(q) * closes[t] / equity for t, q in row.end_state["positions"]}
+        largest, measured = max(shares.values(), default=0.0), row.risk["max_position_share"]
+        if any(shares.values()):
+            held = measured
+            assert measured >= largest > 0
+        elif held is not None:
+            sold = measured
+            assert measured > 0.0 == largest
+        else:
+            assert measured == 0.0  # the first session starts flat
+        day += dt.timedelta(days=3 if day.weekday() == 4 else 1)
+        assert day < dt.date(2024, 3, 29), "BBB was never sold"
+    assert sold == pytest.approx(held, rel=0.2)
+
+
+
+@pytest.mark.parametrize("risk", [
+    None, [], {}, {"max_position_share": 0.02}, {"equity_exhausted": False},
+    {"max_position_share": 0.02, "equity_exhausted": None}, {"max_position_share": 0.02, "equity_exhausted": 0},
+    {"max_position_share": None, "equity_exhausted": False}, {"max_position_share": 1, "equity_exhausted": False},
+    {"max_position_share": -0.1, "equity_exhausted": False},
+    {"max_position_share": float("nan"), "equity_exhausted": False},
+    {"max_position_share": float("inf"), "equity_exhausted": False},
+    {"max_position_share": 0.02, "equity_exhausted": False, "max_drawdown": 0.0}], ids=str)
+def test_a_risk_that_is_not_one_is_not_recorded(risk):
+    flat = {"equity": 100.0, "positions": [], "closes": [["AAA", 10.0]]}
+    assert shadow_runs._risk_ok({"max_position_share": 0.02, "equity_exhausted": False}, flat)
+    assert not shadow_runs._risk_ok(risk, flat)
+
+
+def test_a_risk_must_cover_the_book_the_session_ended_with():
+    def ok(equity, share, exhausted=False):
+        book = {"equity": equity, "positions": [["AAA", -3.0], ["BBB", 1.0]], "closes": [["AAA", 10.0], ["BBB", 20.0]]}
+        return shadow_runs._risk_ok({"max_position_share": share, "equity_exhausted": exhausted}, book)
+
+    assert ok(100.0, 0.3) and ok(100.0, 0.31)  # the largest is the short 30 of 100
+    assert not ok(100.0, 0.29)
+    assert ok(100.0, 0.3, True)  # used up before its fills: the job process's word
+    for equity in (0.0, -5.0):  # no share of it means anything, and it is used up
+        assert ok(equity, 0.0, True) and not ok(equity, 0.0, False)
+    assert not ok(float("nan"), 0.3) and not ok(None, 0.3) and not ok(100, 0.3)
+
+
 @pytest.mark.parametrize("changes", [
+    {"risk": None}, {"risk": {"max_position_share": 0.0, "equity_exhausted": 0}},
     {"deployment_id": "another"}, {"strategy_version_id": "qs-sv-sha256-v1:" + "0" * 64},
     # Another session than the one asked for, with that session's own deadline:
     {"as_of": "2024-02-20", "deadline_at": "2024-02-21T21:00:00+00:00"},

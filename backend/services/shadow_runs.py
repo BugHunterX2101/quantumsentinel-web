@@ -108,6 +108,15 @@ dataset, the anchor and the close as spliced) and is labelled
 session that got no close from either API has nothing to carry: it is missed
 (design decision 7), and the deployment waits.
 
+Each session records what the engine measured on its bar (``risk``,
+migration 0030): the largest single position as a share of equity, valued at
+the bar's close both before and after its fills, and whether equity was zero
+or below at either point. Validation's risk gate measures the same two over a
+backtest (event_simulator's ``risk_metrics``). The measure before the fills
+cannot be had from the books, whose shares are counted in each session's own
+units. The scheduler holds the deployment to its version's declared limits
+from them and from the books' equity (decision 7).
+
 Every session carries the labels ``execution_environment`` SIMULATION and
 ``fill_model`` next_bar_close, and ``labels`` lists what else qualifies it
 (LABELS). Nothing here can place an order: the runtime's database role holds
@@ -185,6 +194,12 @@ SECOND_SOURCES = {"crypto": (dataset_providers.CoinbaseProvider, dataset_provide
 # less than this.
 CROSS_CHECK_TOLERANCE_BP = 100.0
 VERIFIED, DISAGREE, UNCONFIRMED, PROVISIONAL = "verified", "disagree", "single_source", "provisional"
+
+
+# What a session records of the engine's risk measurements (``risk``). Not its
+# max_drawdown: over one bar that is the fall from the last mark, not from the
+# deployment's peak, which shadow_scheduler reads from the sessions' equity.
+_RISK_KEYS = frozenset({"max_position_share", "equity_exhausted"})
 
 
 class ShadowRunError(ValueError):
@@ -909,8 +924,8 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
             raise TaskError(500, "The deployment's last book could not be continued") from exc
     try:
         run = compiled.run({t: panel.close[t].to_numpy(dtype=float) for t in tickers},
-                           float(prepared["initial_capital"]), start_bar=last, start_state=start_state,
-                           end_state=True)
+                           float(prepared["initial_capital"]), risk_metrics=True, start_bar=last,
+                           start_state=start_state, end_state=True)
     except strategy_spec.StrategySpecError as exc:
         raise TaskError(422, str(exc)) from exc
     end_state = run["end_state"]
@@ -933,6 +948,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     result = {"deployment_id": req.deployment_id, "strategy_version_id": prepared["strategy_version_id"],
               "as_of": as_of.isoformat(), "previous_as_of": previous["as_of"] if previous else None,
               "engine_version": event_simulator.ENGINE_VERSION, "end_state": end_state,
+              "risk": {key: run["risk"][key] for key in sorted(_RISK_KEYS)},
               "bars_sha256": bars_sha256(dates, closes), "deadline_at": deadline.isoformat(),
               "markets": markets, "labels": sorted(labels), "orders": orders, "provenance": provenance,
               "sessions": {"first": dates[0], "last": dates[-1], "count": len(dates)},
@@ -1143,6 +1159,21 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
             and not any(_positive(_closes_on(history, day).get(symbol, (None, None))[1]) for day, symbol in lacking))
 
 
+def _risk_ok(risk, end_state: dict) -> bool:
+    """Whether the ``risk`` a job process reports is one, and covers the book
+    it ended with: the engine measures that book too, after its fills. What
+    the bar's positions were worth before them is the job process's word."""
+    if not (isinstance(risk, dict) and set(risk) == _RISK_KEYS and isinstance(risk["equity_exhausted"], bool)):
+        return False
+    share, equity = risk["max_position_share"], end_state["equity"]
+    if not (all(isinstance(v, float) and math.isfinite(v) for v in (share, equity)) and share >= 0):
+        return False
+    if equity <= 0:
+        return risk["equity_exhausted"]
+    closes = dict(end_state["closes"])
+    return share >= max((abs(quantity) * closes[t] for t, quantity in end_state["positions"]), default=0.0) / equity
+
+
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):
     """Record the session the job process ran, with its orders, if its
     deployment still runs and nothing was recorded for it meanwhile."""
@@ -1169,7 +1200,8 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
               and (as_of == req.as_of if req.as_of is not None else result["previous_as_of"] is None)
               and result["strategy_version_id"] == deployment.strategy_version_id
               and result["engine_version"] == event_simulator.ENGINE_VERSION
-              and isinstance(result["end_state"], dict) and set(labels) <= LABELS
+              and isinstance(result["end_state"], dict) and _risk_ok(result["risk"], result["end_state"])
+              and set(labels) <= LABELS
               and _deadline_of(markets, as_of) == deadline  # aware, so never equal to a naive one
               and isinstance(result["bars_sha256"], str)
               and all(isinstance(o, dict) for o in orders)
@@ -1190,7 +1222,7 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
         previous_as_of=previous.as_of if previous else None, engine_version=result["engine_version"],
         end_state=result["end_state"], dataset_ids=list(result["market_data"]["datasets"]),
         bars_sha256=result["bars_sha256"], job_id=job_id, deadline_at=deadline, markets=markets, labels=labels,
-        provenance=result["provenance"])
+        provenance=result["provenance"], risk=result["risk"])
     try:
         db.add(session)
         db.flush()
@@ -1215,5 +1247,6 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
                "deadline_at": deadline.isoformat(), "markets": markets, "late": session.late, "labels": labels,
                "orders": [{k: o[k] for k in ("symbol", "quantity", "reference_close", "quote")} for o in orders],
                "equity": result["end_state"].get("equity"), "cash": result["end_state"].get("cash"),
+               "risk": result["risk"],
                "provenance": result["provenance"], "market_data": result["market_data"]}
     return summary, ("shadow_session", session.id), {**audit, "seq": session.seq, "late": session.late}

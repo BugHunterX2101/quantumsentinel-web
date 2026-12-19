@@ -207,11 +207,17 @@ def _share(value: Any) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def within_limit(share: float, limit_bps: int) -> bool:
+    """Whether a measured share of equity is within a declared limit. The
+    risk gate holds a backtest to it, and shadow_scheduler a deployment."""
+    return share <= limit_bps / _BPS
+
+
 def _within(measured: float | None, limit_bps: int, description: str) -> dict:
     if measured is None:
         return {"passed": False, "value_bps": None, "limit_bps": limit_bps,
                 "description": f"{description} (not measured, so the check fails)"}
-    return {"passed": measured <= limit_bps / _BPS, "value_bps": measured * _BPS,
+    return {"passed": within_limit(measured, limit_bps), "value_bps": measured * _BPS,
             "limit_bps": limit_bps, "description": description}
 
 

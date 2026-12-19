@@ -36,6 +36,10 @@ capital (design review section 3.2). The evaluation the verdict judged keeps
 only their hash, so the request states them and the start checks them
 against it (``validated_with``).
 
+A version runs only on the engine version its validation manifest names
+(event_simulator.ENGINE_VERSION): a start on another is refused, and a
+deployment running when the engine changes is demoted (``engine_mismatch``).
+
 Each start records whether a canary (phase B) could run the version exactly
 as validated, and if not, why (design review decision 4). What the database
 holds decides each reason:
@@ -185,11 +189,19 @@ def validated_with(db: Session, approval: models.StrategyApproval, period: str, 
     return trial_matrix.ran_with(evaluation, period, initial_capital)
 
 
+def validated_engine(db: Session, approval: models.StrategyApproval) -> str:
+    """The engine version the approved version was validated on."""
+    verdict_manifest = db.get(models.ValidationManifest, approval.validation_manifest_id)
+    return json.loads(bytes(verdict_manifest.canonical))["engine_version"]
+
+
 def start(db: Session, user_id: str, approval_id: str, period: str, initial_capital: float) -> Change:
     """Start, for ``user_id``, the approved version in shadow under the
     approval in force, with the period and initial capital it was validated
     with, in the caller's transaction. Raises NotFound, NotValidatedWith or
     NotDeployable."""
+    from . import event_simulator
+
     approval = strategy_approvals.get_for_user(db, user_id, approval_id)
     if approval is None or approval.action != strategy_approvals.APPROVED:
         raise NotFound("Approval not found")
@@ -206,6 +218,10 @@ def start(db: Session, user_id: str, approval_id: str, period: str, initial_capi
         if last.approval_id == approval.id:
             return Change(last, created=False)
         raise NotDeployable(f"{version_id} is running under another approval; stop it first")
+    engine = validated_engine(db, approval)
+    if engine != event_simulator.ENGINE_VERSION:
+        raise NotDeployable(f"{version_id} was validated on the engine {engine}, and this release runs "
+                            f"{event_simulator.ENGINE_VERSION}; it needs a new validation, grade and approval")
     reasons = canary_reasons(db, approval)
     row = models.StrategyDeployment(user_id=user_id, strategy_version_id=version_id,
                                     seq=last.seq + 1 if last else 1, follows=last.seq if last else None,

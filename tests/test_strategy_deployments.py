@@ -19,7 +19,8 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from backend import models
-from backend.services import auth_service, security_service, strategy_approvals, strategy_deployments, strategy_spec
+from backend.services import (auth_service, event_simulator, security_service, strategy_approvals,
+                              strategy_deployments, strategy_spec)
 from test_strategy_approvals import approve, bearer, client, graded, session, withdraw  # noqa: F401
 from test_strategy_spec import spec
 from test_trial_evaluations import Session, db, make_user, market, register, strategy  # noqa: F401
@@ -558,6 +559,25 @@ def test_starts_made_before_migration_0027_stay_as_they_are(client, db, market, 
         _insert(db, id="new", user_id=user.id, strategy_version_id=version_id, seq=5, follows=4, action="started",
                 mode="shadow", approval_id=approval["id"], approval_action="approved", canary_eligible=False,
                 canary_reasons='["instruments_not_determined"]')
+
+
+def test_a_version_starts_only_on_the_engine_it_was_validated_on(client, db, market, monkeypatch):
+    """Decision 7: another engine version demotes, so none starts on one."""
+    user, version_id, approval = approved(client, db, monkeypatch)
+    validated = event_simulator.ENGINE_VERSION
+    with monkeypatch.context() as m:
+        m.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+        response = start(client, user, approval["id"])
+        assert (response.status_code, response.json()["detail"]) == (
+            409, f"{version_id} was validated on the engine {validated}, and this release runs "
+                 "qs-event-engine-next; it needs a new validation, grade and approval")
+        assert rows(db) == [] and audits(db, user) == []
+    first = start(client, user, approval["id"])
+    assert first.status_code == 201, first.text
+    # A deployment already running is returned as ever; the scheduler demotes it.
+    monkeypatch.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+    again = start(client, user, approval["id"])
+    assert (again.status_code, again.json()["id"]) == (200, first.json()["id"])
 
 
 # --------------------------------------------------------------------------

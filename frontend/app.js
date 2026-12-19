@@ -711,7 +711,7 @@ function switchView(view) {
     if (view === 'dashboard')    loadDashboard();
     if (view === 'trading')      loadTrading();
     if (view === 'strategies')   loadStrategies();
-    if (view === 'research')     loadProposals();
+    if (view === 'research')     { loadProposals(); loadDeployments(); }
     if (view === 'portfolio')    loadPortfolio();
     if (view === 'security')     loadSecurity();
     if (view === 'integrations') loadIntegrations();
@@ -2752,6 +2752,168 @@ function proposalAcceptForm(p) {
 document.getElementById('proposals-refresh').addEventListener('click', () => loadProposals());
 document.getElementById('proposals-all').addEventListener('change', () => loadProposals());
 document.getElementById('proposals-more').addEventListener('click', () => loadProposals(true));
+
+// ===========================================================================
+// Shadow deployments (Research view): what each of the user's deployments did,
+// session by session. Shadow places no order, and this panel only reads. Every
+// string from the API is shown with textContent only.
+// ===========================================================================
+// What stopped a deployment, and what qualifies a session;
+// tests/test_frontend_deployments.py pins both to the backend's.
+const DEPLOYMENT_STOPS = {
+  owner_stopped: 'You stopped it.',
+  approval_withdrawn: 'Its approval was withdrawn.',
+  run_error: 'A session could not run as the version was approved.',
+  not_reproducible: 'A recorded session, run again, gave another result.',
+  bar_restated: 'The data source changed a close that a session had run on.',
+  equity_exhausted: 'It used up its equity.',
+  risk_breach: 'It passed a risk limit that its version declares.',
+  engine_mismatch: 'It ran on another engine version than it was validated on.',
+  missed_sessions: 'It missed two sessions in a row.',
+};
+const SESSION_LABELS = {
+  single_source: 'closes not confirmed by a second source',
+  sources_disagree: 'price sources disagree',
+  currency_mixed: 'mixed currencies',
+  bars_unchecked: 'some bars not checked against a calendar',
+  bar_gaps: 'missing bars',
+  no_quote: 'an order has no live quote',
+  provisional_close: 'provisional close',
+  provisional_revised: 'an earlier provisional close was revised',
+  provisional_carried: 'an earlier provisional close was never published',
+};
+const DEPLOYMENT_ROWS = 200;  // starts and stops, the most the endpoint gives
+const SESSIONS_SHOWN = 20;
+const SESSIONS_MAX = 500;     // the most the endpoint gives
+let _deploymentsGen = 0;
+
+const deploymentMoney = (v) => (Number.isFinite(v)
+  ? v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—');
+const deploymentPrice = (v) => v.toLocaleString('en-US', { maximumSignificantDigits: 8 });
+const deploymentQuantity = (v) => Math.abs(v).toLocaleString('en-US', { maximumSignificantDigits: 8 });
+const deploymentTime = (iso) => new Date(iso).toLocaleString();
+
+function deploymentChange(equity, capital) {
+  if (!Number.isFinite(equity) || !(capital > 0)) return '—';
+  return (equity / capital - 1).toLocaleString('en-US',
+    { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero' });
+}
+
+async function loadDeployments() {
+  const list = document.getElementById('deployments-list');
+  if (!list) return;
+  const gen = ++_deploymentsGen;  // only the newest request may write the list
+  setChildren(list, [makeEl('div', { cls: 'empty-state', text: 'Loading deployments…' })]);
+  let rows, strategies;
+  try {
+    [rows, strategies] = await Promise.all([
+      api(`/api/research/strategy-deployments?limit=${DEPLOYMENT_ROWS}`, {}, { silent: true }),
+      // Only describes the versions: without it, each is shown by its id.
+      api('/api/research/strategies?limit=200', {}, { silent: true }).catch(() => []),
+    ]);
+  } catch (err) {
+    if (gen !== _deploymentsGen) return;
+    setChildren(list, [makeEl('div', { cls: 'empty-state', text: `Could not load deployments: ${err.message}` })]);
+    return;
+  }
+  if (gen !== _deploymentsGen) return;
+  const stops = new Map(rows.filter((r) => r.stops).map((r) => [r.stops, r]));
+  const versions = new Map(strategies.map((s) => [s.version_id, s]));
+  const items = rows.filter((r) => r.action === 'started')
+    .map((d) => deploymentItem(d, stops.get(d.id), versions.get(d.strategy_version_id)));
+  if (!items.length) {
+    items.push(makeEl('div', { cls: 'empty-state',
+      text: 'No deployments yet. An approved strategy version runs in shadow once you start it.' }));
+  }
+  if (rows.length === DEPLOYMENT_ROWS) {
+    items.push(makeEl('p', { cls: 'hint', text: `Only the newest ${DEPLOYMENT_ROWS} starts and stops are shown.` }));
+  }
+  setChildren(list, items);
+}
+
+// One deployment. Its sessions load when it is opened; a running one starts open.
+function deploymentItem(d, stop, version) {
+  const spec = version && version.spec;
+  const equity = makeEl('span', { cls: 'deployment-equity' });
+  const sessions = makeEl('div');
+  const facts = [`version ${d.strategy_version_id}`, d.period ? `period ${d.period}` : null,
+    Number.isFinite(d.initial_capital) ? `initial capital ${deploymentMoney(d.initial_capital)}` : null,
+    `started ${deploymentTime(d.created_at)}`, stop ? `stopped ${deploymentTime(stop.created_at)}` : null];
+  const item = makeEl('details', { cls: 'proposal-item deployment-item', attrs: { 'data-deployment-id': d.id }, children: [
+    makeEl('summary', { children: [makeEl('span', { cls: 'proposal-meta', children: [
+      makeBadge(d.running ? 'running' : 'stopped', d.running ? 'proposal-ok' : 'proposal-other'),
+      makeEl('span', { cls: 'proposal-signal', text: spec
+        ? `${proposalSignalText(spec.signal, spec.allow_short)} · ${spec.universe.symbols.join(', ')}`
+        : d.strategy_version_id }),
+      equity,
+      makeEl('span', { cls: 'proposal-when', text: deploymentTime(d.created_at) }),
+    ] })] }),
+    makeEl('p', { cls: 'proposal-source', text: facts.filter(Boolean).join(' · ') }),
+    stop ? makeEl('p', { cls: 'proposal-text deployment-stop',
+      text: `Stopped: ${DEPLOYMENT_STOPS[stop.stop_reason] || stop.stop_reason}` }) : null,
+    stop && stop.demotion ? makeEl('details', { children: [
+      makeEl('summary', { cls: 'proposal-source', text: 'What showed it' }),
+      makeEl('pre', { cls: 'proposal-text deployment-evidence', attrs: { tabindex: '0' },
+        text: JSON.stringify(stop.demotion, null, 2) })] }) : null,
+    sessions,
+  ] });
+
+  let wanted = 0;  // how many sessions were last asked for; 0 also after a failure, so opening it again retries
+  async function load(limit) {
+    wanted = limit;
+    if (limit === SESSIONS_SHOWN) setChildren(sessions, [makeEl('div', { cls: 'empty-state', text: 'Loading sessions…' })]);
+    let rows;
+    try {
+      rows = await api(`/api/research/strategy-deployments/${encodeURIComponent(d.id)}/sessions?limit=${limit}`,
+        {}, { silent: true });
+    } catch (err) {
+      wanted = 0;
+      setChildren(sessions, [makeEl('div', { cls: 'empty-state', text: `Could not load its sessions: ${err.message}` })]);
+      return;
+    }
+    if (!rows.length) {
+      setChildren(sessions, [makeEl('div', { cls: 'empty-state', text: 'No session recorded yet.' })]);
+      return;
+    }
+    equity.textContent = `${deploymentMoney(rows[0].equity)} (${deploymentChange(rows[0].equity, d.initial_capital)})`;
+    const older = rows.length === SESSIONS_SHOWN && limit === SESSIONS_SHOWN
+      ? makeEl('button', { cls: 'btn-secondary deployment-older', attrs: { type: 'button' }, text: 'Show older sessions' }) : null;
+    if (older) older.addEventListener('click', () => { older.disabled = true; load(SESSIONS_MAX); });
+    setChildren(sessions, [deploymentSessions(rows, d.initial_capital), older,
+      rows.length === SESSIONS_MAX ? makeEl('p', { cls: 'hint', text: `Only the newest ${SESSIONS_MAX} sessions are shown.` }) : null]);
+  }
+  item.addEventListener('toggle', () => { if (item.open && !wanted) load(SESSIONS_SHOWN); });
+  item.open = d.running;  // also fires toggle
+  return item;
+}
+
+function deploymentSessions(rows, capital) {
+  const cell = (cls, children) => makeEl('td', { cls, children });
+  const line = (text, cls) => makeEl('div', { text, cls });
+  const body = rows.map((s) => makeEl('tr', { children: [
+    makeEl('th', { cls: 'day', text: s.as_of, attrs: { scope: 'row' } }),
+    makeEl('td', { cls: 'num', text: deploymentMoney(s.equity) }),
+    makeEl('td', { cls: 'num', text: deploymentChange(s.equity, capital) }),
+    cell('', s.positions.length
+      ? s.positions.map((p) => line(`${p.quantity < 0 ? 'short ' : ''}${deploymentQuantity(p.quantity)} ${p.symbol} at ${deploymentPrice(p.close)}`))
+      : [line('none')]),
+    cell('', s.orders.length ? s.orders.flatMap((o) => [
+      line(`${o.quantity < 0 ? 'Sell' : 'Buy'} ${deploymentQuantity(o.quantity)} ${o.symbol}`),
+      line(`close ${deploymentPrice(o.reference_close)}, `
+        + (o.quote_price === null ? 'no live quote'
+          : `quote ${deploymentPrice(o.quote_price)} at ${deploymentTime(o.quote_at)}`), 'deployment-quote'),
+    ]) : [line('none')]),
+    cell('', [s.late ? makeBadge('late', 'proposal-other') : null, ...s.labels.map((l) => line(SESSION_LABELS[l] || l))]),
+  ] }));
+  return makeEl('div', { cls: 'deployment-sessions-wrap', attrs: { tabindex: '0', role: 'region', 'aria-label': 'Sessions' },
+    children: [makeEl('table', { cls: 'deployment-sessions', children: [
+      makeEl('thead', { children: [makeEl('tr', { children: [['Session', ''], ['Equity', 'num'], ['Since start', 'num'],
+        ['Positions', ''], ['Intended orders', ''], ['Notes', '']]
+        .map(([text, cls]) => makeEl('th', { text, cls, attrs: { scope: 'col' } })) })] }),
+      makeEl('tbody', { children: body })] })] });
+}
+
+document.getElementById('deployments-refresh').addEventListener('click', loadDeployments);
 
 // ===========================================================================
 // Resume session on page load — uses HttpOnly cookie via /api/auth/refresh

@@ -52,6 +52,17 @@ well. A dataset that cannot be read back now refuses the session with 500
 instead, so that it is queued again. A session another engine version
 recorded is not run again: that is a trigger of its own.
 
+It then compares the final closes that session ran on with its own
+snapshot's closes of the same days (``_restated``). The snapshots' units
+differ by a split or a dividend since, which scales every earlier close of a
+symbol alike; a close that moved by more than RESTATED_TOLERANCE_BP beyond
+that has been restated by the history API, so the orders already recorded
+rest on a price it no longer gives. The session then waits (409) until
+FALLBACK_LEAD ahead of its deadline, since a later read may give the close
+again, and after that it is refused with 422 and BAR_RESTATED, on which the
+scheduler demotes the deployment too. A provisional close is not a final
+one: replacing it is recorded (below), never a trigger.
+
 Each session records the markets whose calendars judged its date and
 deadline (``markets``), and the scheduler, which cannot read the datasets
 that say where a universe trades, takes the next session from them. Before
@@ -141,6 +152,7 @@ import hashlib
 import json
 import logging
 import math
+import statistics
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
@@ -150,7 +162,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from . import dataset_format, dataset_providers, dataset_store, market_data
-from .research_tasks import NOT_REPRODUCIBLE, RUN_ERROR, TaskError, TaskOutput
+from .research_tasks import BAR_RESTATED, NOT_REPRODUCIBLE, RUN_ERROR, TaskError, TaskOutput
 
 log = logging.getLogger(__name__)
 
@@ -190,7 +202,8 @@ PROVENANCE_SCHEME = "qs-shadow-provenance-v3"
 _PENDING_SCHEMES = frozenset({"qs-shadow-provenance-v2", PROVENANCE_SCHEME})
 PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
 FALLBACK_SOURCE = dataset_providers.YahooQuoteCloses.name  # the quote API's closes (the fallback)
-# How long before a session's deadline a close may come from the quote API.
+# How long before a session's deadline a close may come from the quote API,
+# and a restated one stops waiting for the history API (``_refuse_restated``).
 # The scheduler queues a session refused with 409 again after
 # SHADOW_RETRY_PAUSE_SECONDS (30 minutes by default) and a job runs for at
 # most 900 s, so a session waiting for its bar is tried several times in it.
@@ -209,6 +222,11 @@ REPLAY_TOLERANCE = 1e-9
 # apart; it cannot tell a bar from the next day's on a day the price moved
 # less than this.
 CROSS_CHECK_TOLERANCE_BP = 100.0
+# The most a final close may move from one session's snapshot to the next's,
+# beyond what every close of its symbol moved by, before it counts as
+# restated (``_restated``), in basis points. Of six symbols' year of closes
+# read on 2026-12-14 and again on 2026-12-19, none had moved by 0.1 bp.
+RESTATED_TOLERANCE_BP = 100.0
 VERIFIED, DISAGREE, UNCONFIRMED, PROVISIONAL = "verified", "disagree", "single_source", "provisional"
 
 
@@ -888,18 +906,22 @@ def _same(recorded, replayed) -> bool:
     return math.isclose(recorded, replayed, rel_tol=REPLAY_TOLERANCE, abs_tol=REPLAY_TOLERANCE)
 
 
-def _replay(compiled, allow_short: bool, period: str, initial_capital: float, previous: dict) -> None:
+def _replay(compiled, allow_short: bool, period: str, initial_capital: float,
+            previous: dict) -> dict[str, dict[str, float]] | None:
     """Run the deployment's last session again from what it recorded
     (``previous``: ``_book`` with ``_recorded``), refusing with 422 and
     NOT_REPRODUCIBLE if that does not give the prices, the book and the
-    orders it recorded (module docstring)."""
+    orders it recorded (module docstring). Returns the final closes it ran
+    on, {symbol: {day: close}}: its prices but those from the quote API, its
+    own or carried. None for a session another engine version recorded, which
+    is not run again."""
     from ..config import DATASET_ROOT
     from . import event_simulator
     from .research_tasks import _aligned_strategy_panel
 
     recorded, as_of = previous["recorded"], dt.date.fromisoformat(previous["as_of"])
     if recorded["engine_version"] != event_simulator.ENGINE_VERSION:
-        return  # the scheduler demotes for that itself (shadow_scheduler._engine_mismatch)
+        return None  # the scheduler demotes for that itself (shadow_scheduler._engine_mismatch)
     store = dataset_store.DatasetStore(DATASET_ROOT)
     try:
         sources = [(dataset_id, store.get(dataset_id)) for dataset_id in recorded["dataset_ids"]]
@@ -932,6 +954,57 @@ def _replay(compiled, allow_short: bool, period: str, initial_capital: float, pr
     if differs is not None:
         raise TaskError(422, f"The deployment's last session, of {as_of.isoformat()}, is not reproduced by what it "
                              f"recorded ({differs}), so its book is not continued", NOT_REPRODUCIBLE)
+    provisional = {(t, previous["as_of"]) for t in quoted} | {(c["symbol"], c["as_of"])
+                                                             for c in provenance.get("carried", [])}
+    return {t: {day: close for day, close in zip(panel.date_strings(), closes[t]) if (t, day) not in provisional}
+            for t in tickers}
+
+
+def _restated(final: dict[str, dict[str, float]], dates: list[str],
+              closes: dict[str, list[float]]) -> tuple[str, str, float, float] | None:
+    """The close of ``final`` (``_replay``: the final closes the last session
+    ran on) that this session's prices (``closes`` on ``dates``) restate the
+    most, if by more than RESTATED_TOLERANCE_BP: (symbol, day, the close it
+    would have in this session's units, the close it has now).
+
+    A split, or a dividend in the total-return series, scales every close
+    before it alike, so a symbol's change of units is the median of its
+    closes' ratios, and what one close differs from it by is a restatement.
+    The low median is one of the ratios: between two halves of the days, the
+    mean of the middle two would put half of the difference on each. A day
+    only one of the two sessions has is not compared (a bar gone from the
+    history is a gap: BAR_GAPS)."""
+    most = None
+    for ticker, earlier in final.items():
+        now = {day: close for day, close in zip(dates, closes[ticker]) if day in earlier}
+        if not now:
+            continue
+        units = statistics.median_low(close / earlier[day] for day, close in now.items())
+        for day, close in now.items():
+            expected = earlier[day] * units
+            moved = _diff_bp(close, expected)
+            if moved > RESTATED_TOLERANCE_BP and (most is None or moved > _diff_bp(most[3], most[2])):
+                most = ticker, day, expected, close
+    return most
+
+
+def _refuse_restated(final: dict[str, dict[str, float]], dates: list[str], closes: dict[str, list[float]],
+                     deadline: dt.datetime, now: dt.datetime) -> None:
+    """Refuse a session whose prices restate a final close the last session
+    ran on (``_restated``): with 409 until FALLBACK_LEAD ahead of its
+    ``deadline``, so that it is queued again and a passing error of the
+    history API demotes nothing; then with 422 and BAR_RESTATED."""
+    restated = _restated(final, dates, closes)
+    if restated is None:
+        return
+    ticker, day, expected, found = restated
+    why = (f"The history API has restated the close of {ticker} on {day}, which the deployment's last session ran "
+           f"on, by {_diff_bp(found, expected):.1f} bp, more than {RESTATED_TOLERANCE_BP:g} (from {expected:.6g} to "
+           f"{found:.6g} in today's units)")
+    opens = deadline - FALLBACK_LEAD
+    if now < opens:
+        raise TaskError(409, f"{why}; if it still does at {opens.isoformat()}, the deployment is demoted")
+    raise TaskError(422, why, BAR_RESTATED)
 
 
 def shadow_session(params: dict, prepared: dict) -> TaskOutput:
@@ -960,8 +1033,8 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         as_of = req.as_of
     # The provisional closes the last session leaves (_pending): this session replaces or carries each.
     pending = (previous.get("pending") or []) if previous is not None else []
-    if previous is not None:
-        _replay(compiled, spec.allow_short, prepared["period"], float(prepared["initial_capital"]), previous)
+    final = None if previous is None else _replay(compiled, spec.allow_short, prepared["period"],
+                                                  float(prepared["initial_capital"]), previous)
     with market_data.session(None, until=as_of) as data:
         try:
             raw = _read(data, tickers, prepared["period"])
@@ -997,9 +1070,11 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         dates = panel.date_strings()
         if dates[-1] != as_of.isoformat():
             raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
+        closes = _closes_of(panel, tickers)
+        if final is not None:
+            _refuse_restated(final, dates, closes, deadline, market_data.utcnow())
         # The panel's last session is as_of (just checked), so these are the closes of as_of.
-        provenance = _cross_check(data, tickers, instruments, as_of,
-                                  {t: float(panel.close[t].to_numpy(dtype=float)[-1]) for t in tickers}, fallbacks)
+        provenance = _cross_check(data, tickers, instruments, as_of, {t: closes[t][-1] for t in tickers}, fallbacks)
         provenance["carried"] = carried
         # The history API's closes of each day whose provisional close is replaced, as its datasets hold them.
         confirmed = {day: _closes_on(data.datasets_used(), dt.date.fromisoformat(day))
@@ -1009,7 +1084,6 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         # Registered with the session's own (dataset_registry.record_market_data), so a recorded session
         # accounts for every read it made. A refused one registers none (research_jobs.complete).
         record["snapshots"] = [*probe, *record["snapshots"]]
-    closes = _closes_of(panel, tickers)
     start_state = None
     if previous is not None:
         before = dates[-2]

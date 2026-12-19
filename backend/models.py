@@ -695,8 +695,9 @@ class ResearchJob(Base):
     error_status = Column(Integer, nullable=True)   # HTTP-style status of a failure
     error_detail = Column(Text, nullable=True)      # user-safe message, never a traceback
     # What a failure's status does not say: run_error, a shadow session's
-    # spec that cannot run as asked (migration 0029), or not_reproducible,
-    # the session before it not reproduced by its record (0031; failed jobs only).
+    # spec that cannot run as asked (migration 0029), not_reproducible, the
+    # session before it not reproduced by its record (0031), or bar_restated,
+    # a final close that session ran on restated since (0032; failed jobs only).
     error_code = Column(String(32), nullable=True)
     # The pipeline the job was queued in (its budget paid for it), the step
     # of that pipeline it runs, the caller's idempotency key, and the sha256

@@ -194,6 +194,12 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
       - So a release that changes how prices are read or a spec is run, without changing `ENGINE_VERSION`, demotes every deployment that has recorded a session. Treat such a change as an engine change.
       - A dataset that cannot be read back does not demote at once: the session is refused with `500` and queued again, and counts as missed after its deadline.
       - A session recorded on another engine version is not run again; `engine_mismatch` names that.
+    - **A final close restated (`bar_restated`):** Yahoo's history API moved a close that the last session ran on by more than 100 bp (`RESTATED_TOLERANCE_BP`).
+      - What every earlier close of the symbol moved by does not count: a split scales them alike, and so does a dividend in the total-return series.
+      - A split or a dividend that Yahoo adds late, for a day the last session's prices already held, moves only the closes before it. So it counts, if it moves them by more than 100 bp.
+      - The next session finds it, in its own snapshot. It waits (`409`) until two hours before its deadline (`FALLBACK_LEAD`), because a later read may give the close again. After that the deployment is demoted.
+      - A provisional close replaced by the history API's is recorded, and never demotes. A close that is gone is a gap, not a restatement.
+      - Each session is compared with the one before it, so a close that moves by less than that at each session is not found.
     - **Its equity used up (`equity_exhausted`):** a session measured it at zero or below.
     - **A declared risk limit passed (`risk_breach`):** the deployment is held to its version's `risk_limits`, measured as validation measures the backtest.
       - `max_drawdown_bps`: a session's fall from the highest equity so far, the initial capital included.

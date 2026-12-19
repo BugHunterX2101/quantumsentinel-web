@@ -37,28 +37,40 @@ loop: at most one queued or running per running deployment.
 Before it queues anything, it demotes a running deployment that a trigger of
 design review decision 7 holds for: stopped, with the trigger as its stop
 reason and what showed it (strategy_deployments.demote), and audited. For
-now (R7-4a) the trigger is a run error: a shadow job refused because the
-version cannot run as asked (research_tasks.RUN_ERROR).
+now (R7-4a) the triggers are:
 
-Misses are not stored here: a session is missed when its row is late, or
-when the calendars say it existed and no row came by its deadline (R7-4).
+* a run error: a shadow job refused because the version cannot run as asked
+  (research_tasks.RUN_ERROR), at once;
+* MISSES_TO_DEMOTE missed sessions in a row (``_missed``).
+
+A miss is not stored: it is read from the rows and the calendars on each
+tick. A session is missed when its row is late, or when no row came by its
+deadline, whatever the reason: the provider had no close, the API or the
+runtime was down, or the session was refused. A day some calendar cannot
+answer counts too, once its deadline has passed: the chain has stopped
+there, and a feed outage is never taken for a holiday. A deployment with no
+session recorded has none counted, since nothing here says where it trades.
 """
 from __future__ import annotations
 
 import datetime as dt
 import logging
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session, aliased
 
 from .. import models
 from ..config import SHADOW_RETRY_PAUSE_SECONDS
-from . import market_calendars, market_data, research_jobs, security_service, shadow_runs, strategy_deployments
+from . import (market_calendars, market_data, research_jobs, security_service, shadow_runs, strategy_approvals,
+               strategy_deployments)
 from .research_tasks import RUN_ERROR
 
 log = logging.getLogger(__name__)
 
 RETRY_PAUSE = dt.timedelta(seconds=SHADOW_RETRY_PAUSE_SECONDS)
+MISSED_SESSIONS = "missed_sessions"  # a stop_reason (strategy_deployments.DEMOTIONS)
+MISSES_TO_DEMOTE = 2
 
 
 def next_session(markets: list[str], after: dt.date) -> dt.date | None:
@@ -132,20 +144,101 @@ def _utc_iso(when: dt.datetime | None) -> str | None:
     return when.astimezone(dt.timezone.utc).isoformat()
 
 
-def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.StrategyDeployment | None:
-    """Demote the deployment, and audit it, if its jobs show a trigger of
-    decision 7: for now (R7-4a) a run error, a session refused because the
-    version cannot run as asked (research_tasks.RUN_ERROR), which no retry
-    changes. The stop row, or None if no trigger holds or the deployment no
-    longer runs."""
-    failed = next((j for j in _jobs(db, user_id, deployment_id)
-                   if j.status == research_jobs.FAILED and j.error_code == RUN_ERROR), None)
-    if failed is None:
+def _due_by(markets: list[str], day: dt.date) -> tuple[dt.datetime, list[str]] | None:
+    """When the session ``day`` was due in ``markets``, and those whose
+    calendar cannot answer for it or for the session that fills it; None if
+    the markets share no session that day. The deadline is the earliest
+    close of the fill session, as the runtime's is (shadow_runs._deadline_of).
+    A market that cannot answer has the end of the next weekday, in its time
+    zone, in place of that close. Such a market trades on weekdays only, so
+    a weekend day it cannot answer is no session."""
+    calendars = [market_calendars.calendar(market) for market in markets]
+    statuses = {c.status(day) for c in calendars}
+    if market_calendars.Status.CLOSED in statuses or (
+            market_calendars.Status.UNKNOWN in statuses and day.weekday() >= 5):
         return None
-    demotion = {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
-                "error_status": failed.error_status, "error_detail": failed.error_detail,
-                "failed_at": _utc_iso(failed.finished_at)}
-    row = strategy_deployments.demote(db, deployment_id, RUN_ERROR, demotion)
+    after = day + dt.timedelta(days=1)
+    while after.weekday() >= 5:
+        after += dt.timedelta(days=1)
+    closes, unanswered = [], []
+    for calendar in calendars:
+        window = calendar.run_window(day)
+        if window is None:
+            unanswered.append(calendar.market)
+            closes.append(dt.datetime.combine(after + dt.timedelta(days=1), dt.time(0), ZoneInfo(calendar.timezone)))
+        else:
+            closes.append(window[1])
+    return min(closes), unanswered
+
+
+def _missed(db: Session, deployment_id: str, now: dt.datetime) -> list[dict]:
+    """The deployment's latest misses in a row, in date order, if there are
+    MISSES_TO_DEMOTE of them (else none): its last sessions recorded late,
+    then each session since with no row by its deadline. Each is {as_of,
+    deadline_at, recorded_at (None: no row), unanswered (the markets whose
+    calendar could not answer for it)}. Columns are read, not rows, so a
+    second call sees what another transaction has committed since."""
+    s = models.ShadowSession
+    rows = db.execute(select(s.as_of, s.late, s.deadline_at, s.created_at, s.markets)
+                      .where(s.deployment_id == deployment_id)
+                      .order_by(s.seq.desc()).limit(MISSES_TO_DEMOTE)).all()
+    if not rows:
+        return []
+    missed = []
+    for row in rows:
+        if not row.late:
+            break
+        missed.insert(0, {"as_of": row.as_of.isoformat(), "deadline_at": _utc_iso(row.deadline_at),
+                          "recorded_at": _utc_iso(row.created_at), "unanswered": []})
+    day, markets = rows[0].as_of, list(rows[0].markets)
+    while len(missed) < MISSES_TO_DEMOTE and day < now.date():
+        day += dt.timedelta(days=1)
+        due_by = _due_by(markets, day)
+        if due_by is None:
+            continue
+        deadline, unanswered = due_by
+        if now <= deadline:
+            break
+        missed.append({"as_of": day.isoformat(), "deadline_at": _utc_iso(deadline), "recorded_at": None,
+                       "unanswered": unanswered})
+    return missed if len(missed) >= MISSES_TO_DEMOTE else []
+
+
+def _trigger(db: Session, deployment_id: str, user_id: str) -> tuple[str, dict] | None:
+    """The trigger of decision 7 that holds for the deployment, and what
+    shows it: (stop reason, demotion); None if none does. The misses are
+    read again under the version's lock, which the runtime holds while it
+    records a session, so one recorded on time meanwhile is not missed."""
+    jobs = _jobs(db, user_id, deployment_id)
+    failed = next((j for j in jobs if j.status == research_jobs.FAILED and j.error_code == RUN_ERROR), None)
+    if failed is not None:
+        return RUN_ERROR, {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
+                           "error_status": failed.error_status, "error_detail": failed.error_detail,
+                           "failed_at": _utc_iso(failed.finished_at)}
+    now = market_data.utcnow()
+    if not _missed(db, deployment_id, now):
+        return None
+    strategy_approvals.lock(db, user_id, db.get(models.StrategyDeployment, deployment_id).strategy_version_id)
+    missed = _missed(db, deployment_id, now)
+    if not missed:
+        return None
+    for miss in missed:  # why, while a job that says so is kept (research_jobs.purge_finished)
+        last = next((j for j in jobs if (j.params_json or {}).get("as_of") == miss["as_of"]), None)
+        miss["job"] = None if last is None else {"job_id": last.id, "status": last.status,
+                                                 "error_status": last.error_status, "error_detail": last.error_detail}
+    return MISSED_SESSIONS, {"missed": missed, "checked_at": _utc_iso(now)}
+
+
+def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.StrategyDeployment | None:
+    """Demote the deployment, and audit it, if a trigger of decision 7 holds
+    for it (``_trigger``). The stop row, or None if none does or the
+    deployment no longer runs."""
+    trigger = _trigger(db, deployment_id, user_id)
+    if trigger is None:
+        db.rollback()  # releases the version's lock, if it was taken
+        return None
+    reason, demotion = trigger
+    row = strategy_deployments.demote(db, deployment_id, reason, demotion)
     if row is None:
         db.rollback()
         return None
@@ -154,8 +247,9 @@ def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.Strat
         db, user_id, strategy_deployments.AUDIT_DEMOTED, "strategy_version", row.strategy_version_id,
         {"deployment_id": deployment_id, "stop_id": row.id, "seq": row.seq, "stop_reason": row.stop_reason,
          "demotion": demotion})
-    log.warning("shadow scheduler: deployment %s demoted (%s): job %s: %s", deployment_id, row.stop_reason,
-                failed.id, failed.error_detail)
+    log.warning("shadow scheduler: deployment %s demoted (%s): %s", deployment_id, reason,
+                demotion["error_detail"] if reason == RUN_ERROR
+                else "missed " + ", ".join(m["as_of"] for m in demotion["missed"]))
     return row
 
 

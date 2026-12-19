@@ -187,7 +187,12 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Stopping is a new row.**
   - `strategy_deployments` is append-only: rows alternate started and stopped, and the last one is the stop flag, read under the version's lock.
   - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
-  - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the trigger is a run error: a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers). The stop names the trigger (`run_error`), keeps what showed it in `demotion`, and is a signed `STRATEGY_DEPLOYMENT_DEMOTED` event. Only a new start runs the version again.
+  - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the triggers are:
+    - **A run error (`run_error`), at once:** a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers).
+    - **Two missed sessions in a row (`missed_sessions`):** a session is missed when it was recorded late, or when its deadline passed with no row, whatever the reason (no close from either API, a refusal, or the API or the runtime down). So a host switched off for two sessions comes back to a demoted deployment.
+      - A day a calendar cannot answer counts as well, at the end of the next weekday in that market: XBOM records no holidays for 2027 yet, so a deployment trading in India is demoted on 2027-01-04 unless a reviewed 2027 calendar is added first (`market_calendars.REVIEWED_YEARS`).
+      - A deployment that has not recorded its first session has none counted.
+  - The stop names the trigger, keeps what showed it in `demotion` (for misses: each session, its deadline, when it was recorded if it was, and the last job's error while that job is kept), and is a signed `STRATEGY_DEPLOYMENT_DEMOTED` event. Only a new start runs the version again.
   - Each row is a signed audit event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`, or `STRATEGY_DEPLOYMENT_DEMOTED` for a demotion). A start's event names the approval and both signed manifests it binds.
 - **Canary eligibility is recorded.**
   - Each start records `canary_eligible` and the reasons it could not be: shorting, over 5% in one asset or over 1× gross as the spec declares them, or a validation on datasets snapshotted before the bar checks.
@@ -225,8 +230,8 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **Ticks.** Every API process ticks it each `SHADOW_SCHEDULE_INTERVAL_SECONDS`; an advisory lock lets one of them queue at a time.
   - **Reads only the database**, as the app role. No endpoint queues a session.
   - **What it queues.** For each running deployment with a recorded period and capital and no shadow job queued or running, it queues either the first session (undated) or the session after the last one recorded. That is the first day after it that is a session of every market the last session recorded, once its bar is final in each.
-  - **Catching up.** A session past its deadline is still queued and recorded late, so missed sessions are caught up in date order, one at a time.
-  - **Retries.** A session refused with `422` is never queued again. One refused otherwise, or cancelled, is queued again `SHADOW_RETRY_PAUSE_SECONDS` later.
+  - **Catching up.** A session past its deadline is still queued and recorded late, so one missed session is caught up before the next, if it can still run. Two in a row demote the deployment instead.
+  - **Retries.** A session refused with `422` is never queued again. Nothing after it is recorded either, so the deployment is demoted at the next session's deadline. One refused otherwise, or cancelled, is queued again `SHADOW_RETRY_PAUSE_SECONDS` later.
   - **Unreviewed years.** A day some calendar cannot answer stops the chain there, and every tick logs it.
   - **Job slots.** Shadow jobs are outside `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` and do not count toward it: the owner's research can neither hold a session back past its deadline nor lose a slot to one. They are bounded by the scheduler instead, at most one queued or running per running deployment, and only a person starts a deployment.
   - **Where no runtime runs** (the development Compose file, the embedded worker), set `SHADOW_SCHEDULER_ENABLED=false`.
@@ -270,7 +275,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
     - A symbol left out two sessions running is covered too: the second session carries the first day's close and takes its own from the quote API.
     - A session that carries one lists it in `carried` (the day, the quote API's close and its dataset, the anchor, the close as spliced) and is labelled `provisional_carried`, and `bar_gaps` for the gap in the history.
     - The runtime reads each carried close back from its dataset before recording the session, and refuses a carried close that a dataset the session read does hold: a published close is replaced, never carried.
-    - A session that got no close from either API has nothing to carry. It is missed (design decision 7), and the deployment waits.
+    - A session that got no close from either API has nothing to carry. It is missed (design decision 7): the deployment waits, and is demoted if the next one is missed too.
   - A row Yahoo serves with no close can still carry a dividend going ex that day, which adjusts every earlier close. So a provider snapshot keeps the corporate actions of every completed row, with a close or not.
 - **Late by the database's clock.**
   - The deadline is the earliest close of the next session across the universe's markets, which each session records (`markets`).

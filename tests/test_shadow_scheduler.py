@@ -62,6 +62,19 @@ def run_queued(db):
     return job.params_json["as_of"], finish(db, job.id)
 
 
+def restamp(db, as_of, written, /, **columns):
+    """The session ``as_of`` as if written at ``written``: the database stamps
+    its own clock, years past every deadline here. ``columns`` change too."""
+    db.rollback()
+    db.execute(text("SET LOCAL session_replication_role = replica"))  # past the append-only triggers
+    changes = "".join(f", {name} = :{name}" for name in columns)
+    deadline = ":deadline_at" if "deadline_at" in columns else "deadline_at"
+    changed = db.execute(text(f"UPDATE shadow_sessions SET created_at = :written, late = :written > {deadline}"
+                              f"{changes} WHERE as_of = :session"), {"written": written, "session": as_of, **columns})
+    assert changed.rowcount == 1
+    db.commit()
+
+
 def test_the_scheduler_runs_a_deployments_sessions_in_date_order_catching_up_missed_ones(
         client, db, longer_market, monkeypatch):
     _, deployment = deployed(client, db, monkeypatch)
@@ -74,27 +87,33 @@ def test_the_scheduler_runs_a_deployments_sessions_in_date_order_catching_up_mis
     assert tick(db) == 0  # one job at a time
     as_of, done = run_queued(db)
     assert (as_of, done["status"], done["result"]["as_of"]) == (None, "succeeded", "2024-03-22"), done
+    restamp(db, "2024-03-22", market_data.utcnow())
     # Monday's bar is final at midnight in New York, not before.
     assert tick(db) == 0 and active(db) == []
 
-    # Thursday 05:00 UTC: Monday's to Wednesday's sessions were missed; they run in order.
-    at(monkeypatch, 2024, 3, 28, 5)
+    # Wednesday 05:00 UTC: Monday's session was missed (it was due at Tuesday's close); it runs
+    # first, late, then Tuesday's. On Thursday, Wednesday's.
     ran = []
-    while tick(db):
-        as_of, done = run_queued(db)
-        assert done["status"] == "succeeded", done
-        ran.append(as_of)
-    assert ran == ["2024-03-25", "2024-03-26", "2024-03-27"]
+    for day in (27, 28):
+        at(monkeypatch, 2024, 3, day, 5)
+        while tick(db):
+            as_of, done = run_queued(db)
+            assert done["status"] == "succeeded", done
+            restamp(db, as_of, market_data.utcnow())
+            ran.append((day, as_of, sessions(db)[-1].late))
+    assert ran == [(27, "2024-03-25", True), (27, "2024-03-26", False), (28, "2024-03-27", False)]
 
     # Tuesday 2024-04-02 05:00 UTC: Thursday's, then Easter Monday's (Good Friday is no NYSE session),
     at(monkeypatch, 2024, 4, 2, 5)
     assert tick(db) == 1
     assert run_queued(db)[1]["result"]["as_of"] == "2024-03-28"
+    restamp(db, "2024-03-28", market_data.utcnow())
     assert tick(db) == 1
     as_of, done = run_queued(db)
     # whose prices hold a bar on Good Friday: refused for good, and never queued again.
     assert as_of == "2024-04-01"
     refused(done, 422, "The prices hold a bar on 2024-03-29")
+    job_id, detail = done["job_id"], done["error"]["detail"]
     later = research_jobs.utcnow() + 2 * shadow_scheduler.RETRY_PAUSE
     monkeypatch.setattr(research_jobs, "utcnow", lambda: later)
     assert tick(db) == 0 and active(db) == []
@@ -102,6 +121,21 @@ def test_the_scheduler_runs_a_deployments_sessions_in_date_order_catching_up_mis
             for s in sessions(db)] == [
         (1, "2024-03-22", None), (2, "2024-03-25", "2024-03-22"), (3, "2024-03-26", "2024-03-25"),
         (4, "2024-03-27", "2024-03-26"), (5, "2024-03-28", "2024-03-27")]
+
+    # Thursday's was late (due at Easter Monday's close). Once Easter Monday's is past its own
+    # deadline, Tuesday's close, two in a row are missed: demoted, with why each was.
+    at(monkeypatch, 2024, 4, 2, 20)
+    assert tick(db) == 0 and len(rows(db)) == 1
+    at(monkeypatch, 2024, 4, 2, 20, 0, 1)
+    assert tick(db) == 0
+    [_, stopped] = rows(db)
+    assert stopped.stop_reason == "missed_sessions"
+    [thursday, monday] = stopped.demotion["missed"]
+    assert (thursday["as_of"], thursday["deadline_at"], thursday["recorded_at"], thursday["job"]["status"]) == (
+        "2024-03-28", "2024-04-01T20:00:00+00:00", "2024-04-02T05:00:00+00:00", "succeeded")
+    assert monday == {"as_of": "2024-04-01", "deadline_at": "2024-04-02T20:00:00+00:00", "recorded_at": None,
+                      "unanswered": [], "job": {"job_id": job_id, "status": "failed", "error_status": 422,
+                                                "error_detail": detail}}
 
 
 def test_a_session_refused_for_now_is_queued_again_after_a_pause(client, db, market, monkeypatch):
@@ -284,6 +318,124 @@ def test_one_api_process_schedules_at_a_time(client, db, Session, market, monkey
 
 
 # --------------------------------------------------------------------------
+# Demotion (R7-4a): two missed sessions in a row
+# --------------------------------------------------------------------------
+
+def test_two_sessions_with_no_row_by_their_deadlines_demote_the_deployment(client, db, longer_market, monkeypatch):
+    """Nothing ran them (the runtime was down). One miss is caught up; the
+    second in a row stops the deployment, whatever waits in the queue."""
+    user, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    at(monkeypatch, 2024, 3, 25, 6)
+    assert tick(db) == 1
+    assert run_queued(db)[1]["status"] == "succeeded"
+    restamp(db, "2024-03-22", market_data.utcnow())
+    # Tuesday's close, the deadline of Monday's session, has passed: one miss, queued all the same.
+    at(monkeypatch, 2024, 3, 27, 19, 59)
+    assert tick(db) == 1
+    [waiting] = active(db)
+    assert waiting.params_json["as_of"] == "2024-03-25"
+    at(monkeypatch, 2024, 3, 27, 20, 0, 1)
+    assert tick(db) == 0
+    [begun, stopped] = rows(db)
+    assert (begun.id, stopped.action, stopped.stop_reason) == (deployment["id"], "stopped", "missed_sessions")
+    assert stopped.demotion == {"checked_at": "2024-03-27T20:00:01+00:00", "missed": [
+        {"as_of": "2024-03-25", "deadline_at": "2024-03-26T20:00:00+00:00", "recorded_at": None, "unanswered": [],
+         "job": {"job_id": waiting.id, "status": "queued", "error_status": None, "error_detail": None}},
+        {"as_of": "2024-03-26", "deadline_at": "2024-03-27T20:00:00+00:00", "recorded_at": None, "unanswered": [],
+         "job": None}]}
+    [_, (action, resource, details)] = audits(db, user)
+    assert (action, resource) == (strategy_deployments.AUDIT_DEMOTED, deployment["strategy_version_id"])
+    assert details == {"deployment_id": deployment["id"], "stop_id": stopped.id, "seq": 2,
+                       "stop_reason": "missed_sessions", "demotion": stopped.demotion}
+    assert security_service.verify_audit_chain(db)
+    # The session still queued records nothing: its deployment has stopped.
+    refused(run_queued(db)[1], 422, "has been stopped")
+    assert [s.as_of.isoformat() for s in sessions(db)] == ["2024-03-22"]
+    # A person starts the version again: the new deployment has missed nothing.
+    again = start(client, user, deployment["approval_id"])
+    assert again.status_code == 201, again.text
+    assert tick(db) == 1
+    assert [j.params_json for j in active(db)] == [{"deployment_id": again.json()["id"], "as_of": None}]
+
+
+@pytest.mark.parametrize("late,missed,missed_after_the_next_deadline", [
+    ((False, True), [], ["2024-03-26", "2024-03-27"]), ((True, False), [], []),
+    ((True, True), ["2024-03-25", "2024-03-26"], ["2024-03-25", "2024-03-26"]),
+], ids=["the-last-one", "the-one-before", "both"])
+def test_two_sessions_recorded_late_in_a_row_are_missed(
+        client, db, longer_market, monkeypatch, late, missed, missed_after_the_next_deadline):
+    """Wednesday's session has no row: it is missed too once Thursday has closed."""
+    _, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    due = {"2024-03-25": dt.datetime(2024, 3, 26, 20, tzinfo=UTC),
+           "2024-03-26": dt.datetime(2024, 3, 27, 20, tzinfo=UTC)}
+    for (as_of, deadline), was_late in zip(due.items(), late):
+        assert run(db, deployment["id"], as_of)["status"] == "succeeded"
+        restamp(db, as_of, deadline + dt.timedelta(seconds=1 if was_late else 0))
+    for now, expected in ((dt.datetime(2024, 3, 28, 20, tzinfo=UTC), missed),
+                          (dt.datetime(2024, 3, 28, 20, 0, 1, tzinfo=UTC), missed_after_the_next_deadline)):
+        assert [m["as_of"] for m in shadow_scheduler._missed(db, deployment["id"], now)] == expected
+
+
+def test_a_session_recorded_on_time_as_the_scheduler_takes_the_lock_is_not_missed(
+        client, db, Session, longer_market, monkeypatch):
+    """The runtime records a session under the version's lock. One it
+    commits on time, while the scheduler waits for that lock, counts."""
+    _, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    for as_of in ("2024-03-25", "2024-03-26"):
+        assert run(db, deployment["id"], as_of)["status"] == "succeeded"
+    at(monkeypatch, 2024, 3, 28, 5)
+    assert len(shadow_scheduler._missed(db, deployment["id"], market_data.utcnow())) == 2
+    lock = shadow_scheduler.strategy_approvals.lock
+
+    def recorded_meanwhile(session, user_id, version_id):
+        with Session() as runtime:
+            restamp(runtime, "2024-03-26", dt.datetime(2024, 3, 27, 19, tzinfo=UTC))
+        lock(session, user_id, version_id)
+
+    with monkeypatch.context() as m:
+        m.setattr(shadow_scheduler.strategy_approvals, "lock", recorded_meanwhile)
+        assert shadow_scheduler._trigger(db, deployment["id"], rows(db)[0].user_id) is None
+    assert len(rows(db)) == 1
+
+
+def test_a_deployment_past_the_end_of_its_calendar_is_demoted(client, db, longer_market, monkeypatch):
+    """No reviewed NSE calendar covers 2027 yet. The last session of 2026
+    fills on a day no calendar knows, so it cannot run, nor can any after
+    it: each is missed at the end of the next weekday in Mumbai."""
+    _, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
+    restamp(db, "2024-03-25", dt.datetime(2026, 12, 31, 1, tzinfo=UTC), as_of=dt.date(2026, 12, 30),
+            deadline_at=dt.datetime(2026, 12, 31, 10, tzinfo=UTC), markets='["INDIA"]')
+    at(monkeypatch, 2027, 1, 4, 18, 30)
+    assert tick(db) == 0 and len(rows(db)) == 1
+    at(monkeypatch, 2027, 1, 4, 18, 30, 1)
+    assert tick(db) == 0
+    [_, stopped] = rows(db)
+    assert [(m["as_of"], m["deadline_at"], m["unanswered"]) for m in stopped.demotion["missed"]] == [
+        ("2026-12-31", "2027-01-01T18:30:00+00:00", ["INDIA"]), ("2027-01-01", "2027-01-04T18:30:00+00:00", ["INDIA"])]
+
+
+def test_when_a_session_is_due():
+    day, when = dt.date, lambda *args: dt.datetime(*args, tzinfo=UTC)
+    # The earliest close of the session that fills it: New York's on Easter Monday, XETRA being closed.
+    assert shadow_scheduler._due_by(["US", "XETRA"], day(2024, 3, 28)) == (when(2024, 4, 1, 20), [])
+    for markets, as_of in ((["US"], day(2024, 3, 28)), (["US", "XETRA"], day(2024, 4, 2)),
+                           (["CRYPTO"], day(2024, 3, 30))):
+        assert shadow_scheduler._due_by(markets, as_of) == (shadow_runs._deadline_of(markets, as_of), [])
+    # A day one of the markets is closed is no session, whatever the others say.
+    assert shadow_scheduler._due_by(["US", "XETRA"], day(2024, 4, 1)) is None
+    assert shadow_scheduler._due_by(["INDIA", "US"], day(2027, 1, 1)) is None
+    # No calendar covers Mumbai in 2027: a weekday counts, due by the end of the next one; a weekend day does not.
+    assert shadow_scheduler._due_by(["INDIA"], day(2027, 1, 1)) == (when(2027, 1, 4, 18, 30), ["INDIA"])
+    assert shadow_scheduler._due_by(["INDIA"], day(2027, 1, 2)) is None
+    assert shadow_scheduler._due_by(["INDIA", "US"], day(2027, 1, 4)) == (when(2027, 1, 5, 18, 30), ["INDIA"])
+
+
+# --------------------------------------------------------------------------
 # Demotion (R7-4a): a run error stops the deployment at once
 # --------------------------------------------------------------------------
 
@@ -334,6 +486,22 @@ def test_a_session_the_version_cannot_run_demotes_its_deployment_at_once(client,
     assert again.status_code == 201, again.text
     assert tick(db) == 1
     assert [j.params_json for j in active(db)] == [{"deployment_id": again.json()["id"], "as_of": None}]
+
+
+def test_the_stop_names_a_run_error_over_the_misses_it_caused(client, db, longer_market, monkeypatch):
+    """No API process ticked for days after the version stopped running, so
+    both triggers hold at the first tick. The run error is the cause."""
+    _, deployment = deployed(client, db, monkeypatch)
+    monkeypatch.setattr(dataset_providers, "_yahoo_fetch", windowed(longer_market))
+    assert run(db, deployment["id"], "2024-03-25")["status"] == "succeeded"
+    restamp(db, "2024-03-25", dt.datetime(2024, 3, 26, 5, tzinfo=UTC))
+    monkeypatch.setattr(shadow_runs, "REFUSED_FAMILIES", frozenset({"EQUITY_EOD"}))
+    assert run(db, deployment["id"], "2024-03-26")["error"]["code"] == RUN_ERROR
+    at(monkeypatch, 2024, 3, 29, 5)
+    assert [m["as_of"] for m in shadow_scheduler._missed(db, deployment["id"], market_data.utcnow())] == [
+        "2024-03-26", "2024-03-27"]
+    assert tick(db) == 0
+    assert [r.stop_reason for r in rows(db)] == [None, RUN_ERROR]
 
 
 def test_a_symbol_trading_where_no_calendar_covers_demotes_its_deployment(client, db, market, monkeypatch):

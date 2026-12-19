@@ -127,6 +127,22 @@ def test_a_restatement_the_history_api_takes_back_demotes_nothing(client, db, ma
     assert [s.as_of.isoformat() for s in sessions(db)] == [T, FILL]
 
 
+@pytest.mark.parametrize("gone_from", [T, FILL], ids=["a-bar-that-came-back", "a-bar-that-went"])
+def test_a_bar_only_one_of_two_sessions_has_is_a_gap_and_no_restatement(
+        client, db, market, monkeypatch, tmp_path, gone_from):
+    """Its day leaves every symbol's prices (historical_data.aligned_panel).
+    Were the close before it carried over the day instead, the day's move,
+    more than the tolerance, would read as a restatement."""
+    day, before = "2024-03-18", "2024-03-15"
+    assert shadow_runs._diff_bp(close_of("BBB", day), close_of("BBB", before)) > shadow_runs.RESTATED_TOLERANCE_BP
+    _, deployment = deployed(client, db, monkeypatch)
+    for as_of, now in ((T, at(FILL, 12)), (FILL, at(NEXT, 19))):
+        serve(monkeypatch, tmp_path, as_of, now, rowless={day: "BBB"} if as_of == gone_from else None)
+        view = run(db, deployment["id"], as_of)
+        assert view["status"] == "succeeded", view
+        assert ("bar_gaps" in view["result"]["labels"]) == (as_of == gone_from)
+
+
 def test_a_downgrade_clears_the_code_its_check_would_refuse(make_engine):
     from alembic import command
 

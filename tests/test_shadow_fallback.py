@@ -13,6 +13,7 @@ LSE and XETRA stocks the morning after), and fakes the quote API's answer
 """
 import copy
 import datetime as dt
+import types
 
 import numpy as np
 import pandas as pd
@@ -20,8 +21,9 @@ import pytest
 from sqlalchemy import select
 
 from backend import models
-from backend.services import live_quotes, shadow_runs, strategy_spec
+from backend.services import live_quotes, market_data, research_tasks, shadow_runs, strategy_spec
 from backend.services.live_quotes import SessionQuote
+from backend.services.research_tasks import TaskError
 from market_helpers import fake_market
 from test_shadow_runs import deployed, orders, quotes, refused, run, sessions  # noqa: F401
 from test_strategy_approvals import client  # noqa: F401
@@ -323,17 +325,213 @@ def test_a_provisional_close_the_history_api_puts_past_the_tolerance_labels_the_
     assert view["result"]["labels"] == ["provisional_revised", "single_source"]
 
 
-def test_a_provisional_close_the_history_api_never_publishes_holds_the_next_session_back(
+# --------------------------------------------------------------------------
+# A close the history API never publishes is carried forward
+# --------------------------------------------------------------------------
+
+# The session after FILL (the 29th is Good Friday: it fills on 1 April).
+NEXT = "2024-03-28"
+
+
+def carried_session(client, db, monkeypatch, tmp_path, previous_close: float):
+    """A deployment whose session of T took BBB's close from the quote API,
+    and whose session of FILL carried it, the history API having left T out
+    for good (no row, as Yahoo serves VOD.L's 2026-07-30): (deployment, the
+    session of T's BBB entry, the session of FILL's view, the start state
+    its engine run was given)."""
+    _, deployment, first = provisional_session(client, db, monkeypatch, tmp_path, previous_close)
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB"})
+    starts = engine_starts(monkeypatch)
+    view = run(db, deployment["id"], FILL)
+    assert view["status"] == "succeeded", view
+    return deployment, entry(first, "BBB"), view, starts[-1]
+
+
+def test_the_history_api_gets_the_first_chance_to_publish_a_provisional_close(
         client, db, market, monkeypatch, tmp_path):
-    """A day the history API skips stays out of every later snapshot, so the
-    next session cannot continue the book (carrying the provisional close is
-    a follow-up); it waits, as it did before the fallback."""
+    """Until FALLBACK_LEAD ahead of its deadline, the next session waits for
+    the history API's close, as the fallback does."""
     _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
-    serve(monkeypatch, tmp_path, FILL, at("2024-03-28", 12), unpublished={T: "BBB"})
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 12), rowless={T: "BBB"})
     refused(run(db, deployment["id"], FILL), 409,
-            f"The prices of {T}, the deployment's last session, are not all in today's data; the history API has "
-            "not published the closes of BBB, which came from the quote API")
+            f"The prices of {T}, the deployment's last session, are not all in today's data: the history API has "
+            f"not published the close of BBB, which came from the quote API; it is carried forward from "
+            f"{at(NEXT, 18).isoformat()}")
     assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+def test_a_provisional_close_the_history_api_never_publishes_is_carried_into_the_next_session(
+        client, db, market, monkeypatch, tmp_path):
+    """The next session splices the quote API's close into its prices, read
+    back from its dataset, so the book continues on the close it was marked
+    at and the strategy sees what the earlier session acted on; it says so
+    and is labelled, and the gap in the history still labels it."""
+    previous_close = float(np.float32(close_of("BBB", T)))
+    deployment, taken, view, start = carried_session(client, db, monkeypatch, tmp_path, previous_close)
+
+    result = view["result"]
+    [carried] = result["provenance"]["carried"]
+    assert carried == {"symbol": "BBB", "as_of": T, "provisional": previous_close,
+                       "dataset_id": taken["fallback"]["dataset_id"], "anchor": taken["fallback"]["anchor"],
+                       "close": pytest.approx(previous_close, rel=1e-15)}
+    assert result["provenance"]["replaced"] == [] and result["previous_as_of"] == T
+    assert result["labels"] == ["bar_gaps", "provisional_carried", "single_source"]
+    # The book continues at the close it was marked at: no holding is rescaled.
+    [recorded_t, recorded_fill] = sessions(db)
+    assert _book(start)["closes"]["BBB"] == pytest.approx(previous_close, rel=1e-15)
+    assert _book(start)["positions"] == pytest.approx(_book(recorded_t.end_state)["positions"], rel=1e-15)
+    assert recorded_fill.provenance["carried"] == [carried]
+    assert recorded_fill.labels == result["labels"]
+
+
+def test_a_carried_close_is_carried_again_at_once_while_the_history_api_lacks_it(
+        client, db, market, monkeypatch, tmp_path):
+    deployment, _, fill, _ = carried_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    # 08:00 in New York on Good Friday, days before NEXT's deadline (1 April): no wait, the
+    # history API has had its chance.
+    serve(monkeypatch, tmp_path, NEXT, at("2024-03-29", 12), rowless={T: "BBB"})
+    view = run(db, deployment["id"], NEXT)
+
+    assert view["status"] == "succeeded", view["error"]
+    result = view["result"]
+    assert result["provenance"]["carried"] == fill["result"]["provenance"]["carried"]
+    assert result["provenance"]["replaced"] == []
+    assert {"bar_gaps", "provisional_carried"} <= set(result["labels"])
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T, FILL, NEXT]
+
+
+def test_a_carried_close_the_history_api_publishes_later_is_replaced_by_the_session_that_reads_it(
+        client, db, market, monkeypatch, tmp_path):
+    previous_close = close_of("BBB", T) * 1.02
+    deployment, taken, _, _ = carried_session(client, db, monkeypatch, tmp_path, previous_close)
+    serve(monkeypatch, tmp_path, NEXT, at("2024-03-29", 12))
+    view = run(db, deployment["id"], NEXT)
+
+    assert view["status"] == "succeeded", view
+    result = view["result"]
+    history = close_of("BBB", T)
+    [replaced] = result["provenance"]["replaced"]
+    assert replaced == {"symbol": "BBB", "as_of": T, "provisional": previous_close,
+                        "dataset_id": replaced["dataset_id"], "close": history,
+                        "diff_bp": shadow_runs._diff_bp(history, previous_close)}
+    assert replaced["dataset_id"] in result["market_data"]["datasets"]
+    assert result["provenance"]["carried"] == [] and result["previous_as_of"] == FILL
+    assert result["labels"] == ["provisional_revised", "single_source"]
+
+
+def test_a_carried_close_whose_anchor_is_gone_holds_the_session_back(client, db, market, monkeypatch, tmp_path):
+    _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB", BEFORE: "BBB"})
+    refused(run(db, deployment["id"], FILL), 409,
+            f"The close of BBB on {BEFORE}, from which its provisional close of {T} is restated, is not in today's "
+            "data")
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+def _pending(day="2024-03-20", close=10.0, anchor=("2024-03-19", 20.0)):
+    return {"symbol": "BBB", "as_of": day, "provisional": close, "dataset_id": "ds-q",
+            "anchor": {"as_of": anchor[0], "close": anchor[1]}}
+
+
+def _raw(closes: dict[str, float]) -> pd.DataFrame:
+    """A frame as market_data.download gives it, of AAA and BBB on ``closes``'s days ({day: BBB's close})."""
+    days = pd.DatetimeIndex([pd.Timestamp(d) for d in closes])
+    return pd.DataFrame({("Close", "AAA"): [50.0] * len(days), ("Close", "BBB"): list(closes.values())},
+                        index=days)
+
+
+def test_a_carried_close_is_restated_into_the_snapshots_units_by_its_anchor(monkeypatch):
+    """A split or a new dividend scales every earlier close of the new
+    snapshot alike, the anchor's (a final bar) and the missing day's: the
+    carried close is scaled by the anchor's change."""
+    monkeypatch.setattr(shadow_runs.dataset_store, "DatasetStore", lambda root: types.SimpleNamespace(
+        get=lambda dataset_id: dataset_id))
+    monkeypatch.setattr(shadow_runs, "_closes_on", lambda sources, day: {"BBB": (sources[0][0], 10.0, "USD")})
+    raw = _raw({"2024-03-19": 10.0, "2024-03-20": float("nan"), "2024-03-21": 11.0})  # a 2:1 split since
+    deadline = at("2024-03-25", 20)
+    carried, replace = shadow_runs._carry(raw, ["AAA", "BBB"], [_pending()], "2024-03-21", deadline, deadline)
+    assert replace == [] and carried == [{**_pending(), "close": 5.0}]
+
+
+@pytest.mark.parametrize("stored", [{"BBB": ("ds-q", 10.5, "USD")}, {}], ids=["another-close", "no-close"])
+def test_a_carried_close_its_dataset_does_not_hold_is_refused(monkeypatch, stored):
+    """What is carried is the close as stored, not as the last session's row says it."""
+    monkeypatch.setattr(shadow_runs.dataset_store, "DatasetStore", lambda root: types.SimpleNamespace(
+        get=lambda dataset_id: dataset_id))
+    monkeypatch.setattr(shadow_runs, "_closes_on", lambda sources, day: stored)
+    raw = _raw({"2024-03-19": 20.0, "2024-03-20": float("nan"), "2024-03-21": 11.0})
+    deadline = at("2024-03-25", 20)
+    with pytest.raises(TaskError) as refusal:
+        shadow_runs._carry(raw, ["AAA", "BBB"], [_pending()], "2024-03-21", deadline, deadline)
+    assert (refusal.value.status_code, refusal.value.detail) == (
+        500, "The quote API's close of BBB on 2024-03-20 could not be read back")
+
+
+def test_a_provisional_close_of_a_day_before_the_window_is_neither_carried_nor_replaced():
+    raw = _raw({"2024-03-21": 11.0, "2024-03-22": 12.0})
+    deadline = at("2024-03-25", 20)
+    assert shadow_runs._carry(raw, ["AAA", "BBB"], [_pending()], "2024-03-22", deadline, deadline) == ([], [])
+
+
+@pytest.mark.parametrize("closes,starts", [
+    ({"2024-03-19": 11.0, "2024-03-20": float("nan"), "2024-03-21": 12.0}, "2024-03-21"),
+    ({"2024-03-19": 11.0, "2024-03-20": 11.5, "2024-03-21": 12.0}, "2024-03-19"),
+    ({"2024-03-18": float("nan"), "2024-03-20": float("nan"), "2024-03-21": 12.0}, "2024-03-18"),
+], ids=["anchor-before-the-window", "published-since", "anchor-inside-the-window"])
+def test_the_prices_start_after_an_unpublished_close_whose_anchor_is_before_the_window(closes, starts):
+    """Only then: a close published since needs no anchor, and one whose
+    anchor should be in the window waits for it (``_carry``: 409)."""
+    raw = shadow_runs._restatable_from(_raw(closes), [_pending(anchor=("2024-03-18", 20.0))])
+    assert raw.index.min() == pd.Timestamp(starts) and raw.index.max() == pd.Timestamp("2024-03-21")
+
+
+def test_a_carried_close_whose_anchor_left_the_window_does_not_stop_the_deployment(
+        client, db, market, monkeypatch, tmp_path):
+    """The history API left out BBB's closes of the 22nd and the 25th, and
+    published the 22nd's later, so the 25th's is carried, anchored on the
+    21st. A period later the window starts on the 22nd: the 25th's close can
+    no longer be restated into the snapshot, and no retry brings the 21st
+    back, since the window follows from the session's date. The session
+    starts its prices after the 25th and the deployment goes on."""
+    first, second = "2024-03-22", "2024-03-25"
+    _, deployment = deployed(client, db, monkeypatch)
+    for day, fill, rowless in ((first, second, (first,)), (second, T, (first, second))):
+        serve(monkeypatch, tmp_path, day, at(fill, 19), rowless={d: "BBB" for d in rowless})
+        quoting(monkeypatch, {"BBB": quote(close_of("BBB", day), fill)})
+        view = run(db, deployment["id"], day)
+        assert view["status"] == "succeeded", view["error"]
+    serve(monkeypatch, tmp_path, T, at(FILL, 19), rowless={second: "BBB"})
+    view = run(db, deployment["id"], T)
+    assert view["status"] == "succeeded", view["error"]
+    [carried] = view["result"]["provenance"]["carried"]
+    assert (carried["as_of"], carried["anchor"]["as_of"]) == (second, "2024-03-21")
+
+    monkeypatch.setattr(market_data, "period_start", lambda end, period: dt.date.fromisoformat(first))
+    monkeypatch.setattr(research_tasks, "STRATEGY_MIN_SESSIONS", 2)
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 12), rowless={second: "BBB"})
+    view = run(db, deployment["id"], FILL)
+    assert view["status"] == "succeeded", view["error"]
+    result = view["result"]
+    assert result["provenance"]["carried"] == result["provenance"]["replaced"] == []
+    assert result["previous_as_of"] == T
+    ran_on = {symbol: [close_of(symbol, day) for day in (T, FILL)] for symbol in SYMBOLS}
+    assert sessions(db)[-1].bars_sha256 == shadow_runs.bars_sha256([T, FILL], ran_on)
+
+
+def test_the_provisional_closes_of_a_v2_session_are_still_pending():
+    """Sessions recorded before carrying existed (scheme v2) hand their
+    provisional closes on, so the upgrade loses none; v1 has none."""
+    fallback = {"source": "yahoo_quote", "dataset_id": "ds-q", "quote_time": "t", "period_start": "t",
+                "anchor": {"as_of": "2024-03-19", "close": 20.0}}
+    symbols = [{"symbol": "AAA", "close": 1.0, "status": "single_source", "checks": [], "fallback": None},
+               {"symbol": "BBB", "close": 10.0, "status": "provisional", "checks": [], "fallback": fallback}]
+    v2 = {"scheme": "qs-shadow-provenance-v2", "symbols": symbols, "replaced": []}
+    assert shadow_runs._pending(v2, "2024-03-20") == [_pending()]
+    assert shadow_runs._anchors(v2) == {"BBB": ["2024-03-19", 20.0]}
+    assert shadow_runs._pending({**v2, "scheme": "qs-shadow-provenance-v1"}, "2024-03-20") == []
+    v3 = {**v2, "scheme": shadow_runs.PROVENANCE_SCHEME,
+          "carried": [{**_pending("2024-03-18"), "close": 9.0}]}
+    assert shadow_runs._pending(v3, "2024-03-20") == [_pending("2024-03-18"), _pending()]
 
 
 def engine_starts(monkeypatch) -> list:
@@ -418,6 +616,54 @@ def test_a_provisional_close_whose_anchor_is_gone_from_the_next_snapshot_holds_t
     refused(run(db, deployment["id"], FILL), 409,
             f"The close of BBB on {BEFORE}, from which its provisional close is restated, is not in today's data")
     assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+@pytest.mark.parametrize("published", [(), (T,), (FILL,), (T, FILL)], ids=["neither", "the-first", "the-second", "both"])
+def test_a_symbol_left_out_two_sessions_running_runs_on_the_quote_api_for_both(
+        client, db, market, monkeypatch, tmp_path, published):
+    """The history API has neither BBB's close of T nor its close of FILL.
+    The session of FILL carries the first and takes the second, anchored on
+    BEFORE, the last close the history API did publish: the carried close is
+    not a final bar, so anchored on it, a holding would be rescaled by T's
+    revision once the history API publishes T. Whichever of the two days it
+    has published by the session of NEXT, the holding stays as it was, and
+    the days it still lacks are labelled a gap."""
+    _, deployment = deployed(client, db, monkeypatch)
+    crossing(serve(monkeypatch, tmp_path, BEFORE, at(T, 12)))
+    quoting(monkeypatch, {})
+    assert run(db, deployment["id"], BEFORE)["status"] == "succeeded"
+    first, second = (CROSSING[dt.date.fromisoformat(d)] * 1.02 for d in (T, FILL))
+    crossing(serve(monkeypatch, tmp_path, T, at(FILL, 19), rowless={T: "BBB"}))
+    quoting(monkeypatch, {"BBB": quote(first, FILL)})
+    view = run(db, deployment["id"], T)
+    assert view["status"] == "succeeded", view["error"]
+    crossing(serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB", FILL: "BBB"}))
+    quoting(monkeypatch, {"BBB": quote(second, NEXT)})
+    view = run(db, deployment["id"], FILL)
+
+    assert view["status"] == "succeeded", view["error"]
+    provenance = view["result"]["provenance"]
+    assert [(c["symbol"], c["as_of"], c["provisional"]) for c in provenance["carried"]] == [("BBB", T, first)]
+    taken = entry(view, "BBB")
+    assert (taken["status"], taken["close"]) == ("provisional", second)
+    assert taken["fallback"]["anchor"] == {"as_of": BEFORE, "close": CROSSING[dt.date.fromisoformat(BEFORE)]}
+    assert view["result"]["labels"] == ["bar_gaps", "provisional_carried", "provisional_close", "single_source"]
+
+    ended = _book(sessions(db)[-1].end_state)
+    assert ended["positions"]["BBB"] > 0  # bought at the provisional close of T
+    crossing(serve(monkeypatch, tmp_path, NEXT, at("2024-04-01", 19),
+                   rowless={d: "BBB" for d in (T, FILL) if d not in published}))
+    starts = engine_starts(monkeypatch)
+    view = run(db, deployment["id"], NEXT)
+
+    assert view["status"] == "succeeded", view["error"]
+    provenance = view["result"]["provenance"]
+    assert [r["as_of"] for r in provenance["replaced"]] == list(published)
+    assert [c["as_of"] for c in provenance["carried"]] == [d for d in (T, FILL) if d not in published]
+    assert ("bar_gaps" in view["result"]["labels"]) == (len(published) < 2)
+    started = _book(starts[-1])
+    assert started["positions"]["BBB"] == pytest.approx(ended["positions"]["BBB"], rel=1e-12)
+    assert started["avg_costs"]["BBB"] == pytest.approx(ended["avg_costs"]["BBB"], rel=1e-12)
 
 
 # --------------------------------------------------------------------------
@@ -519,6 +765,98 @@ def test_the_runtime_records_no_session_whose_replacement_a_job_process_misrepor
     refused(run(db, deployment["id"], FILL, MisreportsItsResult(change)), 500,
             "The shadow session could not be recorded")
     assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+def _carried(result):
+    return result["provenance"]["carried"][0]
+
+
+def _uncarried(result):
+    result["provenance"]["carried"].clear()
+    result["labels"] = [x for x in result["labels"] if x != "provisional_carried"]
+
+
+CARRY_MISREPORTS = {
+    "carried-dropped": _uncarried,
+    "carried-unlabelled": lambda r: r.update(labels=[x for x in r["labels"] if x != "provisional_carried"]),
+    "carried-without-its-gap": lambda r: r.update(labels=[x for x in r["labels"] if x != "bar_gaps"]),
+    "labelled-as-nothing-in-it-says": lambda r: r["labels"].append("provisional_revised"),
+    "carried-of-another-close": lambda r: _carried(r).update(provisional=_carried(r)["provisional"] * 1.01),
+    "carried-from-the-primary": lambda r: _carried(r).update(dataset_id=_primary_dataset(r)),
+    "carried-dataset-not-held": lambda r: _carried(r).update(dataset_id="ds-" + "0" * 60),
+    "carried-anchor-moved": lambda r: _carried(r)["anchor"].update(close=_carried(r)["anchor"]["close"] * 1.01),
+    "carried-of-another-day": lambda r: _carried(r).update(as_of=BEFORE),
+    "carried-of-the-session-itself": lambda r: _carried(r).update(as_of=FILL),
+    "carried-close-not-positive": lambda r: _carried(r).update(close=0.0),
+    "carried-extra-field": lambda r: _carried(r).update(note="trust me"),
+    "carried-twice": lambda r: r["provenance"]["carried"].append(dict(_carried(r))),
+    "carried-made-up": lambda r: r["provenance"]["carried"].append({**_carried(r), "symbol": "AAA"}),
+}
+
+
+@pytest.mark.parametrize("change", CARRY_MISREPORTS.values(), ids=CARRY_MISREPORTS.keys())
+def test_the_runtime_records_no_session_whose_carried_close_a_job_process_misreports(
+        client, db, market, monkeypatch, tmp_path, change):
+    from test_trial_matrix import MisreportsItsResult
+
+    _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB"})
+    refused(run(db, deployment["id"], FILL, MisreportsItsResult(change)), 500,
+            "The shadow session could not be recorded")
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+def test_the_runtime_records_no_session_carrying_a_close_the_history_api_has_published(
+        client, db, market, monkeypatch, tmp_path):
+    """The history API has published BBB's close of T; the job process
+    reports the provisional close as carried, with its own dataset and
+    anchor, instead of replaced. Every rule but one holds: a dataset the
+    session read holds that close."""
+    from test_trial_matrix import MisreportsItsResult
+
+    _, deployment, first = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T) * 1.001)
+    taken = entry(first, "BBB")
+
+    def carried_instead(result):
+        replaced = result["provenance"]["replaced"].pop()
+        result["provenance"]["carried"].append({
+            "symbol": "BBB", "as_of": T, "provisional": replaced["provisional"],
+            "dataset_id": taken["fallback"]["dataset_id"], "anchor": taken["fallback"]["anchor"],
+            "close": replaced["provisional"]})
+        result["labels"] = sorted({*result["labels"], "provisional_carried", "bar_gaps"} - {"provisional_revised"})
+
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19))
+    refused(run(db, deployment["id"], FILL, MisreportsItsResult(carried_instead)), 500,
+            "The shadow session could not be recorded")
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T]
+
+
+def test_the_same_carried_session_reported_as_it_ran_is_recorded(client, db, market, monkeypatch, tmp_path):
+    """The control for the carried misreports above."""
+    from test_trial_matrix import MisreportsItsResult
+
+    _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB"})
+    view = run(db, deployment["id"], FILL, MisreportsItsResult(lambda result: None))
+    assert view["status"] == "succeeded", view
+    assert [s.as_of.isoformat() for s in sessions(db)] == [T, FILL]
+
+
+def test_a_session_whose_window_starts_after_a_provisional_close_owes_nothing_for_it(
+        client, db, market, monkeypatch, tmp_path):
+    """Once the period's window has moved past the day, no session's prices
+    hold it, so a session that neither carries nor replaces it is recorded."""
+    from test_trial_matrix import MisreportsItsResult
+
+    def window_past_it(result):
+        _uncarried(result)
+        result["sessions"]["first"] = FILL
+
+    _, deployment, _ = provisional_session(client, db, monkeypatch, tmp_path, close_of("BBB", T))
+    serve(monkeypatch, tmp_path, FILL, at(NEXT, 19), rowless={T: "BBB"})
+    view = run(db, deployment["id"], FILL, MisreportsItsResult(window_past_it))
+    assert view["status"] == "succeeded", view["error"]
+    assert sessions(db)[-1].provenance["carried"] == []
 
 
 def test_the_same_sessions_reported_as_they_ran_are_recorded(client, db, market, monkeypatch, tmp_path):

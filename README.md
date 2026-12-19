@@ -583,6 +583,7 @@ quantumsentinel-web/
 │   └── services/
 │       │   Trading, accounts and security
 │       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
+│       ├── order_entry.py          Places an order: checks, signature, cash reservation, paper fill
 │       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
 │       ├── paper_broker.py         Paper cash ledger, reservations, fills, order sweeper
 │       ├── trading_service.py      Market prices and the paper broker's fill rules

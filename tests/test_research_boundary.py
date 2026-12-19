@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN = {
     "backend.main", "backend.manage", "backend.crypto.message_protocol",
     "backend.services.auth_service", "backend.services.trading_service", "backend.services.paper_broker",
-    "backend.services.portfolio_service", "backend.services.order_security",
+    "backend.services.portfolio_service", "backend.services.order_security", "backend.services.order_entry",
     "backend.services.integration_service", "backend.services.redis_store",
 }
 RESEARCH_TASKS = "backend.services.research_tasks"
@@ -138,7 +138,7 @@ def test_the_runtime_also_reads_live_quotes_and_nothing_else_from_yfinance():
 def test_the_check_sees_every_kind_of_import():
     """Without these, the test above could pass by seeing nothing."""
     assert all(_path(module) for module in FORBIDDEN)
-    assert "backend.services.trading_service" in _imports("backend.main")       # from .services import x
+    assert "backend.services.order_entry" in _imports("backend.main")           # from .services import x
     assert "backend.services.walk_forward" in _imports(RESEARCH_TASKS)          # inside a function
     assert "backend.services.research_trials" in _imports(RESEARCH_TASKS)       # from . import x
     assert "backend.services.security_service" in closure("backend.worker")     # transitively

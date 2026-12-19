@@ -53,8 +53,10 @@ without changing anything.
 
 ``set-holdout`` holds back a dataset family's data from a date on: research
 jobs see only what came before it (backend/services/dataset_holdouts.py). The
-date can only move later; moving it releases the old holdout to research.
-``holdouts`` prints each family's current start.
+date can only move later; moving it releases the old holdout to research. It
+warns if shadow deployments have already run sessions from that date on: their
+owners have seen those results. ``holdouts`` prints each family's current
+start, and the sessions shadow deployments have run.
 
 ``final-evaluate`` queues the one-shot holdout evaluation of a passing
 strategy validation, named by the job that recorded it, with the period and
@@ -132,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     set_holdout.add_argument("start", type=_date, help="first held-back session, YYYY-MM-DD")
     set_holdout.add_argument("--by", required=True, help="who sets it")
     set_holdout.add_argument("--reason", required=True, help="why")
-    commands.add_parser("holdouts", help="print each dataset family's holdout start")
+    commands.add_parser("holdouts", help="print each dataset family's holdout start and the sessions shadow "
+                                         "deployments have run")
     final_evaluate = commands.add_parser(
         "final-evaluate", help="queue the one-shot holdout evaluation of a passing strategy validation")
     final_evaluate.add_argument("validation", help="the job id that recorded the passing verdict")
@@ -262,6 +265,8 @@ def _date(text: str):
 
 
 def _set_holdout(session_factory, family: str, start, set_by: str, reason: str) -> int:
+    import datetime as dt
+
     from .services import dataset_holdouts
 
     with session_factory() as db:
@@ -271,7 +276,17 @@ def _set_holdout(session_factory, family: str, start, set_by: str, reason: str) 
             print(f"set-holdout: {exc}", file=sys.stderr)
             return 1
         print(f"{row.family}: research sees data before {row.holdout_start.isoformat()}")
+        seen = dataset_holdouts.seen_in_shadow(db, row.family, row.holdout_start)
+    if seen:
+        print(f"set-holdout: warning: {_shadow_sessions(seen)}, inside this holdout, and their owners have seen "
+              "the results. To hold back only sessions that no deployment has run yet, set the start to "
+              f"{(seen.last + dt.timedelta(days=1)).isoformat()}.", file=sys.stderr)
     return 0
+
+
+def _shadow_sessions(seen) -> str:
+    days = f"{seen.sessions} sessions from {seen.first.isoformat()} to {seen.last.isoformat()}"
+    return f"shadow deployments have run {days if seen.sessions > 1 else f'the session of {seen.first.isoformat()}'}"
 
 
 def _final_evaluate(session_factory, validation: str, period: str, capital: float, queued_by: str,
@@ -536,8 +551,10 @@ def _print_holdouts(session_factory) -> int:
 
     with session_factory() as db:
         starts = dataset_holdouts.current(db)
+        seen = {family: dataset_holdouts.seen_in_shadow(db, family) for family in starts}
     for family, start in sorted(starts.items()):
-        print(f"{family:28s} {start.isoformat()}")
+        note = f"  {_shadow_sessions(seen[family])}" if seen[family] else ""
+        print(f"{family:28s} {start.isoformat()}{note}")
     if not starts:
         print("no dataset family has a holdout")
     return 0

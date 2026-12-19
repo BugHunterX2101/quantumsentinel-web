@@ -308,6 +308,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Only while the deployment runs.**
   - The runtime checks that the deployment still runs when it starts a session, and again, under the version's lock, when it records it. A stop in between records nothing.
   - Sessions and orders are append-only, and each session is a signed audit event (`SHADOW_SESSION`).
+- **Reading them.** The owner reads a deployment's sessions, newest first, from `GET /api/research/strategy-deployments/{deployment_id}/sessions`: each book's equity, cash and positions, its labels, whether it was late, and its intended orders. A stopped deployment keeps its sessions.
 
 ## Accepting an AI proposal
 

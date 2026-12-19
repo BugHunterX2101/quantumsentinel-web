@@ -64,7 +64,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
 from .crypto import pqc
 from .services import auth_service, signal_engine, trading_service, portfolio_service, security_service, integration_service, order_security
 from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
-                       research_sweeps, research_trials, shadow_scheduler, strategy_approvals,
+                       research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
 from .services import walk_forward as walk_forward_service
@@ -2553,6 +2553,17 @@ def get_strategy_deployment(deployment_id: str, user: models.User = Depends(get_
     if row is None:
         raise HTTPException(404, "Deployment not found")
     return strategy_deployments.view(db, row)
+
+
+@app.get("/api/research/strategy-deployments/{deployment_id}/sessions")
+def list_shadow_sessions(deployment_id: str, limit: int = Query(100, ge=1, le=500),
+                         user: models.User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    """The sessions one of the caller's deployments has run in shadow, newest
+    first, each with the orders it intended. None was ever placed."""
+    if strategy_deployments.get_for_user(db, user.id, deployment_id) is None:
+        raise HTTPException(404, "Deployment not found")
+    return shadow_runs.list_sessions(db, deployment_id, limit)
 
 @app.get("/api/research/jobs")
 def list_research_jobs(limit: int = Query(20, ge=1, le=100),

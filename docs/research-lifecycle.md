@@ -184,15 +184,24 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - A start names the version's approval in force; a foreign key ties it to an approval of the same user and version.
   - One deployment of a version runs at a time. Starting it again under the same approval returns it (`200`); under another approval it is refused (`409`; stop it first).
   - The start must carry the period and initial capital the version was validated with (`422` otherwise).
+  - It is refused (`409`) when this release runs another engine version (`event_simulator.ENGINE_VERSION`) than the one the version's validation manifest names.
 - **Stopping is a new row.**
   - `strategy_deployments` is append-only: rows alternate started and stopped, and the last one is the stop flag, read under the version's lock.
   - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
-  - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the triggers are:
+  - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the triggers are, in the order the stop names one when several hold:
     - **A run error (`run_error`), at once:** a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers).
+    - **Its equity used up (`equity_exhausted`):** a session measured it at zero or below.
+    - **A declared risk limit passed (`risk_breach`):** the deployment is held to its version's `risk_limits`, measured as validation measures the backtest.
+      - `max_drawdown_bps`: a session's fall from the highest equity so far, the initial capital included.
+      - `max_position_bps`: the largest single position as a share of equity, at the session's close, before or after its fills.
+      - Exactly at a limit is within it. A position that outgrows its limit because its price rose counts, as it does in validation.
+      - It counts whatever the source of the closes, so a wrong close can stop a deployment. The stop keeps the session's `labels`, which say if one was provisional or a second source disagreed.
+      - Sessions recorded before migration 0030 have no position measure and are held to the drawdown only.
+    - **Another engine version (`engine_mismatch`):** this release, or the runtime that recorded a session, runs another engine version than the one the version was validated on. So a release that changes `ENGINE_VERSION` demotes every running deployment. Each version then needs a new validation, grade and approval, and a version is graded once per holdout, so the holdout start must move later first (`manage.py set-holdout`).
     - **Two missed sessions in a row (`missed_sessions`):** a session is missed when it was recorded late, or when its deadline passed with no row, whatever the reason (no close from either API, a refusal, or the API or the runtime down). So a host switched off for two sessions comes back to a demoted deployment.
       - A day a calendar cannot answer counts as well, at the end of the next weekday in that market: XBOM records no holidays for 2027 yet, so a deployment trading in India is demoted on 2027-01-04 unless a reviewed 2027 calendar is added first (`market_calendars.REVIEWED_YEARS`).
       - A deployment that has not recorded its first session has none counted.
-  - The stop names the trigger, keeps what showed it in `demotion` (for misses: each session, its deadline, when it was recorded if it was, and the last job's error while that job is kept), and is a signed `STRATEGY_DEPLOYMENT_DEMOTED` event. Only a new start runs the version again.
+  - The stop names the trigger, keeps what showed it in `demotion` (for a breach: each limit passed, the first session past it, and by how much; for misses: each session, its deadline, when it was recorded if it was, and the last job's error while that job is kept), and is a signed `STRATEGY_DEPLOYMENT_DEMOTED` event. Only a new start runs the version again.
   - Each row is a signed audit event (`STRATEGY_DEPLOYMENT_STARTED`, `STRATEGY_DEPLOYMENT_STOPPED`, or `STRATEGY_DEPLOYMENT_DEMOTED` for a demotion). A start's event names the approval and both signed manifests it binds.
 - **Canary eligibility is recorded.**
   - Each start records `canary_eligible` and the reasons it could not be: shorting, over 5% in one asset or over 1× gross as the spec declares them, or a validation on datasets snapshotted before the bar checks.
@@ -239,6 +248,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Each order is the strategy's intent for the next session's close (`fill_model` `next_bar_close`, `execution_environment` `SIMULATION`), netted per symbol.
   - A long-only strategy never sells past what it holds.
   - Each order carries the session's close and the live quote seen as the job ran, if any.
+  - `risk` (migration 0030) is what the engine measured on the session's bar: the largest position as a share of equity, before and after the bar's fills, and whether equity was zero or below. The runtime checks that it covers the book the session ended with; the measure before the fills is the job process's word.
   - A session's `labels` qualify it: `single_source`, `sources_disagree`, `currency_mixed`, `bars_unchecked`, `bar_gaps`, `no_quote`, `provisional_close`, `provisional_revised`, `provisional_carried`.
 - **Where its closes came from (`provenance`).**
   - Each session checks the close it acts on, for every symbol, against each second source that covers the symbol's instrument type. For now that means Coinbase and Kraken for crypto pairs. It asks each for the session's day only.

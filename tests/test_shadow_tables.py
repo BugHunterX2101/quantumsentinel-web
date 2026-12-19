@@ -23,10 +23,11 @@ from test_strategy_approvals import client  # noqa: F401
 from test_strategy_deployments import approved, start, stop
 from test_trial_evaluations import Session, db, make_user, market, register, strategy  # noqa: F401
 
-JSON_COLUMNS = ("end_state", "dataset_ids", "labels", "markets", "provenance")
-# The database holds a session's provenance to being an object; what is in it
-# is shadow_runs' to check (test_shadow_provenance).
+JSON_COLUMNS = ("end_state", "dataset_ids", "labels", "markets", "provenance", "risk")
+# The database holds a session's provenance and risk to being objects; what is
+# in them is shadow_runs' to check (test_shadow_provenance, test_shadow_runs).
 PROVENANCE = {"scheme": "qs-shadow-provenance-v1", "primary": "yahoo", "tolerance_bp": 100.0, "symbols": []}
+RISK = {"equity_exhausted": False, "max_position_share": 1 / 3}
 
 
 def hours_from_now(hours: float) -> dt.datetime:
@@ -48,7 +49,7 @@ def session_row(user, version_id, deployment_id, **changes):
            "end_state": '{"version": 1, "cash": 100000.0}', "dataset_ids": '["ds-1"]', "bars_sha256": "a" * 64,
            "job_id": "job-1", "deadline_at": hours_from_now(1), "late": False, "markets": '["US"]',
            "execution_environment": "SIMULATION", "fill_model": "next_bar_close", "labels": "[]",
-           "provenance": json.dumps(PROVENANCE)}
+           "provenance": json.dumps(PROVENANCE), "risk": json.dumps(RISK)}
     return {**row, **changes}
 
 
@@ -111,6 +112,8 @@ def test_the_database_refuses_a_session_its_deployment_does_not_run(client, db, 
     refused(IntegrityError, provenance=None)  # migration 0028: every session says where its closes came from
     for provenance in ("null", "[]", '"verified"', "1"):
         refused(IntegrityError, provenance=provenance)
+    for risk in (None, "null", "[]", '"none"', "1"):  # migration 0030: and what the engine measured
+        refused(IntegrityError, risk=risk)
     refused(IntegrityError, execution_environment="LIVE")  # a plain constraint error, not a function's
 
     # Where the trigger does not fire (replication), the CHECK still holds a
@@ -293,7 +296,8 @@ def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, m
                                 as_of=dt.date(2026, 12, 14), engine_version="qs-event-engine-1", end_state=state,
                                 dataset_ids=["ds-1"], bars_sha256="b" * 64, job_id="job-1",
                                 deadline_at=hours_from_now(1), labels=[], markets=["LSE", "US"],
-                                provenance=PROVENANCE, created_at=hours_from_now(-48)))  # late: the trigger's
+                                provenance=PROVENANCE, risk=RISK,
+                                created_at=hours_from_now(-48)))  # late: the trigger's
     db.commit()
     db.expire_all()
     row = db.execute(select(models.ShadowSession)).scalar_one()
@@ -305,31 +309,37 @@ def test_the_book_comes_back_exactly_as_the_engine_left_it(client, db, market, m
     assert _floats(row.end_state) == _floats(state)
     assert _floats(json.loads(json.dumps(row.end_state))) == _floats(state)
     assert row.provenance == PROVENANCE
+    assert row.risk == RISK and _floats(row.risk) == _floats(RISK)
 
 
-def test_sessions_recorded_before_migration_0028_keep_no_provenance(client, db, market, monkeypatch):
-    """The table is append-only, so a session recorded before the runtime
-    checked its closes against a second source can never be given a
-    provenance: the CHECK binds new rows only. Proved by adding it again, as
-    the migration does, over such a session."""
-    path = pathlib.Path(__file__).parents[1] / "backend/migrations/versions/0028_shadow_provenance.py"
-    loaded = importlib.util.spec_from_file_location("migration_0028", path)
+@pytest.mark.parametrize("column, value, module, check", [
+    ("provenance", PROVENANCE, "0028_shadow_provenance", "PROVENANCE"),
+    ("risk", RISK, "0030_shadow_session_risk", "RISK")], ids=["0028", "0030"])
+def test_sessions_recorded_before_a_column_was_added_keep_none(client, db, market, monkeypatch, column, value,
+                                                              module, check):
+    """The table is append-only, so a session recorded before migration 0028
+    can never be given a provenance, nor one before 0030 a risk: the CHECK
+    binds new rows only. Proved by adding it again, as the migration does,
+    over such a session."""
+    path = pathlib.Path(__file__).parents[1] / f"backend/migrations/versions/{module}.py"
+    loaded = importlib.util.spec_from_file_location(f"migration_{module}", path)
     migration = importlib.util.module_from_spec(loaded)
     loaded.loader.exec_module(migration)
+    stored = getattr(models.ShadowSession, column)
     user, version_id, deployment_id = deployed(client, db, monkeypatch)
     db.rollback()
-    db.execute(text("ALTER TABLE shadow_sessions DROP CONSTRAINT ck_shadow_sessions_provenance"))
-    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, provenance=None))
-    db.execute(text("ALTER TABLE shadow_sessions ADD CONSTRAINT ck_shadow_sessions_provenance "
-                    f"CHECK ({migration.PROVENANCE}) NOT VALID"))
+    db.execute(text(f"ALTER TABLE shadow_sessions DROP CONSTRAINT ck_shadow_sessions_{column}"))
+    insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, **{column: None}))
+    db.execute(text(f"ALTER TABLE shadow_sessions ADD CONSTRAINT ck_shadow_sessions_{column} "
+                    f"CHECK ({getattr(migration, check)}) NOT VALID"))
     db.commit()
-    assert db.execute(select(models.ShadowSession.seq, models.ShadowSession.provenance)).all() == [(1, None)]
+    assert db.execute(select(models.ShadowSession.seq, stored)).all() == [(1, None)]
     # Every session after it is held to the rule.
     following = dict(id="s2", seq=2, follows=1, as_of="2026-12-15", previous_as_of="2026-12-14")
-    with pytest.raises(IntegrityError, match="ck_shadow_sessions_provenance"):
-        insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, provenance=None, **following))
+    with pytest.raises(IntegrityError, match=f"ck_shadow_sessions_{column}"):
+        insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, **{column: None}, **following))
     db.rollback()
     insert(db, "shadow_sessions", session_row(user, version_id, deployment_id, **following))
     db.commit()
-    assert db.execute(select(models.ShadowSession.seq, models.ShadowSession.provenance)
-                      .order_by(models.ShadowSession.seq)).all() == [(1, None), (2, PROVENANCE)]
+    assert db.execute(select(models.ShadowSession.seq, stored)
+                      .order_by(models.ShadowSession.seq)).all() == [(1, None), (2, value)]

@@ -37,11 +37,21 @@ loop: at most one queued or running per running deployment.
 Before it queues anything, it demotes a running deployment that a trigger of
 design review decision 7 holds for: stopped, with the trigger as its stop
 reason and what showed it (strategy_deployments.demote), and audited. For
-now (R7-4a) the triggers are:
+now (R7-4a) the triggers are, in the order the stop names one when several
+hold:
 
 * a run error: a shadow job refused because the version cannot run as asked
   (research_tasks.RUN_ERROR), at once;
+* its risk past what the version declares (``_breach``): the equity used up,
+  or ``max_drawdown_bps`` or ``max_position_bps`` breached;
+* another engine version than the one it was validated on
+  (``_engine_mismatch``);
 * MISSES_TO_DEMOTE missed sessions in a row (``_missed``).
+
+The breaches are read from every session recorded, late ones included, so
+one recorded before its limits were checked here counts as well. A breach
+holds whatever its closes' sources (a provisional close, or one a second
+source disagrees with): the stop keeps the session's labels, which say so.
 
 A miss is not stored: it is read from the rows and the calendars on each
 tick. A session is missed when its row is late, or when no row came by its
@@ -62,14 +72,18 @@ from sqlalchemy.orm import Session, aliased
 
 from .. import models
 from ..config import SHADOW_RETRY_PAUSE_SECONDS
-from . import (market_calendars, market_data, research_jobs, security_service, shadow_runs, strategy_approvals,
-               strategy_deployments)
+from . import (event_simulator, market_calendars, market_data, research_jobs, security_service, shadow_runs,
+               strategy_approvals, strategy_deployments, strategy_registry, validation_policy)
 from .research_tasks import RUN_ERROR
 
 log = logging.getLogger(__name__)
 
 RETRY_PAUSE = dt.timedelta(seconds=SHADOW_RETRY_PAUSE_SECONDS)
-MISSED_SESSIONS = "missed_sessions"  # a stop_reason (strategy_deployments.DEMOTIONS)
+# Stop reasons, with RUN_ERROR (strategy_deployments.DEMOTIONS).
+EQUITY_EXHAUSTED = "equity_exhausted"
+RISK_BREACH = "risk_breach"
+ENGINE_MISMATCH = "engine_mismatch"
+MISSED_SESSIONS = "missed_sessions"
 MISSES_TO_DEMOTE = 2
 
 
@@ -204,21 +218,80 @@ def _missed(db: Session, deployment_id: str, now: dt.datetime) -> list[dict]:
     return missed if len(missed) >= MISSES_TO_DEMOTE else []
 
 
+def _breach(db: Session, deployment: models.StrategyDeployment) -> tuple[str, dict] | None:
+    """Whether the deployment's sessions used up its equity or passed a limit
+    its version declares, measured as validation measured the backtest
+    (validation_policy.risk_gate): (stop reason, demotion), or None.
+
+    The drawdown is each session's fall from the highest equity so far, the
+    initial capital included. The position share is the one the session
+    recorded (shadow_runs, ``risk``), which a session from before migration
+    0030 has none of. Each limit names the first session that passed it."""
+    s = models.ShadowSession
+    rows = db.execute(select(s.as_of, s.end_state["equity"].as_float().label("equity"), s.risk, s.labels)
+                      .where(s.deployment_id == deployment.id).order_by(s.seq)).all()
+    for row in rows:
+        if row.equity <= 0 or (row.risk is not None and row.risk["equity_exhausted"]):
+            return EQUITY_EXHAUSTED, {"as_of": row.as_of.isoformat(), "equity": row.equity,
+                                      "initial_capital": deployment.initial_capital, "labels": row.labels}
+    if not rows:
+        return None
+    try:
+        limits = strategy_registry.spec_of(db.get(models.StrategyVersion, deployment.strategy_version_id)).risk_limits
+    except strategy_registry.StrategyRegistryError:
+        return None  # its next session is a run error (shadow_runs.inputs), which demotes
+    peak, peak_as_of = deployment.initial_capital, None
+    breaches = {}
+    for row in rows:
+        if row.equity > peak:
+            peak, peak_as_of = row.equity, row.as_of
+        found = {"as_of": row.as_of.isoformat(), "labels": row.labels}
+        drawdown = 1.0 - row.equity / peak
+        if not validation_policy.within_limit(drawdown, limits.max_drawdown_bps):
+            breaches.setdefault("max_drawdown_bps", {
+                **found, "limit_bps": limits.max_drawdown_bps, "value_bps": drawdown * 10_000, "equity": row.equity,
+                "peak": peak, "peak_as_of": None if peak_as_of is None else peak_as_of.isoformat()})
+        share = 0.0 if row.risk is None else row.risk["max_position_share"]
+        if not validation_policy.within_limit(share, limits.max_position_bps):
+            breaches.setdefault("max_position_bps", {
+                **found, "limit_bps": limits.max_position_bps, "value_bps": share * 10_000})
+    return (RISK_BREACH, {"breaches": breaches}) if breaches else None
+
+
+def _engine_mismatch(db: Session, deployment: models.StrategyDeployment) -> tuple[str, dict] | None:
+    """Whether the deployment runs on another engine version than the one its
+    version was validated on: this process's, or one a session recorded (the
+    runtime's, when the two are not upgraded together)."""
+    validated = strategy_deployments.validated_engine(
+        db, db.get(models.StrategyApproval, deployment.approval_id))
+    recorded = db.execute(select(models.ShadowSession.engine_version).distinct().where(
+        models.ShadowSession.deployment_id == deployment.id)).scalars().all()
+    if {event_simulator.ENGINE_VERSION, *recorded} == {validated}:
+        return None
+    return ENGINE_MISMATCH, {"validated": validated, "scheduler": event_simulator.ENGINE_VERSION,
+                             "sessions": sorted(recorded)}
+
+
 def _trigger(db: Session, deployment_id: str, user_id: str) -> tuple[str, dict] | None:
     """The trigger of decision 7 that holds for the deployment, and what
     shows it: (stop reason, demotion); None if none does. The misses are
     read again under the version's lock, which the runtime holds while it
-    records a session, so one recorded on time meanwhile is not missed."""
+    records a session, so one recorded on time meanwhile is not missed. The
+    others rest on rows that never change, so they need no lock."""
     jobs = _jobs(db, user_id, deployment_id)
     failed = next((j for j in jobs if j.status == research_jobs.FAILED and j.error_code == RUN_ERROR), None)
     if failed is not None:
         return RUN_ERROR, {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
                            "error_status": failed.error_status, "error_detail": failed.error_detail,
                            "failed_at": _utc_iso(failed.finished_at)}
+    deployment = db.get(models.StrategyDeployment, deployment_id)
+    found = _breach(db, deployment) or _engine_mismatch(db, deployment)
+    if found is not None:
+        return found
     now = market_data.utcnow()
     if not _missed(db, deployment_id, now):
         return None
-    strategy_approvals.lock(db, user_id, db.get(models.StrategyDeployment, deployment_id).strategy_version_id)
+    strategy_approvals.lock(db, user_id, deployment.strategy_version_id)
     missed = _missed(db, deployment_id, now)
     if not missed:
         return None
@@ -227,6 +300,20 @@ def _trigger(db: Session, deployment_id: str, user_id: str) -> tuple[str, dict] 
         miss["job"] = None if last is None else {"job_id": last.id, "status": last.status,
                                                  "error_status": last.error_status, "error_detail": last.error_detail}
     return MISSED_SESSIONS, {"missed": missed, "checked_at": _utc_iso(now)}
+
+
+def _shown(reason: str, demotion: dict) -> str:
+    """What showed a trigger, for the log."""
+    if reason == RUN_ERROR:
+        return demotion["error_detail"]
+    if reason == EQUITY_EXHAUSTED:
+        return f"equity {demotion['equity']:g} on {demotion['as_of']}"
+    if reason == RISK_BREACH:
+        return ", ".join(f"{limit} {b['limit_bps']} passed at {b['value_bps']:.1f} on {b['as_of']}"
+                         for limit, b in demotion["breaches"].items())
+    if reason == ENGINE_MISMATCH:
+        return f"validated on {demotion['validated']}, runs on {demotion['scheduler']}"
+    return "missed " + ", ".join(m["as_of"] for m in demotion["missed"])
 
 
 def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.StrategyDeployment | None:
@@ -248,8 +335,7 @@ def demote_if_due(db: Session, deployment_id: str, user_id: str) -> models.Strat
         {"deployment_id": deployment_id, "stop_id": row.id, "seq": row.seq, "stop_reason": row.stop_reason,
          "demotion": demotion})
     log.warning("shadow scheduler: deployment %s demoted (%s): %s", deployment_id, reason,
-                demotion["error_detail"] if reason == RUN_ERROR
-                else "missed " + ", ".join(m["as_of"] for m in demotion["missed"]))
+                _shown(reason, demotion))
     return row
 
 

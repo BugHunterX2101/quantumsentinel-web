@@ -7,6 +7,7 @@ checks read the catalog for every table in the schema, so a table nobody
 thought about fails them instead of slipping through.
 """
 import datetime as dt
+import hashlib
 import json
 import logging
 import secrets
@@ -24,10 +25,12 @@ from sqlalchemy.orm import sessionmaker
 from backend import db_roles, main, manage, models, schemas, worker
 from backend.database import (Base, _alembic_config, _configure_session, current_revision,
                               head_revision, migrate)
-from backend.services import backtest_service, research_jobs, security_service
+from backend.services import (backtest_service, event_simulator, research_jobs, security_service, strategy_registry,
+                              strategy_spec)
 from conftest import _admin, _libpq, schema_url
 from model_fake import model_api  # noqa: F401 - the adversarial model
 from research_job_helpers import InlineJobProcess
+from test_strategy_spec import spec
 
 _RELATIONS = ("SELECT c.relname FROM pg_class c WHERE c.relnamespace = %s::regnamespace"
               " AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY 1")
@@ -645,25 +648,45 @@ def test_the_runtime_cannot_trade_or_reach_beyond_its_jobs(provisioned):
             runtime.execute(statement)
 
 
+SHADOW_SPEC = strategy_spec.parse(spec())
+SHADOW_VERSION = strategy_spec.version_id(SHADOW_SPEC)
+
+
 def _a_start_past_its_parents(c: Cluster) -> None:
-    """A deployment start written with the foreign-key triggers off, so that a
-    role test needs no approved version behind it."""
+    """A deployment start, and the rows behind it that the scheduler reads:
+    its version, its approval, and the manifest that names the engine the
+    version was validated on. They are written with the foreign-key triggers
+    off, so that a role test needs no graded validation behind them."""
     su = c.connect()
     su.execute("SET session_replication_role = replica")
+    su.execute("INSERT INTO strategy_versions (version_id, dsl, template, family, spec_canonical, created_at)"
+               " VALUES (%s, %s, %s, %s, %s, now())",
+               (SHADOW_VERSION, SHADOW_SPEC.dsl, SHADOW_SPEC.signal.template, SHADOW_SPEC.universe.family,
+                strategy_spec.canonical(SHADOW_SPEC)))
+    manifest = json.dumps({"manifest_version": "3", "validation_job_id": "validated", "signing_key_id": None,
+                           "engine_version": event_simulator.ENGINE_VERSION}).encode()
+    manifest_id = "qs-vm-sha256-v1:" + hashlib.sha256(manifest).hexdigest()
+    su.execute("INSERT INTO validation_manifests (manifest_id, job_id, canonical, signature, created_at)"
+               " VALUES (%s, 'validated', %s, 'hmac-sha256:' || repeat('0', 64), now())", (manifest_id, manifest))
+    su.execute("INSERT INTO strategy_approvals (id, user_id, strategy_version_id, seq, action, validation_job_id,"
+               " validation_manifest_id, validation_passed, holdout_job_id, holdout_manifest_id, holdout_passed,"
+               " created_at) VALUES ('a', 'u', %s, 1, 'approved', 'validated', %s, true, 'graded', 'm', true, now())",
+               (SHADOW_VERSION, manifest_id))
     su.execute("INSERT INTO strategy_deployments (id, user_id, strategy_version_id, seq, action, mode, approval_id,"
                " approval_action, canary_eligible, canary_reasons, created_at, period, initial_capital)"
-               " VALUES ('dep', 'u', 'v', 1, 'started', 'shadow', 'a', 'approved', false,"
-               " '[\"instruments_not_determined\"]', now(), '1y', 100000)")
+               " VALUES ('dep', 'u', %s, 1, 'started', 'shadow', 'a', 'approved', false,"
+               " '[\"instruments_not_determined\"]', now(), '1y', 100000)", (SHADOW_VERSION,))
     su.execute("SET session_replication_role = origin")
 
 
 # created_at and write_txid are set by migration 0026's trigger.
 SHADOW_SESSION = ("INSERT INTO shadow_sessions (id, deployment_id, user_id, strategy_version_id, deployment_action,"
                   " seq, as_of, engine_version, end_state, dataset_ids, bars_sha256, job_id, deadline_at, late,"
-                  " markets, execution_environment, fill_model, labels, provenance) VALUES ('s1', %s, 'u', 'v',"
-                  " 'started', 1, '2026-12-14', 'qs-event-engine-1', '{\"version\": 1}', '[\"ds\"]', repeat('a', 64),"
+                  " markets, execution_environment, fill_model, labels, provenance, risk) VALUES ('s1', %s, 'u',"
+                  f" '{SHADOW_VERSION}', 'started', 1, '2026-12-14', '{event_simulator.ENGINE_VERSION}',"
+                  " '{\"version\": 1, \"equity\": 100000.0}', '[\"ds\"]', repeat('a', 64),"
                   " 'job', now() + interval '1 hour', false, '[\"US\"]', 'SIMULATION', 'next_bar_close', '[]',"
-                  " '{\"symbols\": []}')")
+                  " '{\"symbols\": []}', '{\"max_position_share\": 0.0, \"equity_exhausted\": false}')")
 SHADOW_ORDER = ("INSERT INTO shadow_orders (id, deployment_id, as_of, symbol, quantity, reference_close,"
                 " execution_environment, fill_model) VALUES ('o1', 'dep', '2026-12-14', 'AAPL', 10, 150.5,"
                 " 'SIMULATION', 'next_bar_close')")
@@ -713,8 +736,9 @@ def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned
 
 def test_the_app_schedules_shadow_sessions_from_what_it_may_read(provisioned, monkeypatch):
     """The scheduler runs in the API as qs_app (services/shadow_scheduler.py):
-    it reads the running deployments, the markets the last session recorded
-    and the deployment's shadow jobs, and queues the session after it."""
+    it reads the running deployments, what their sessions recorded, the limits
+    and the engine their versions were validated with and their shadow jobs,
+    and queues the session after the last."""
     from backend.services import market_data, shadow_scheduler
 
     roles = provisioned.roles
@@ -726,6 +750,8 @@ def test_the_app_schedules_shadow_sessions_from_what_it_may_read(provisioned, mo
     provisioned.connect(roles.runtime).execute(SHADOW_SESSION, ("dep",))  # Monday 2026-12-14, on NYSE
     # Tuesday's bar is final at midnight in New York, 05:00 UTC.
     monkeypatch.setattr(market_data, "utcnow", lambda: dt.datetime(2026, 12, 16, 6, tzinfo=dt.timezone.utc))
+    # The limits are there to be read: a version that does not load is queued without them.
+    assert strategy_registry.spec_of(api.get(models.StrategyVersion, SHADOW_VERSION)) == SHADOW_SPEC
     assert shadow_scheduler.schedule_once(api) == 1
     assert shadow_scheduler.schedule_once(api) == 0
     assert api.execute(text("SELECT kind, params_json::text FROM research_jobs")).all() == [
@@ -1222,9 +1248,6 @@ def test_the_app_may_register_and_tag_strategy_versions_but_never_change_them(pr
     """The research worker may only read versions and who holds them
     (test_the_research_worker_runs_a_strategy_backtest_as_its_own_role); tags
     are out of its reach (test_the_research_worker_cannot_reach_trading_or_identity)."""
-    from backend.services import strategy_registry
-    from test_strategy_spec import spec
-
     roles = provisioned.roles
     provisioned.connect().execute("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'u1@example.com', 'h')")
     with sessionmaker(bind=provisioned.engine_as(roles.app))() as db:

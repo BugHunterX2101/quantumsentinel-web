@@ -620,6 +620,9 @@ class ShadowSession(Base):
     # Where each symbol's close came from (shadow_runs._cross_check; migration
     # 0028 holds sessions written since to having it, and those before have none).
     provenance = Column(JSON, nullable=True)
+    # What the engine measured on the session's bar (shadow_runs._RISK_KEYS;
+    # migration 0030, with none before it as above).
+    risk = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     write_txid = Column(BigInteger, nullable=False)
 

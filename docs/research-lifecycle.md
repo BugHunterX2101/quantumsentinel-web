@@ -227,7 +227,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **Catching up.** A session past its deadline is still queued and recorded late, so missed sessions are caught up in date order, one at a time.
   - **Retries.** A session refused with `422` is never queued again. One refused otherwise, or cancelled, is queued again `SHADOW_RETRY_PAUSE_SECONDS` later.
   - **Unreviewed years.** A day some calendar cannot answer stops the chain there, and every tick logs it.
-  - **Job slots.** Shadow jobs count toward their owner's active-job limit, so a person at the limit holds back only their own sessions.
+  - **Job slots.** Shadow jobs are outside `RESEARCH_MAX_ACTIVE_JOBS_PER_USER` and do not count toward it: the owner's research can neither hold a session back past its deadline nor lose a slot to one. They are bounded by the scheduler instead, at most one queued or running per running deployment, and only a person starts a deployment.
   - **Where no runtime runs** (the development Compose file, the embedded worker), set `SHADOW_SCHEDULER_ENABLED=false`.
 - **What it records.**
   - Each order is the strategy's intent for the next session's close (`fill_model` `next_bar_close`, `execution_environment` `SIMULATION`), netted per symbol.

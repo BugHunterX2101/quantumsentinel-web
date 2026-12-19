@@ -28,6 +28,12 @@ job's row says why it failed, so once research_jobs.purge_finished deletes
 it, the session is queued once more (and refused again, at worst once per
 retention period).
 
+A session is queued whatever its owner's research jobs: the runtime's
+jobs are outside RESEARCH_MAX_ACTIVE_JOBS_PER_USER and do not count toward
+it (research_jobs._outside_limit), so research can neither hold a session
+back past its deadline nor lose a slot to one. What bounds them is this
+loop: at most one queued or running per running deployment.
+
 Misses are not stored here: a session is missed when its row is late, or
 when the calendars say it existed and no row came by its deadline (R7-4).
 """
@@ -149,11 +155,9 @@ def schedule_once(db: Session) -> int:
             db.rollback()
             if not ok:
                 continue
+            # Outside the owner's active-job limit (research_jobs._outside_limit).
             shadow_runs.queue(db, deployment_id, as_of)
             queued += 1
-        except research_jobs.QueueFull:
-            db.rollback()
-            log.warning("shadow scheduler: deployment %s waits: its owner is at the active job limit", deployment_id)
         except shadow_runs.ShadowRunError as exc:
             db.rollback()
             log.info("shadow scheduler: deployment %s not queued: %s", deployment_id, exc)

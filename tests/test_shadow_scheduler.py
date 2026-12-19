@@ -225,7 +225,9 @@ def test_a_stopped_deployments_job_holds_back_no_later_start_of_its_version(clie
         (first["id"], "2024-03-26"), (second["id"], None)]
 
 
-def test_a_person_at_the_job_limit_holds_back_only_their_own_sessions(client, db, market, monkeypatch, caplog):
+def test_a_person_at_the_research_job_limit_still_gets_their_sessions(client, db, market, monkeypatch, caplog):
+    """The runtime's jobs are outside the active-job limit (research_jobs._outside_limit): research at the
+    limit holds back no session, and a session queued takes none of the research's slots."""
     first_user, first = deployed(client, db, monkeypatch)
     _, second = another(
         monkeypatch, lambda email: deployed(client, db, monkeypatch, user=make_user(db, email)), "second@example.com")
@@ -234,11 +236,14 @@ def test_a_person_at_the_job_limit_holds_back_only_their_own_sessions(client, db
         dict, "research_job_helpers:echo_task", "TEST_JOB"))
     research_jobs.enqueue(db, first_user.id, "test_echo", {"n": 1})
     at(monkeypatch, 2024, 3, 31, 12)
-    with caplog.at_level(logging.WARNING, logger=shadow_scheduler.__name__):
-        assert tick(db) == 1
-    assert [j.params_json["deployment_id"] for j in active(db)] == [second["id"]]
-    assert [r.getMessage() for r in caplog.records] == [
-        f"shadow scheduler: deployment {first['id']} waits: its owner is at the active job limit"]
+    with caplog.at_level(logging.INFO, logger=shadow_scheduler.__name__):
+        assert tick(db) == 2
+    assert [j.params_json["deployment_id"] for j in active(db)] == [first["id"], second["id"]]
+    assert [r.getMessage() for r in caplog.records if r.name == shadow_scheduler.__name__] == []
+    # The limit still holds the owner's research, at the one job it had.
+    assert research_jobs.active_jobs(db, first_user.id) == 1
+    with pytest.raises(research_jobs.QueueFull):
+        research_jobs.enqueue(db, first_user.id, "test_echo", {"n": 2})
 
 
 def test_a_deployment_that_cannot_be_scheduled_holds_back_no_other(client, db, market, monkeypatch, caplog):

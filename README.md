@@ -231,6 +231,7 @@ sequenceDiagram
 - A session refused as not ready (`409`, for example a bar not yet published) is queued again by the scheduler, not retried by the worker.
 - A session's labels say what it ran on, for example `single_source`, `sources_disagree`, `bar_gaps`, `no_quote` or `provisional_close`.
 - The session after a provisional close records the history API's close that replaced it, and is labelled `provisional_revised` if the two differ by more than 100 bp.
+- If the history API never publishes that day, later sessions carry the provisional close in their prices, labelled `provisional_carried`, until it does.
 - Both tables are append-only, and each session names the one before it.
 
 ### Hybrid handshake

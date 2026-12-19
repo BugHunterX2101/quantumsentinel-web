@@ -68,10 +68,11 @@ quote's previous close, which is the close of ``as_of`` once the next
 session has opened and traded (live_quotes.SessionQuote). It is taken only
 within FALLBACK_LEAD of the session's deadline, so that the history API has
 the first chance, for a symbol whose history reaches the session before
-``as_of``, and only when the quote's trading period is the next session of
-the symbol's market, that session has opened, and the quote's last trade is
-from it (``_quote_unusable``); otherwise the session waits (409). Each close
-so taken is stored and registered as a one-bar dataset of provider
+``as_of`` (or whose close of it is carried, below), and only when the
+quote's trading period is the next session of the symbol's market, that
+session has opened, and the quote's last trade is from it
+(``_quote_unusable``); otherwise the session waits (409). Each close so
+taken is stored and registered as a one-bar dataset of provider
 ``yahoo_quote`` (dataset_providers.YahooQuoteCloses) that the symbol's
 provenance names, with status ``provisional``, and it is checked against the
 second sources as any close is. The next session, whose snapshot holds the
@@ -81,14 +82,31 @@ replacement is recorded, not a trigger (design decision 7). It continues the
 book restated in its snapshot's units, but a provisional close is not a bar
 of the earlier snapshot: restated by it, a holding would be scaled by the
 revision to keep its provisional value. So the fallback also records the
-symbol's close of the session before (``anchor``), a final bar in both
+last close the history API has published for the symbol (``anchor``: the
+session before's, unless that one is carried), a final bar in both
 snapshots, and the next session restates that holding by the change of that
 close alone (``_restatable``): the revision moves the book's value at the
 next session's first bar, as a price move does, never its share count. An
 order filled at a provisional close stays filled at it; ``replaced`` gives
-the difference. If the history API never publishes the day,
-the next session waits for it, as before the fallback; carrying a
-provisional close into later sessions is a follow-up.
+the difference.
+
+If the history API never publishes the day (Yahoo leaves sessions out for
+good: VOD.L's of 2026-07-30 and HSBA.L's of 2026-04-13 were still missing on
+2026-12-18), the provisional close is carried forward (``_carry``). The next
+session waits for the history API until FALLBACK_LEAD ahead of its own
+deadline, as the fallback does; then it splices the close into its prices,
+read back from the quote API's dataset that holds it and restated into its
+snapshot's units by the change of its anchor's close, so the book continues
+on the close it was marked at, and the strategy sees the prices the earlier
+session acted on. Each later session whose snapshot still lacks the day
+carries it again, at once, until the history API publishes it (``replaced``
+then records it, in the session that first reads it) or the day, or the
+anchor, leaves the period's window (``_restatable_from``). A session that
+carries one says so (``carried``: the day, the quote API's close and its
+dataset, the anchor and the close as spliced) and is labelled
+``provisional_carried``, and ``bar_gaps`` for the gap in the history. A
+session that got no close from either API has nothing to carry: it is missed
+(design decision 7), and the deployment waits.
 
 Every session carries the labels ``execution_environment`` SIMULATION and
 ``fill_model`` next_bar_close, and ``labels`` lists what else qualifies it
@@ -138,12 +156,17 @@ NO_QUOTE = "no_quote"                  # an order it stages has no live quote
 PROVISIONAL_CLOSE = "provisional_close"      # a close it ran on came from the quote API (the fallback)
 PROVISIONAL_REVISED = "provisional_revised"  # a provisional close it replaced differs from the history
 #                                              API's by more than CROSS_CHECK_TOLERANCE_BP
+PROVISIONAL_CARRIED = "provisional_carried"  # its prices hold an earlier session's provisional close
+#                                              that the history API has not published (``carried``)
 LABELS = frozenset({SINGLE_SOURCE, SOURCES_DISAGREE, CURRENCY_MIXED, BARS_UNCHECKED, BAR_GAPS, NO_QUOTE,
-                    PROVISIONAL_CLOSE, PROVISIONAL_REVISED})
+                    PROVISIONAL_CLOSE, PROVISIONAL_REVISED, PROVISIONAL_CARRIED})
 
 # Where a session's closes came from (``provenance``, migration 0028).
 # v2 (R7-3c-3): each symbol's ``fallback`` and the session's ``replaced``.
-PROVENANCE_SCHEME = "qs-shadow-provenance-v2"
+# v3 (R7-4a): the session's ``carried``.
+PROVENANCE_SCHEME = "qs-shadow-provenance-v3"
+# The schemes whose provisional closes a later session continues (``_pending``).
+_PENDING_SCHEMES = frozenset({"qs-shadow-provenance-v2", PROVENANCE_SCHEME})
 PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
 FALLBACK_SOURCE = dataset_providers.YahooQuoteCloses.name  # the quote API's closes (the fallback)
 # How long before a session's deadline a close may come from the quote API.
@@ -249,23 +272,35 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
             "period": deployment.period, "initial_capital": deployment.initial_capital,
             "previous": None if previous is None else {"seq": previous.seq, "as_of": previous.as_of.isoformat(),
                                                        "end_state": previous.end_state,
-                                                       "provisional": _provisional_closes(previous.provenance),
+                                                       "pending": _pending(previous.provenance,
+                                                                           previous.as_of.isoformat()),
                                                        "anchors": _anchors(previous.provenance)}}
 
 
-def _provisional_closes(provenance) -> dict[str, float]:
-    """The closes a recorded session took from the quote API, {symbol:
-    close}; none in a provenance of an earlier scheme, or none at all."""
-    if not (isinstance(provenance, dict) and provenance.get("scheme") == PROVENANCE_SCHEME):
-        return {}
-    return {entry["symbol"]: entry["close"] for entry in provenance["symbols"] if entry["status"] == PROVISIONAL}
+def _pending(provenance, as_of: str) -> list[dict]:
+    """The provisional closes a recorded session of ``as_of`` leaves to the
+    next one, the history API's close of which no session has read yet: each
+    it carried, then each it took from the quote API itself, so in the order
+    of their days and then of the universe. Each is {symbol, as_of,
+    provisional (the quote API's close), dataset_id (the dataset that holds
+    it), anchor ({as_of, close}: the history API's last close before it, in
+    the snapshot of the session that took it)}. None in a provenance of an
+    earlier scheme than v2, or none at all."""
+    if not (isinstance(provenance, dict) and provenance.get("scheme") in _PENDING_SCHEMES):
+        return []
+    carried = [{key: entry[key] for key in ("symbol", "as_of", "provisional", "dataset_id", "anchor")}
+               for entry in provenance.get("carried", [])]
+    taken = [{"symbol": entry["symbol"], "as_of": as_of, "provisional": entry["close"],
+              "dataset_id": entry["fallback"]["dataset_id"], "anchor": dict(entry["fallback"]["anchor"])}
+             for entry in provenance["symbols"] if entry["status"] == PROVISIONAL]
+    return carried + taken
 
 
 def _anchors(provenance) -> dict[str, list]:
     """The anchor of each close a recorded session took from the quote API,
-    {symbol: [day, close]}: the symbol's close of the session before, in that
-    session's snapshot (``_fallback``); none as in _provisional_closes."""
-    if not (isinstance(provenance, dict) and provenance.get("scheme") == PROVENANCE_SCHEME):
+    {symbol: [day, close]}: the history API's last close before it, in that
+    session's snapshot (``_fallback``); none as in _pending."""
+    if not (isinstance(provenance, dict) and provenance.get("scheme") in _PENDING_SCHEMES):
         return {}
     return {entry["symbol"]: [entry["fallback"]["anchor"]["as_of"], entry["fallback"]["anchor"]["close"]]
             for entry in provenance["symbols"] if entry["status"] == PROVISIONAL}
@@ -464,7 +499,7 @@ def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: 
                         "status": PROVISIONAL if fallback is not None else _status(found_checks),
                         "checks": found_checks, "fallback": fallback})
     return {"scheme": PROVENANCE_SCHEME, "primary": PRIMARY_SOURCE, "tolerance_bp": CROSS_CHECK_TOLERANCE_BP,
-            "symbols": entries, "replaced": []}
+            "symbols": entries, "replaced": [], "carried": []}
 
 
 def _provenance_labels(provenance: dict) -> set[str]:
@@ -481,6 +516,10 @@ def _provenance_labels(provenance: dict) -> set[str]:
         labels.add(PROVISIONAL_CLOSE)
     if any(r["diff_bp"] > CROSS_CHECK_TOLERANCE_BP for r in provenance["replaced"]):
         labels.add(PROVISIONAL_REVISED)
+    if provenance["carried"]:
+        # The history has no close of each carried day. The bar checks see a gap only between two
+        # closes it has (market_data.bar_report), so not one of the days just before this session.
+        labels |= {PROVISIONAL_CARRIED, BAR_GAPS}
     return labels
 
 
@@ -499,10 +538,11 @@ def _unpublished(raw: pd.DataFrame, tickers: list[str], as_of: dt.date) -> list[
     return lacking
 
 
-def _last_close_day(raw: pd.DataFrame, ticker: str) -> dt.date | None:
-    """The last session of ``raw`` with a usable close of ``ticker``."""
+def _last_close_day(raw: pd.DataFrame, ticker: str, leaving_out: set[dt.date] = frozenset()) -> dt.date | None:
+    """The last session of ``raw`` with a usable close of ``ticker``, the
+    days ``leaving_out`` aside."""
     close = pd.to_numeric(raw[("Close", ticker)], errors="coerce")
-    close = close[close.notna() & (close > 0)]
+    close = close[close.notna() & (close > 0)].drop([pd.Timestamp(day) for day in leaving_out], errors="ignore")
     return close.index.max().date() if len(close) else None
 
 
@@ -551,13 +591,16 @@ def _utc_iso(epoch: float) -> str:
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat()
 
 
-def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str], as_of: dt.date,
-              deadline: dt.datetime, now: dt.datetime) -> tuple[dict[str, float], dict[str, dict]]:
+def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str], carried: list[dict],
+              as_of: dt.date, deadline: dt.datetime, now: dt.datetime) -> tuple[dict[str, float], dict[str, dict]]:
     """Closes of ``as_of`` from the quote API for the ``lacking`` tickers,
     whose history API has none yet (module docstring): ({ticker: close},
     {ticker: its provenance ``fallback``}). The closes are stored and
     registered as a snapshot of provider FALLBACK_SOURCE
     (MarketData.cross_check), and each is the close that snapshot holds.
+    Each is anchored on the last close of ``raw`` that is not one of
+    ``carried`` (``_carry``, already in ``raw``): a carried close is no final
+    bar, and anchored on one, a holding would be rescaled by its revision.
     Refused with 409, so that the session is queued again, before
     FALLBACK_LEAD ahead of ``deadline`` and when any one ticker's quote does
     not give the close."""
@@ -588,7 +631,10 @@ def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str
             raise TaskError(409, f"{waiting}, and the quote API gives no close of it for {ticker}: {reason}")
         identity, instrument = listing
         quotes[ticker] = quote
-        anchors[ticker] = {"as_of": before.isoformat(), "close": float(raw[("Close", ticker)][pd.Timestamp(before)])}
+        # There is one: ``before`` itself, or the anchor of the close carried on it (_carry).
+        final = _last_close_day(raw, ticker, {dt.date.fromisoformat(c["as_of"]) for c in carried
+                                              if c["symbol"] == ticker})
+        anchors[ticker] = {"as_of": final.isoformat(), "close": _close_in(raw, ticker, final)}
         closes.append(dataset_providers.QuoteClose(ticker, as_of, quote.previous_close, identity.family,
                                                    identity.session_boundary, instrument))
     request = dataset_providers.SnapshotRequest(tuple(lacking), as_of, as_of + dt.timedelta(days=1))
@@ -604,6 +650,94 @@ def _fallback(data: market_data.MarketData, raw: pd.DataFrame, lacking: list[str
                       "quote_time": _utc_iso(quotes[ticker].market_time),
                       "period_start": _utc_iso(quotes[ticker].period_start),
                       "anchor": anchors[ticker]} for ticker in lacking})
+
+
+def _close_in(raw: pd.DataFrame, ticker: str, day: dt.date) -> float | None:
+    """``ticker``'s usable close of ``day`` in ``raw``, or None."""
+    if ("Close", ticker) not in raw.columns:
+        return None
+    value = raw[("Close", ticker)].get(pd.Timestamp(day), float("nan"))
+    value = None if pd.isna(value) else float(value)
+    return value if _positive(value) else None
+
+
+def _window_first(raw: pd.DataFrame, tickers: list[str]) -> dt.date | None:
+    """The first session of ``raw`` on which every one of ``tickers`` has a
+    usable close: where the panel starts (historical_data.aligned_panel).
+    Splicing closes of that day or later leaves it where it is."""
+    rows = [pd.to_numeric(raw[("Close", t)], errors="coerce") if ("Close", t) in raw.columns
+            else pd.Series(float("nan"), index=raw.index) for t in tickers]
+    close = pd.concat(rows, axis=1)
+    usable = (close > 0).all(axis=1)
+    return close.index[usable].min().date() if usable.any() else None
+
+
+def _restatable_from(raw: pd.DataFrame, pending: list[dict]) -> pd.DataFrame:
+    """``raw`` from its first session on which no close of ``pending`` would
+    be carried (``_carry``) without its anchor. Once the window starts after
+    the anchor of a close the history API has still not published, that close
+    cannot be restated into ``raw``'s units, and no retry brings the anchor
+    back: the window follows from the session's date. An anchor is the
+    symbol's last published close before the day, or before a run of days
+    just left out, so the days this drops are the window's first few.
+    ``pending`` is in the order of its days (``_pending``)."""
+    for p in pending:
+        day = dt.date.fromisoformat(p["as_of"])
+        if (len(raw) and dt.date.fromisoformat(p["anchor"]["as_of"]) < raw.index.min().date()
+                and _close_in(raw, p["symbol"], day) is None):
+            raw = raw[raw.index > pd.Timestamp(day)]
+    return raw
+
+
+def _carry(raw: pd.DataFrame, tickers: list[str], pending: list[dict], last: str, deadline: dt.datetime,
+           now: dt.datetime) -> tuple[list[dict], list[dict]]:
+    """Which of ``pending`` (``_pending``: the provisional closes the
+    deployment's last session, of ``last``, leaves) this session carries,
+    because the history API has still not published them in ``raw``, and
+    which it records as replaced (module docstring): (carried, to replace),
+    each in ``pending``'s order. One of a day before the period's window
+    (``_window_first``) is neither: it can no longer reach a session's
+    prices. One of ``last`` itself is carried only from FALLBACK_LEAD ahead
+    of ``deadline``, so that the history API has the first chance: before,
+    the session waits (409). Each carried close is read back from the quote
+    API's dataset that holds it, and restated into ``raw``'s units by the
+    change of its anchor's close (``_restatable`` does the same for the
+    book): it is entered as ``close``. A missing anchor holds the session
+    back (409), as it does the restatement."""
+    first = _window_first(raw, tickers)
+    if first is None:
+        return [], []
+    carried, replace, store = [], [], None
+    for p in pending:
+        day = dt.date.fromisoformat(p["as_of"])
+        if day < first:
+            continue
+        if _close_in(raw, p["symbol"], day) is not None:
+            replace.append(p)
+            continue
+        opens = deadline - FALLBACK_LEAD
+        if p["as_of"] == last and now < opens:
+            raise TaskError(409, f"The prices of {last}, the deployment's last session, are not all in today's data: "
+                                 f"the history API has not published the close of {p['symbol']}, which came from the "
+                                 f"quote API; it is carried forward from {opens.isoformat()}")
+        if store is None:
+            from ..config import DATASET_ROOT
+            store = dataset_store.DatasetStore(DATASET_ROOT)
+        try:
+            stored = _closes_on([(p["dataset_id"], store.get(p["dataset_id"]))], day).get(p["symbol"])
+        except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
+            log.error("shadow session: the quote API's dataset %s could not be read back: %s", p["dataset_id"], exc)
+            stored = None
+        if stored is None or stored[1] != p["provisional"]:
+            raise TaskError(500, f"The quote API's close of {p['symbol']} on {p['as_of']} could not be read back")
+        anchor_day = dt.date.fromisoformat(p["anchor"]["as_of"])
+        later = _close_in(raw, p["symbol"], anchor_day)
+        if later is None:
+            raise TaskError(409, f"The close of {p['symbol']} on {p['anchor']['as_of']}, from which its provisional "
+                                 f"close of {p['as_of']} is restated, is not in today's data")
+        carried.append({**p, "anchor": dict(p["anchor"]),
+                        "close": p["provisional"] * later / p["anchor"]["close"]})
+    return carried, replace
 
 
 def _spliced(raw: pd.DataFrame, as_of: dt.date, closes: dict[str, float]) -> pd.DataFrame:
@@ -689,8 +823,8 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         as_of, probe_markets, probe = _first_as_of(tickers)
     else:
         as_of = req.as_of
-    # The last session's closes that came from the quote API: this session records their replacement.
-    provisional = (previous.get("provisional") or {}) if previous is not None else {}
+    # The provisional closes the last session leaves (_pending): this session replaces or carries each.
+    pending = (previous.get("pending") or []) if previous is not None else []
     anchors = (previous.get("anchors") or {}) if previous is not None else {}
     with market_data.session(None, until=as_of) as data:
         try:
@@ -714,10 +848,16 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         deadline, markets = _deadline(tickers, instruments, as_of)
         if probe is not None and markets != probe_markets:
             raise TaskError(409, "The universe's markets changed between two reads of its prices; run it again")
+        raw = _restatable_from(raw, pending)
+        carried, to_replace = ([], []) if not pending else _carry(raw, tickers, pending, previous["as_of"],
+                                                                  deadline, market_data.utcnow())
+        for day in sorted({c["as_of"] for c in carried}):
+            raw = _spliced(raw, dt.date.fromisoformat(day),
+                           {c["symbol"]: c["close"] for c in carried if c["as_of"] == day})
         fallbacks = {}
         lacking = _unpublished(raw, tickers, as_of)
         if lacking:
-            quoted, fallbacks = _fallback(data, raw, lacking, as_of, deadline, market_data.utcnow())
+            quoted, fallbacks = _fallback(data, raw, lacking, carried, as_of, deadline, market_data.utcnow())
             raw = _spliced(raw, as_of, quoted)
         panel = _aligned_strategy_panel(raw, tickers)
         dates = panel.date_strings()
@@ -726,8 +866,10 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         # The panel's last session is as_of (just checked), so these are the closes of as_of.
         provenance = _cross_check(data, tickers, instruments, as_of,
                                   {t: float(panel.close[t].to_numpy(dtype=float)[-1]) for t in tickers}, fallbacks)
-        # The history API's closes of the last session, as its datasets hold them, for the provisional ones.
-        confirmed = _closes_on(data.datasets_used(), dt.date.fromisoformat(previous["as_of"])) if provisional else {}
+        provenance["carried"] = carried
+        # The history API's closes of each day whose provisional close is replaced, as its datasets hold them.
+        confirmed = {day: _closes_on(data.datasets_used(), dt.date.fromisoformat(day))
+                     for day in {p["as_of"] for p in to_replace}}
         record = data.record()
     if probe is not None:
         # Registered with the session's own (dataset_registry.record_market_data), so a recorded session
@@ -747,19 +889,16 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
             raise TaskError(409, f"The session of {before} comes before {as_of.isoformat()} and has not run; "
                                  "it must run first")
         if before < previous["as_of"]:
-            pending = (f"; the history API has not published the closes of {', '.join(sorted(provisional))}, "
-                       "which came from the quote API") if provisional else ""
             raise TaskError(409, f"The prices of {previous['as_of']}, the deployment's last session, are not all "
-                                 f"in today's data{pending}")
-        for ticker in tickers:
-            if ticker not in provisional:
-                continue
-            if ticker not in confirmed:  # the panel holds the session, so a dataset read holds its bar
-                raise TaskError(500, f"The history API's close of {ticker} on {previous['as_of']} was not found")
-            dataset_id, close, _ = confirmed[ticker]
+                                 "in today's data")
+        for p in to_replace:
+            found = confirmed[p["as_of"]].get(p["symbol"])
+            if found is None:  # raw holds its close (_carry), so a dataset read holds its bar
+                raise TaskError(500, f"The history API's close of {p['symbol']} on {p['as_of']} was not found")
+            dataset_id, close, _ = found
             provenance["replaced"].append({
-                "symbol": ticker, "as_of": previous["as_of"], "provisional": provisional[ticker],
-                "dataset_id": dataset_id, "close": close, "diff_bp": _diff_bp(close, provisional[ticker])})
+                "symbol": p["symbol"], "as_of": p["as_of"], "provisional": p["provisional"],
+                "dataset_id": dataset_id, "close": close, "diff_bp": _diff_bp(close, p["provisional"])})
         restated = {t: closes[t][last - 1] for t in tickers}
         book = _restatable(previous["end_state"], anchors, raw, restated)
         try:
@@ -815,10 +954,11 @@ def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
     return list(strategy_spec.compile_spec(strategy_registry.spec_of(version)).tickers)
 
 
-_PROVENANCE_KEYS = {"scheme", "primary", "tolerance_bp", "symbols", "replaced"}
+_PROVENANCE_KEYS = {"scheme", "primary", "tolerance_bp", "symbols", "replaced", "carried"}
 _ENTRY_KEYS = {"symbol", "close", "status", "checks", "fallback"}
 _FALLBACK_KEYS = {"source", "dataset_id", "quote_time", "period_start", "anchor"}
 _REPLACED_KEYS = {"symbol", "as_of", "provisional", "dataset_id", "close", "diff_bp"}
+_CARRIED_KEYS = {"symbol", "as_of", "provisional", "dataset_id", "anchor", "close"}
 
 
 def _anchor_ok(anchor, as_of: dt.date) -> bool:
@@ -845,7 +985,7 @@ def _aware_time(value) -> bool:
 
 
 def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as_of: dt.date, labels: list[str],
-                   orders: list[dict], used: list[str], previous: tuple[str | None, dict] | None) -> bool:
+                   orders: list[dict], used: list[str], previous: tuple[list[dict], str] | None) -> bool:
     """Whether a job process's ``provenance`` holds together:
 
     * one entry per symbol of the universe, in its order;
@@ -860,15 +1000,25 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
       otherwise the one its checks give;
     * each replaced close citing a dataset the session read (``used``, the
       owner's, from PRIMARY_SOURCE), read back to hold that close for the
-      symbol on its day, with its difference recomputed; and, when
-      ``previous`` is given (the last recorded session's as_of and its
-      provisional closes, ``_provisional_closes``), exactly one for each of
-      those closes, in the universe's order, on that day and from that
-      close. finalize_job passes None when the job process continued
-      another session than the last one recorded, and then refuses it;
-    * the labels single_source, sources_disagree, provisional_close and
-      provisional_revised exactly as the provenance gives them
-      (``_provenance_labels``), and each order sized at its symbol's close.
+      symbol on its day, with its difference recomputed;
+    * each carried close citing a dataset the owner holds from the quote
+      API, read back to hold its quote API's close for the symbol on its
+      day, with an anchor before that day; and
+      no dataset the session read (``used``, each then cited as
+      PRIMARY_SOURCE) holding a close of it, so that a published close is
+      never carried in place of being replaced;
+    * when ``previous`` is given (the provisional closes the last recorded
+      session leaves, ``_pending``, and the first session of the job
+      process's prices), each of those closes of a day from that first
+      session on replaced or carried, once, in their order, from the same
+      close (and, carried, the same dataset and anchor), and nothing else.
+      finalize_job passes None when the job process continued another
+      session than the last one recorded, and then refuses it;
+    * the labels single_source, sources_disagree, provisional_close,
+      provisional_revised and provisional_carried exactly as the provenance
+      gives them (``_provenance_labels``), with bar_gaps where it gives that
+      (the bar checks give it too), and each order sized at its symbol's
+      close.
 
     So a verified or disagree status rests on bars the runtime read back,
     from every second source of the set, not the ones a job process chose
@@ -881,9 +1031,9 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
     if not (isinstance(provenance, dict) and set(provenance) == _PROVENANCE_KEYS
             and provenance["scheme"] == PROVENANCE_SCHEME and provenance["primary"] == PRIMARY_SOURCE
             and provenance["tolerance_bp"] == CROSS_CHECK_TOLERANCE_BP and isinstance(provenance["symbols"], list)
-            and isinstance(provenance["replaced"], list)):
+            and isinstance(provenance["replaced"], list) and isinstance(provenance["carried"], list)):
         return False
-    entries, replaced = provenance["symbols"], provenance["replaced"]
+    entries, replaced, carried = provenance["symbols"], provenance["replaced"], provenance["carried"]
     if not all(isinstance(e, dict) and set(e) == _ENTRY_KEYS for e in entries):
         return False
     if [e["symbol"] for e in entries] != tickers:
@@ -938,13 +1088,37 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
                 and r["dataset_id"] in used and cite(r["dataset_id"], PRIMARY_SOURCE)):
             return False
         reads.append((r["dataset_id"], day, r["symbol"], r["close"]))
-    if previous is not None:
-        last_as_of, provisional = previous
-        if ([r["symbol"] for r in replaced] != [t for t in tickers if t in provisional]
-                or any(r["as_of"] != last_as_of or r["provisional"] != provisional[r["symbol"]] for r in replaced)):
+    if not all(isinstance(c, dict) and set(c) == _CARRIED_KEYS for c in carried):
+        return False
+    lacking: list[tuple[dt.date, str]] = []  # what no dataset read may hold a close of: (day, symbol)
+    for c in carried:
+        try:
+            day = dt.date.fromisoformat(c["as_of"])
+        except (TypeError, ValueError):
             return False
-    shown = {SINGLE_SOURCE, SOURCES_DISAGREE, PROVISIONAL_CLOSE, PROVISIONAL_REVISED}
-    if shown & set(labels) != _provenance_labels(provenance):
+        if not (c["symbol"] in tickers and _positive(c["close"]) and _positive(c["provisional"])
+                and _anchor_ok(c["anchor"], day) and cite(c["dataset_id"], FALLBACK_SOURCE)):
+            return False
+        reads.append((c["dataset_id"], day, c["symbol"], c["provisional"]))
+        lacking.append((day, c["symbol"]))
+    if lacking and not all(cite(dataset_id, PRIMARY_SOURCE) for dataset_id in used):
+        return False
+    if previous is not None:
+        pending, first = previous
+        expected = {(p["symbol"], p["as_of"]): p for p in pending if p["as_of"] >= first}
+        keys = [(r["symbol"], r["as_of"]) for r in replaced], [(c["symbol"], c["as_of"]) for c in carried]
+        if sorted(keys[0] + keys[1]) != sorted(expected) or any(
+                part != [key for key in expected if key in part] for part in keys):
+            return False
+        if any(r["provisional"] != expected[(r["symbol"], r["as_of"])]["provisional"] for r in replaced):
+            return False
+        if any({k: c[k] for k in ("provisional", "dataset_id", "anchor")}
+               != {k: expected[(c["symbol"], c["as_of"])][k] for k in ("provisional", "dataset_id", "anchor")}
+               for c in carried):
+            return False
+    shown = {SINGLE_SOURCE, SOURCES_DISAGREE, PROVISIONAL_CLOSE, PROVISIONAL_REVISED, PROVISIONAL_CARRIED}
+    given = _provenance_labels(provenance)
+    if not (given <= set(labels) and shown & set(labels) <= given):
         return False
     closes = {entry["symbol"]: entry["close"] for entry in entries}
     if any(order["reference_close"] != closes.get(order["symbol"]) for order in orders):
@@ -963,8 +1137,10 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
     except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
         log.error("shadow provenance: a cited dataset could not be read back: %s", exc)
         return False
-    return all(_closes_on([(dataset_id, blobs[dataset_id])], day).get(symbol, (None, None))[1] == close
-               for dataset_id, day, symbol, close in reads)
+    history = [(dataset_id, blobs[dataset_id]) for dataset_id in used] if lacking else []
+    return (all(_closes_on([(dataset_id, blobs[dataset_id])], day).get(symbol, (None, None))[1] == close
+                for dataset_id, day, symbol, close in reads)
+            and not any(_positive(_closes_on(history, day).get(symbol, (None, None))[1]) for day, symbol in lacking))
 
 
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):
@@ -986,7 +1162,7 @@ def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict
         markets = result["markets"]
         last = previous.as_of.isoformat() if previous else None
         # What the job process's replacements must account for, when it continued the last session recorded.
-        replaces = ((last, _provisional_closes(previous.provenance) if previous else {})
+        replaces = ((_pending(previous.provenance, last) if previous else [], result["sessions"]["first"])
                     if result["previous_as_of"] == last else None)
         # A first session (no as_of asked) picked its date, and continued no book.
         ok = (result["deployment_id"] == deployment.id and result["as_of"] == as_of.isoformat()

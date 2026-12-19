@@ -98,8 +98,8 @@ def test_closes_two_sources_agree_on_are_verified_and_the_session_is_not_single_
 
     # The second source is asked for the session's day alone, for every symbol of the universe.
     assert sorted(calls) == [(t, dt.date(2024, 2, 21), dt.date(2024, 2, 22)) for t in ("AAA", "BBB", "CCC")]
-    assert (provenance["scheme"], provenance["primary"], provenance["tolerance_bp"], provenance["replaced"]) == (
-        "qs-shadow-provenance-v2", "yahoo", 100.0, [])
+    assert (provenance["scheme"], provenance["primary"], provenance["tolerance_bp"], provenance["replaced"],
+            provenance["carried"]) == ("qs-shadow-provenance-v3", "yahoo", 100.0, [], [])
     assert [e["symbol"] for e in provenance["symbols"]] == ["AAA", "BBB", "CCC"]
     owned = held(db, user)
     for entry in provenance["symbols"]:
@@ -498,7 +498,7 @@ def test_a_session_whose_pairs_are_all_verified_is_not_single_source():
     agrees = [{"source": s, "dataset_id": f"ds-{s}", "close": 1.0, "diff_bp": 0.0, "agrees": True}
               for s in ("coinbase", "kraken")]
     provenance = {"symbols": [{"symbol": t, "status": "verified", "checks": agrees, "fallback": None}
-                              for t in ("BTC-USD", "ETH-USD")], "replaced": []}
+                              for t in ("BTC-USD", "ETH-USD")], "replaced": [], "carried": []}
     assert shadow_runs._provenance_labels(provenance) == set()
     provenance["symbols"].append({"symbol": "SOL-USD", "status": "single_source",
                                   "checks": [agrees[0], {"source": "kraken", "reason": "no bar"}], "fallback": None})

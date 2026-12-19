@@ -520,6 +520,12 @@ def test_a_carried_close_whose_anchor_left_the_window_does_not_stop_the_deployme
     ran_on = {symbol: [close_of(symbol, day) for day in (T, FILL)] for symbol in SYMBOLS}
     assert sessions(db)[-1].bars_sha256 == shadow_runs.bars_sha256([T, FILL], ran_on)
 
+    # The next session runs FILL's again, which starts its prices after the 25th as it did.
+    serve(monkeypatch, tmp_path, NEXT, at("2024-04-01", 12), rowless={second: "BBB"})
+    view = run(db, deployment["id"], NEXT)
+    assert view["status"] == "succeeded", view["error"]
+    assert view["result"]["previous_as_of"] == FILL
+
 
 def test_the_provisional_closes_of_a_v2_session_are_still_pending():
     """Sessions recorded before carrying existed (scheme v2) hand their

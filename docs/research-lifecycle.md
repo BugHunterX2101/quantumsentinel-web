@@ -190,6 +190,10 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
   - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the triggers are, in the order the stop names one when several hold:
     - **A run error (`run_error`), at once:** a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers).
+    - **A session not reproduced by its own record (`not_reproducible`), at once:** before a session continues a book, the runtime runs the session that left it again, from the datasets, closes and book that one recorded. It must give the same prices (`bars_sha256`), book and orders.
+      - So a release that changes how prices are read or a spec is run, without changing `ENGINE_VERSION`, demotes every deployment that has recorded a session. Treat such a change as an engine change.
+      - A dataset that cannot be read back does not demote at once: the session is refused with `500` and queued again, and counts as missed after its deadline.
+      - A session recorded on another engine version is not run again; `engine_mismatch` names that.
     - **Its equity used up (`equity_exhausted`):** a session measured it at zero or below.
     - **A declared risk limit passed (`risk_breach`):** the deployment is held to its version's `risk_limits`, measured as validation measures the backtest.
       - `max_drawdown_bps`: a session's fall from the highest equity so far, the initial capital included.

@@ -164,8 +164,8 @@ class TestQuoteFetching:
 
     def test_a_failed_fetch_keeps_the_last_good_price_as_the_mark(self, provider):
         assert trading_service.get_last_price("HELD") == 250.0
-        price, fetched_at, market_time = trading_service._price_cache["HELD"]
-        trading_service._price_cache["HELD"] = (price, fetched_at - trading_service.PRICE_CACHE_TTL, market_time)
+        price, fetched_at, *rest = trading_service._price_cache["HELD"]
+        trading_service._price_cache["HELD"] = (price, fetched_at - trading_service.PRICE_CACHE_TTL, *rest)
         provider["price"] = None
         with pytest.raises(trading_service.MarketDataUnavailable):
             trading_service.get_last_price("HELD")

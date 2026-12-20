@@ -39,7 +39,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 
 | Variable | Default | Notes |
 |---|---|---|
-| `PAPER_INITIAL_CASH` | `100000` | Starting cash of every paper account; clients cannot choose it |
+| `PAPER_INITIAL_CASH` | `100000` | Starting cash of every paper account, in US dollars; clients cannot choose it |
 | `PAPER_MAX_POSITION_FRACTION` | `0.05` | Per-asset cap as a fraction of equity |
 | `ORDER_SWEEPER_ENABLED`, `ORDER_SWEEP_INTERVAL_SECONDS` | `true`, `5` | Background fills of resting orders; reads never fill |
 | `MAX_QUOTE_AGE_SECONDS` | `1200` | An order executes only against a quote whose last trade (exchange timestamp) is at most this old: admits ~15-minute-delayed feeds, excludes a closed market's last close |

@@ -54,6 +54,12 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     if cached_response is not None:
         return cached_response
 
+    # A buy takes the price from a dollar account, so the price has to be in
+    # dollars. Shares bought before this was checked can still be sold.
+    currency = trading_service.quote_currency(req.asset) if req.side == "buy" else paper_broker.CURRENCY
+    if currency not in (None, paper_broker.CURRENCY):
+        raise HTTPException(400, paper_broker.foreign_buy_refusal(req.asset, currency))
+
     # One strict price observation drives both the risk checks and the fill
     # decision. Without a real price the order is refused — the paper broker
     # never substitutes a guessed price — and it never executes against a
@@ -71,6 +77,8 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         last_price, quote_stale = exc.price, True
     except trading_service.MarketDataUnavailable as exc:
         raise HTTPException(503, f"no current market price for {req.asset}; order not accepted") from exc
+    if currency is None:
+        raise HTTPException(503, f"the currency of {req.asset}'s price is unknown; order not accepted")
 
     positions = portfolio_service.get_positions_with_pnl(db, user_id)
     position = next((p for p in positions if p["asset"] == req.asset), None)

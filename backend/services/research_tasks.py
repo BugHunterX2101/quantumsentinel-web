@@ -31,12 +31,16 @@ RUN_ERROR = "run_error"
 # One refused because the session before it is not reproduced by what it
 # recorded (shadow_runs._replay), on which the decision demotes as well.
 NOT_REPRODUCIBLE = "not_reproducible"
+# One refused because its snapshot restates a final close that the session
+# before it ran on (shadow_runs._restated), on which the decision demotes too.
+BAR_RESTATED = "bar_restated"
 
 
 class TaskError(Exception):
     """A user-facing failure: ``status_code`` and a safe ``detail`` message,
     and ``error_code`` where the status does not say enough (RUN_ERROR,
-    NOT_REPRODUCIBLE), which the failed job keeps (research_jobs.fail)."""
+    NOT_REPRODUCIBLE, BAR_RESTATED), which the failed job keeps
+    (research_jobs.fail)."""
 
     def __init__(self, status_code: int, detail: str, error_code: str | None = None):
         super().__init__(detail)

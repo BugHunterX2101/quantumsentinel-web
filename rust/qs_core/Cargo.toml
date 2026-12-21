@@ -1,0 +1,37 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
+[package]
+name = "qs_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+publish = false
+description = "QuantumSentinel's native L2 order book, matching engine and paper exchange, bit-identical to the Python reference"
+
+[lib]
+name = "_qs_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["python"]
+# The Python module; `cargo test --no-default-features` tests the pure core.
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "=0.28.3", optional = true, features = ["extension-module", "abi3-py312", "generate-import-lib"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+# Never "abort": the loader's auto mode catches a panic and runs the reference.
+panic = "unwind"
+
+# The release build with integer overflow checks and debug assertions on, for
+# the parity fuzz runs: a port defect then panics instead of diverging.
+[profile.parity]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+lto = "thin"

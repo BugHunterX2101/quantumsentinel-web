@@ -348,8 +348,16 @@ class TestFetchPair:
             def history(**kwargs):
                 calls.append(kwargs)
                 return frame
-            monkeypatch.setattr(copy, "yf", SimpleNamespace(
-                Ticker=lambda symbol: SimpleNamespace(history=history, history_metadata=meta)))
+
+            class Ticker:
+                def __init__(self, symbol):
+                    self.history = history
+
+                @property
+                def history_metadata(self):
+                    calls.append("metadata")
+                    return meta
+            monkeypatch.setattr(copy, "yf", SimpleNamespace(Ticker=Ticker))
             return copy._fetch_pair("JPY=X"), calls
         return run
 
@@ -357,11 +365,13 @@ class TestFetchPair:
         index = pd.DatetimeIndex(["2026-12-16 12:00", "2026-12-16 12:05"], tz="Europe/London")
         (got, meta), calls = fetch(pd.DataFrame({"Close": [150.0, 151.0]}, index=index), {"currency": "JPY"})
         assert got == [(NOW, 150.0), (NOW + 300, 151.0)] and meta == {"currency": "JPY"}
-        assert calls == [{"period": "5d", "interval": "5m", "timeout": 10}]
+        assert calls == [{"period": "5d", "interval": "5m", "timeout": 10}, "metadata"]
 
-    @pytest.mark.parametrize("frame", [None, pd.DataFrame()])
-    def test_an_empty_answer_has_no_bars(self, fetch, frame):
-        assert fetch(frame, None)[0] == ([], {})
+    @pytest.mark.parametrize("frame", [None, pd.DataFrame(), pd.DataFrame({"Close": []})])
+    def test_an_empty_answer_costs_no_further_request(self, fetch, frame):
+        # yfinance fetches again when asked for the metadata of an empty answer.
+        got, calls = fetch(frame, {"currency": "JPY"})
+        assert got == ([], {}) and "metadata" not in calls
 
 
 def test_no_test_reaches_yahoo_for_a_rate():

@@ -27,7 +27,8 @@ The rules, each measured on live Yahoo data on 2026-12-20, 2026-12-21 and
   too: the check fails closed. So after a weekend gap of more than 2% (the
   only one in two years was the Mexican peso's in February 2025, 2.83%)
   the new week's rate is refused until 15 of its five-minute bars have
-  entered the median, about 75 minutes.
+  entered the median: 75 minutes, or longer for a currency Yahoo updates
+  less often.
 * A rate older than 30 hours of currency trading is refused. Yahoo's
   currency week is closed from Friday 21:00 to Monday 00:00 UTC, and those
   hours do not count. The longest normal silence inside the week is 27
@@ -38,9 +39,10 @@ The rules, each measured on live Yahoo data on 2026-12-20, 2026-12-21 and
   with the reason, the others stay usable, and only an amount in that one
   is refused (RateUnavailable).
 
-A sheet costs one request per pair (25), made at the same time, at most
-once every SHEET_TTL seconds in each server process: every process keeps a
-sheet of its own. Take a sheet before opening a database transaction, never
+A sheet costs one request per pair (25), eight at a time, and yfinance
+sends several more for a pair it finds nothing for. That is at most once
+every SHEET_TTL seconds in each server process: every process keeps a sheet
+of its own. Take a sheet before opening a database transaction, never
 while holding a row lock: it can wait up to FETCH_DEADLINE seconds.
 """
 from __future__ import annotations
@@ -208,14 +210,15 @@ class Sheet:
 
 
 def _fetch_pair(symbol: str) -> tuple[list[tuple[float, object]], dict]:
-    """The network call, one per pair: five days of Yahoo's five-minute
+    """The network call for one pair: five days of Yahoo's five-minute
     closes as (bar start in epoch seconds, close), and the chart's metadata.
     Tests replace it."""
     ticker = yf.Ticker(symbol)
     bars = ticker.history(period="5d", interval="5m", timeout=10)
+    if "Close" not in getattr(bars, "columns", ()) or bars.empty:
+        # Not asked for its metadata: yfinance would send more requests for it.
+        return [], {}
     meta = getattr(ticker, "history_metadata", None) or {}
-    if "Close" not in getattr(bars, "columns", ()):
-        return [], meta
     return [(float(stamp.timestamp()), close) for stamp, close in bars["Close"].items()], meta
 
 

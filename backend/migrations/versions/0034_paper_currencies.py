@@ -76,10 +76,11 @@ HELD = """
     WHERE id = held_id
 """
 
+# A trade that does not exist is the foreign key's to refuse.
 SETTLES = """
     CREATE OR REPLACE FUNCTION qs_entry_in_trade_currency() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-        IF NOT EXISTS (SELECT 1 FROM trades WHERE id = NEW.trade_id AND currency = NEW.currency) THEN
+        IF EXISTS (SELECT 1 FROM trades WHERE id = NEW.trade_id AND currency <> NEW.currency) THEN
             RAISE EXCEPTION 'trade % is not paid in %', NEW.trade_id, NEW.currency
                 USING ERRCODE = 'check_violation';
         END IF;

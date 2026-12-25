@@ -128,6 +128,25 @@ class TestMovements:
         assert entries(db, user_id) == [OPENING, ("buy", "USD", -298_500_000, buy.id),
                                         ("sell", "USD", 220_500_000, sell.id)]
 
+    def test_only_the_traders_own_dollars_move(self, db, user_id):
+        other = models.User(email="other@example.com", password_hash="x")
+        db.add(other)
+        db.flush()
+        paper_broker.get_or_create_balance(db, user_id)
+        db.add(models.PaperBalance(user_id=user_id, currency="JPY", cash_micros=9, reserved_micros=4))
+        db.flush()
+        db.add(models.PaperEntry(user_id=user_id, currency="JPY", amount_micros=9, reason="opening"))
+        paper_broker.get_or_create_balance(db, other.id)
+        kept = resting(db, other.id, quantity=2)
+        buy, dropped = resting(db, user_id, quantity=3), resting(db, user_id)
+        assert paper_broker.fill_order(db, buy, 100.0).status == "FILLED"
+        assert paper_broker.close_order(db, dropped, "CANCELLED")
+        assert paper_broker.fill_order(db, resting(db, user_id, side="sell"), 100.0).status == "FILLED"
+        assert money(db, user_id) == (START - 200 * MILLION, 0)
+        assert money(db, other.id) == (START, 200 * MILLION) and kept.status == "ACCEPTED"
+        yen = db.get(models.PaperBalance, (user_id, "JPY"))
+        assert (yen.cash_micros, yen.reserved_micros) == (9, 4)
+
     def test_what_moves_no_cash_leaves_no_entry(self, db, user_id):
         cancelled, gapped = resting(db, user_id), resting(db, user_id, quantity=900)
         oversold = resting(db, user_id, side="sell", quantity=1)

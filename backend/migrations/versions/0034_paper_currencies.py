@@ -77,7 +77,7 @@ HELD = """
 """
 
 SETTLES = """
-    CREATE FUNCTION qs_entry_in_trade_currency() RETURNS trigger LANGUAGE plpgsql AS $$
+    CREATE OR REPLACE FUNCTION qs_entry_in_trade_currency() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
         IF NOT EXISTS (SELECT 1 FROM trades WHERE id = NEW.trade_id AND currency = NEW.currency) THEN
             RAISE EXCEPTION 'trade % is not paid in %', NEW.trade_id, NEW.currency

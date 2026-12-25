@@ -11,8 +11,7 @@ were once clamped at zero and the starting cash is configurable.
 The two columns are dropped, not kept beside the new tables: an API process
 of the release before, still running while this is applied, then fails on an
 order instead of moving cash that nothing reads any more. The locks come
-first, in the order a fill takes them, so no fill commits between the copy
-and the drop.
+first, so no fill commits between the copy and the drop.
 
 The entries are append-only (the triggers use migration 0004's function).
 The downgrade puts the dollar balances back and drops the ledger.
@@ -33,10 +32,33 @@ depends_on: Union[str, Sequence[str], None] = None
 
 MONEY = ("cash_micros", "reserved_micros")
 
+# A fill writes its trade and then the cash; a new order reserves the cash and
+# then writes its trade. No order of waiting for the tables suits both: with
+# one table held while waiting for the other, PostgreSQL would abort the
+# migration or the order as a deadlock. So all of them are taken at once or
+# not at all (a failed attempt lets go of what it got), until it works.
+LOCKS = """
+DO $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    LOOP
+        BEGIN
+            LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE NOWAIT;
+            RETURN;
+        EXCEPTION WHEN lock_not_available THEN
+            IF clock_timestamp() > deadline THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(0.02 + 0.03 * random());
+    END LOOP;
+END $$
+"""
+
 
 def upgrade() -> None:
-    op.execute("LOCK TABLE trades IN SHARE ROW EXCLUSIVE MODE")
-    op.execute("LOCK TABLE paper_accounts IN ACCESS EXCLUSIVE MODE")
+    op.execute(LOCKS.format(tables="trades, paper_accounts"))
     op.create_table(
         "paper_balances",
         sa.Column("user_id", sa.String(), nullable=False),
@@ -91,9 +113,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Dropping the ledger drops its foreign key to trades, which locks trades:
-    # taken first, as a fill does, or the two could each wait for the other.
-    op.execute("LOCK TABLE trades, paper_accounts, paper_balances IN ACCESS EXCLUSIVE MODE")
+    # Dropping the ledger drops its foreign key to trades, which locks trades.
+    op.execute(LOCKS.format(tables="trades, paper_accounts, paper_balances, paper_entries"))
     for column in MONEY:
         op.add_column("paper_accounts", sa.Column(column, sa.BigInteger(), nullable=True))
     op.execute("UPDATE paper_accounts a SET cash_micros = b.cash_micros, reserved_micros = b.reserved_micros"

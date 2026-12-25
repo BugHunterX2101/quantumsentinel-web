@@ -349,25 +349,64 @@ class TestMigration:
             assert {name: money(s, name) for name in after} == after
             assert entries(s, "rich") == [("opening", "USD", after["rich"][0], None)]
 
-    def test_a_fill_that_is_committing_is_carried_over(self, old):
-        """The release before is still serving: its open transaction has moved
-        cash, so the migration waits for it before it copies."""
-        done = []
-        thread = threading.Thread(target=lambda: done.append(database.migrate(old)))
-        with old.connect() as fill:
-            fill.execute(text("UPDATE trades SET filled_price = 11 WHERE id = 't1'"))
-            fill.execute(text("UPDATE paper_accounts SET cash_micros = 42, reserved_micros = 0"
-                              " WHERE user_id = 'rich'"))
+    # What a request does in one transaction while the schema changes: its
+    # first step, then its second. {cash} is the table that holds the cash.
+    BUSY = {
+        "a fill": ("UPDATE trades SET status = 'FILLED', filled_price = 1 WHERE id = 't2'",
+                   "UPDATE {cash} SET cash_micros = 42, reserved_micros = 0 WHERE user_id = 'rich'"),
+        "a new order": ("UPDATE {cash} SET cash_micros = 42, reserved_micros = 0 WHERE user_id = 'rich'",
+                        "INSERT INTO trades (id, user_id, asset, side, quantity, status)"
+                        " VALUES ('t3', 'rich', 'AAPL', 'buy', 1, 'PENDING')"),
+        "opening an account": ("SELECT count(*) FROM {cash}", "SELECT count(*) FROM trades"),
+    }
+
+    @pytest.mark.parametrize("request_", BUSY)
+    @pytest.mark.parametrize("change", ["upgrade", "downgrade"])
+    def test_a_request_under_way_neither_deadlocks_nor_loses_its_cash(self, old, change, request_):
+        """The release before is still serving, or this one while it is undone:
+        whichever table the request has first, the migration waits for the
+        whole of it, holding nothing it needs."""
+        with old.begin() as conn:
+            conn.execute(text("INSERT INTO trades (id, user_id, asset, side, quantity, status)"
+                              " VALUES ('t2', 'rich', 'AAPL', 'buy', 1, 'ACCEPTED')"))
+        if change == "downgrade":
+            database.migrate(old)
+        first, second = (step.format(cash="paper_accounts" if change == "upgrade" else "paper_balances")
+                         for step in self.BUSY[request_])
+        failed = []
+
+        def migrate():
+            try:
+                if change == "upgrade":
+                    database.migrate(old)
+                else:
+                    with old.begin() as conn:
+                        command.downgrade(database._alembic_config(conn), "0032")
+            except DBAPIError as exc:
+                failed.append(exc)
+
+        thread = threading.Thread(target=migrate)
+        with old.connect() as request, old.connect() as watch:
+            request.execute(text(first))
             thread.start()
             deadline = time.monotonic() + 20
-            with old.connect() as watch:
-                while not watch.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted"
-                                             " AND relation = 'trades'::regclass")).scalar():
-                    assert time.monotonic() < deadline and thread.is_alive()
-                    time.sleep(0.05)
-            fill.commit()
+            while not watch.execute(text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                    " AND pid <> pg_backend_pid() AND query LIKE '%LOCK TABLE%'"
+                    " AND wait_event_type IN ('Lock', 'Timeout')")).scalar():
+                watch.rollback()
+                assert time.monotonic() < deadline and thread.is_alive()
+                time.sleep(0.02)
+            watch.rollback()
+            request.execute(text(second))
+            request.commit()
         thread.join(60)
-        assert done == [database.head_revision()]
-        with sessionmaker(bind=old)() as s:
-            assert money(s, "rich") == (42, 0)
-            assert paper_broker.ledger_mismatches(s) == []
+        assert not thread.is_alive() and failed == []
+
+        rich = self.ACCOUNTS["rich"] if request_ == "opening an account" else (42, 0)
+        if change == "downgrade":
+            assert self._accounts(old) == {**self.ACCOUNTS, "rich": rich}
+        else:
+            with sessionmaker(bind=old)() as s:
+                assert money(s, "rich") == rich
+                assert paper_broker.ledger_mismatches(s) == []

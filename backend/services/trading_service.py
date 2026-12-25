@@ -18,9 +18,10 @@ import yfinance as yf
 from ..config import MAX_QUOTE_AGE_SECONDS
 from .live_quotes import live_quote as _live_quote, valid_price as _valid_price
 
-# asset -> (price, fetched_at, market_time): market_time is the exchange
-# timestamp (epoch seconds) of the trade, or None when the source gives none.
-_price_cache: dict[str, tuple[float, float, float | None]] = {}
+# asset -> (price, fetched_at, market_time, currency): market_time is the
+# exchange timestamp (epoch seconds) of the trade, currency what the price is
+# counted in; each is None when the source gives none.
+_price_cache: dict[str, tuple[float, float, float | None, str | None]] = {}
 PRICE_CACHE_TTL = 20
 # asset -> when a fetch last found no price. Kept apart from _price_cache so a
 # failure never replaces the last good observation that marks fall back to.
@@ -87,8 +88,9 @@ def _last_close(asset: str) -> float | None:
     return _valid_price(hist["Close"].iloc[-1])
 
 
-def _quote(asset: str) -> tuple[float, float | None]:
-    """(price, market_time), fetched at most every PRICE_CACHE_TTL seconds.
+def _quote(asset: str) -> tuple[float, float | None, str | None]:
+    """(price, market_time, currency), fetched at most every PRICE_CACHE_TTL
+    seconds.
 
     Raises MarketDataUnavailable when no finite positive price exists. That
     outcome is also remembered for QUOTE_FAILURE_TTL seconds: a ticker with
@@ -106,16 +108,16 @@ def _quote(asset: str) -> tuple[float, float | None]:
             return cached
         live = _live_quote(asset)
         if live is not None:
-            price, market_time = live
+            price, market_time, currency = live
         else:
             # A price without a trade time: good for valuation, never executable.
-            price, market_time = _fast_info_price(asset) or _last_close(asset), None
+            price, market_time, currency = _fast_info_price(asset) or _last_close(asset), None, None
             if price is None:
                 _remember_failure(asset, now)
                 raise MarketDataUnavailable(f"no market price available for {asset}")
-        _price_cache[asset] = (price, now, market_time)
+        _price_cache[asset] = (price, now, market_time, currency)
         _quote_failures.pop(asset, None)
-        return price, market_time
+        return price, market_time, currency
 
 
 def _remember_failure(asset: str, now: float) -> None:
@@ -128,12 +130,12 @@ def _remember_failure(asset: str, now: float) -> None:
     _quote_failures[asset] = now
 
 
-def _fresh_quote(asset: str, now: float) -> tuple[float, float | None] | None:
-    """The cached (price, market_time) while it is fresh, else None. Raises
-    MarketDataUnavailable while a recent fetch's failure stands."""
+def _fresh_quote(asset: str, now: float) -> tuple[float, float | None, str | None] | None:
+    """The cached (price, market_time, currency) while it is fresh, else None.
+    Raises MarketDataUnavailable while a recent fetch's failure stands."""
     cached = _price_cache.get(asset)
     if cached and now - cached[1] < PRICE_CACHE_TTL:
-        return cached[0], cached[2]
+        return cached[0], cached[2], cached[3]
     failed_at = _quote_failures.get(asset)
     if failed_at is not None and now - failed_at < QUOTE_FAILURE_TTL:
         raise MarketDataUnavailable(f"no market price available for {asset}")
@@ -146,10 +148,21 @@ def get_last_price(asset: str) -> float:
     Raises StaleMarketData when the last trade is older than that or its time
     is unknown, and MarketDataUnavailable when no finite positive price exists.
     """
-    price, market_time = _quote(asset)
+    price, market_time, _currency = _quote(asset)
     if market_time is None or time.time() - market_time > MAX_QUOTE_AGE_SECONDS:
         raise StaleMarketData(asset, price, market_time, MAX_QUOTE_AGE_SECONDS)
     return price
+
+
+def quote_currency(asset: str) -> str | None:
+    """What ``asset``'s price is counted in, spelled as Yahoo does ("USD",
+    "JPY", "GBp" for pence), or None when its quote names no currency. After a
+    failed fetch it is the one last seen."""
+    try:
+        return _quote(asset)[2]
+    except MarketDataUnavailable:
+        cached = _price_cache.get(asset)
+        return cached[3] if cached else None
 
 
 def get_mark_price(asset: str) -> tuple[float | None, bool]:

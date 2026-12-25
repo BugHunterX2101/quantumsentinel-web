@@ -93,6 +93,19 @@ def _forget_quote_failures():
 
 
 @pytest.fixture(autouse=True)
+def _prices_are_in_dollars():
+    """Many tests fake only ``get_last_price``; reading the currency of such a
+    price would reach the network. tests/test_dollar_buys.py puts the real
+    ``quote_currency`` back. It patches with a MonkeyPatch of its own, for the
+    reason given in ``_research_data_stays_offline``."""
+    from backend.services import trading_service
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(trading_service, "quote_currency", lambda _asset: "USD")
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _research_data_stays_offline():
     """A research task's snapshot never reaches the network in a test: a test
     serves its data with market_helpers.fake_market, or the snapshot fails.

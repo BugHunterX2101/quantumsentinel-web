@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import yfinance as yf
@@ -40,19 +41,31 @@ def valid_price(value) -> float | None:
     return price
 
 
-def live_quote(asset: str) -> tuple[float, float] | None:
-    """Latest regular-session trade: (price, exchange trade time in epoch s),
-    or None when the provider gives no price with a trade time."""
+class LiveQuote(NamedTuple):
+    """A trade: its price, the exchange's time of it in epoch seconds, and
+    what the price is counted in, spelled as Yahoo does: "USD", "JPY", and
+    "GBp" for pence. ``currency`` is None when the response names none."""
+    price: float
+    market_time: float
+    currency: str | None
+
+
+def live_quote(asset: str) -> LiveQuote | None:
+    """Latest regular-session trade, or None when the provider gives no price
+    with a trade time."""
     try:
         ticker = yf.Ticker(asset)
         bars = ticker.history(period="1d", interval="1m")
         meta = getattr(ticker, "history_metadata", None) or {}
     except Exception:
         return None
+    currency = meta.get("currency")
+    if not isinstance(currency, str) or not currency:
+        currency = None
     price = valid_price(meta.get("regularMarketPrice"))
     market_time = meta.get("regularMarketTime")
     if price is not None and isinstance(market_time, (int, float)) and market_time > 0:
-        return price, float(market_time)
+        return LiveQuote(price, float(market_time), currency)
     # No metadata: the last one-minute bar carries both price and time.
     try:
         closes = bars["Close"].dropna()
@@ -62,7 +75,7 @@ def live_quote(asset: str) -> tuple[float, float] | None:
         price = valid_price(closes.iloc[-1])
         stamp = closes.index[-1]
         if price is not None and hasattr(stamp, "timestamp"):
-            return price, float(stamp.timestamp())
+            return LiveQuote(price, float(stamp.timestamp()), currency)
     return None
 
 

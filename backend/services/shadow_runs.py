@@ -1362,6 +1362,51 @@ def _risk_ok(risk, end_state: dict) -> bool:
     return share >= max((abs(quantity) * closes[t] for t, quantity in end_state["positions"]), default=0.0) / equity
 
 
+def list_sessions(db: Session, deployment_id: str, limit: int) -> list[dict]:
+    """The deployment's sessions, newest first: the book each one ended with,
+    what qualifies it, and the orders it intended."""
+    sessions = db.execute(select(models.ShadowSession).where(models.ShadowSession.deployment_id == deployment_id)
+                          .order_by(models.ShadowSession.seq.desc()).limit(limit)).scalars().all()
+    if not sessions:
+        return []
+    orders: dict[dt.date, list[dict]] = {}
+    for order in db.execute(select(models.ShadowOrder)
+                            .where(models.ShadowOrder.deployment_id == deployment_id,
+                                   models.ShadowOrder.as_of >= sessions[-1].as_of)
+                            .order_by(models.ShadowOrder.symbol)).scalars():
+        orders.setdefault(order.as_of, []).append({
+            "symbol": order.symbol, "quantity": order.quantity, "reference_close": order.reference_close,
+            "quote_price": order.quote_price, "quote_at": _utc(order.quote_at), "quote_source": order.quote_source})
+    return [_session_view(session, orders.get(session.as_of, [])) for session in sessions]
+
+
+def _utc(moment: dt.datetime | None) -> str | None:
+    return None if moment is None else moment.astimezone(dt.timezone.utc).isoformat()
+
+
+def _session_view(session: models.ShadowSession, orders: list[dict]) -> dict:
+    book = session.end_state
+    closes = dict(book["closes"])  # finalize_job read the closes, positions and equity, but not the cash (_risk_ok)
+    return {
+        "seq": session.seq,
+        "as_of": session.as_of.isoformat(),
+        "equity": book["equity"],
+        "cash": book.get("cash"),
+        # The engine keeps a closed position at 0.0.
+        "positions": [{"symbol": symbol, "quantity": quantity, "close": closes[symbol]}
+                      for symbol, quantity in sorted(book["positions"]) if quantity],
+        "orders": orders,
+        "labels": session.labels,
+        "markets": session.markets,
+        "engine_version": session.engine_version,
+        "late": session.late,
+        "deadline_at": _utc(session.deadline_at),
+        "recorded_at": _utc(session.created_at),
+        "execution_environment": session.execution_environment,
+        "fill_model": session.fill_model,
+    }
+
+
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):
     """Record the session the job process ran, with its orders, if its
     deployment still runs and nothing was recorded for it meanwhile."""

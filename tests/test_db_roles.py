@@ -28,6 +28,7 @@ from backend.database import (Base, _alembic_config, _configure_session, current
 from backend.services import (backtest_service, event_simulator, fx_rates, fx_sheets, paper_broker, research_jobs,
                               security_service, strategy_registry, strategy_spec)
 from conftest import _admin, _libpq, schema_url
+from currency_helpers import sheet
 from model_fake import model_api  # noqa: F401 - the adversarial model
 from research_job_helpers import InlineJobProcess
 from test_strategy_spec import spec
@@ -241,9 +242,10 @@ def test_the_app_role_is_refused_everything_but_its_own_rows(provisioned):
     assert app.execute("SELECT version_num FROM alembic_version").fetchone() == (head_revision(),)
 
 
-def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned):
-    """An account opened, a buy filled and the ledger checked as qs_app,
-    which may add an entry but neither change nor remove one."""
+def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned, monkeypatch):
+    """An account opened, a buy in dollars and one in yen filled, valued at
+    the rates saved with it, and the ledger checked as qs_app, which may add
+    an entry but neither change nor remove one."""
     sessions = sessionmaker(bind=provisioned.engine_as(provisioned.roles.app))
     with sessions() as db:
         user = models.User(email="ledger@example.com", password_hash="x", role="user")
@@ -255,9 +257,15 @@ def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned):
         db.add(trade)
         db.commit()
         assert paper_broker.fill_order(db, trade, 100.0).status == "FILLED"
-        fx_sheets.record(db, fx_rates.Sheet(1.0, {}, {}))
-        db.commit()
         assert paper_broker.get_or_create_balance(db, user.id).cash_micros == opened - 100_000_000
+        abroad = models.Trade(user_id=user.id, asset="7203.T", side="buy", quantity=1, order_type="limit",
+                              limit_price=3_000, status="ACCEPTED", currency="JPY", price_unit="JPY", holds={})
+        db.add(abroad)
+        db.commit()
+        assert paper_broker.fill_order(db, abroad, 3_000.0, sheet()).status == "FILLED"
+        monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(JPY=None))
+        rates = fx_sheets.HomeRates(db)
+        assert (rates.worth("JPY"), rates.stale) == (sheet().convert(1, "JPY", "USD"), True)
         assert paper_broker.ledger_mismatches(db) == []
     app = provisioned.connect(provisioned.roles.app)
     for statement in ("UPDATE paper_entries SET amount_micros = 0", "DELETE FROM paper_entries",

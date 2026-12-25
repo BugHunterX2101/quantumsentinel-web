@@ -94,14 +94,26 @@ def _forget_quote_failures():
 
 @pytest.fixture(autouse=True)
 def _prices_are_in_dollars():
-    """Many tests fake only ``get_last_price``; reading the currency of such a
-    price would reach the network. tests/test_dollar_buys.py puts the real
-    ``quote_currency`` back. It patches with a MonkeyPatch of its own, for the
-    reason given in ``_research_data_stays_offline``."""
+    """Many tests fake only ``get_last_price``, or a Yahoo that names no
+    currency. Such a price is in dollars here. tests/test_foreign_orders.py
+    puts the real ``get_quote`` back. It patches with a MonkeyPatch of its
+    own, for the reason given in ``_research_data_stays_offline``."""
     from backend.services import trading_service
 
+    real_quote, real_price = trading_service.get_quote, trading_service.get_last_price
+
+    def get_quote(asset):
+        try:
+            if trading_service.get_last_price is not real_price:
+                return trading_service.Quote(trading_service.get_last_price(asset), "USD")
+            quote = real_quote(asset)
+        except trading_service.StaleMarketData as exc:
+            exc.currency = exc.currency or "USD"
+            raise
+        return quote._replace(currency=quote.currency or "USD")
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(trading_service, "quote_currency", lambda _asset: "USD")
+        patch.setattr(trading_service, "get_quote", get_quote)
         yield
 
 
@@ -140,17 +152,23 @@ def _research_data_stays_offline():
 
 @pytest.fixture(autouse=True)
 def _exchange_rates_stay_offline():
-    """No test fetches an exchange rate from Yahoo: a test that needs a
-    sheet fakes fx_rates._fetch_pair. Every test also starts without a
+    """No test fetches an exchange rate from Yahoo, and one that asks for a
+    sheet without having faked it fails: an account that holds only dollars
+    never needs one. A test that does fakes fx_rates.current_sheet
+    (tests/test_fx_rates.py: _fetch_pair). Every test also starts without a
     cached sheet, so one test's rates never price another's."""
     from backend.services import fx_rates
 
     def refuse(symbol):
         raise RuntimeError("a test fetched an exchange rate from the network; fake fx_rates._fetch_pair")
 
+    def refuse_sheet():
+        raise AssertionError("a test asked for exchange rates; fake fx_rates.current_sheet if it should")
+
     fx_rates._sheet = None
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fx_rates, "_fetch_pair", refuse)
+        patch.setattr(fx_rates, "current_sheet", refuse_sheet)
         yield
     fx_rates._sheet = None
 

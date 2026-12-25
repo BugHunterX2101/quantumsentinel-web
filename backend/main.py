@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (dataset_registry, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
+from .services import (dataset_registry, fx_sheets, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
                        research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -1479,10 +1479,11 @@ def cancel_order(order_id: str, user: models.User = Depends(get_current_user), d
 # --------------------------------------------------------------------------
 @app.get("/api/sdk/portfolio")
 def sdk_portfolio(key: models.ApiKey = Depends(require_api_scope("read")), db: Session = Depends(get_db)):
-    positions = portfolio_service.get_positions_with_pnl(db, key.user_id)
+    rates = fx_sheets.HomeRates(db)
+    positions = portfolio_service.get_positions_with_pnl(db, key.user_id, rates)
     return {"positions": positions,
-            "account": paper_broker.account_snapshot(db, key.user_id, positions),
-            "risk_metrics": portfolio_service.risk_metrics(db, key.user_id)}
+            "account": paper_broker.account_snapshot(db, key.user_id, positions, rates),
+            "risk_metrics": portfolio_service.risk_metrics(db, key.user_id, rates)}
 
 
 @app.post("/api/sdk/orders", status_code=201)
@@ -1567,7 +1568,9 @@ def positions(user: models.User = Depends(get_current_user), db: Session = Depen
 @app.get("/api/portfolio/account")
 def portfolio_account(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Server-side paper account: cash, reserved cash, buying power, equity, exposure."""
-    return paper_broker.account_snapshot(db, user.id, portfolio_service.get_positions_with_pnl(db, user.id))
+    rates = fx_sheets.HomeRates(db)
+    return paper_broker.account_snapshot(db, user.id, portfolio_service.get_positions_with_pnl(db, user.id, rates),
+                                         rates)
 
 
 @app.get("/api/portfolio/risk-metrics")
@@ -1656,19 +1659,22 @@ def export_portfolio(user: models.User = Depends(get_current_user), db: Session 
     """CSV export for positions, metrics and audit evidence.
 
     Values are quoted with double-quotes to prevent CSV injection from asset
-    names or float representations containing commas.
+    names or float representations containing commas. Prices are counted in
+    ``price_unit``; values and profits are in ``value_currency``.
     """
     def _csv_row(*values) -> str:
         return ",".join(f'"{str(v)}"' for v in values)
 
-    positions_data = portfolio_service.get_positions_with_pnl(db, user.id)
-    metrics = portfolio_service.risk_metrics(db, user.id)
+    rates = fx_sheets.HomeRates(db)
+    positions_data = portfolio_service.get_positions_with_pnl(db, user.id, rates)
+    metrics = portfolio_service.risk_metrics(db, user.id, rates)
     rows = [_csv_row("section", "asset", "quantity", "avg_entry_price",
-                     "current_price", "market_value", "unrealized_pnl")]
+                     "current_price", "market_value", "unrealized_pnl", "price_unit", "value_currency")]
     for p in positions_data:
         rows.append(_csv_row(
             "position", p["asset"], p["quantity"], p["avg_entry_price"],
             p["current_price"], p["market_value"], p["unrealized_pnl"],
+            p["price_unit"] or p["currency"], fx_sheets.HOME,
         ))
     for name, value in metrics.items():
         if name != "equity_curve":

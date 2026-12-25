@@ -156,13 +156,13 @@ All **User**.
 
 | Method | Endpoint | Auth | Notes |
 |---|---|---|---|
-| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. A buy must be priced in US dollars, as prices are not converted yet: one in another currency is refused with 400, and a resting one becomes `REJECTED`. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
+| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. An order is paid in `currency`, the one its price is in; `price_unit` says what its prices count (`GBp` is pence, `null` an order from before units were recorded, booked in dollars at face value). A buy converts what that balance is missing from the account's other currencies: 400 for a currency the account cannot hold or too little cash, 409 for mixing currencies in one holding, 503 without a usable exchange rate. A resting buy whose rate is missing when it could fill stays open. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
 | `GET` | `/api/trading/orders` | User | Order history |
 | `DELETE` | `/api/trading/orders/{order_id}` | User | Cancel a pending order |
-| `GET` | `/api/portfolio/positions` | User | Mark-to-market positions |
-| `GET` | `/api/portfolio/account` | User | Cash, reserved cash, buying power, equity, exposure |
+| `GET` | `/api/portfolio/positions` | User | Mark-to-market positions. The two prices count `price_unit`; value and profits are in US dollars at the current rate, and `home_per_price` is what one unit of the price is worth in them |
+| `GET` | `/api/portfolio/account` | User | Cash, reserved cash, buying power, equity and exposure in US dollars, and `balances`: the cash in each currency. `rates_stale`: a currency had no usable rate now and is valued at the last one saved |
 | `GET` | `/api/portfolio/risk-metrics` | User | Sharpe, Sortino, Calmar, Omega, VaR and CVaR 95/99, max drawdown, beta, alpha, tracking error, information ratio |
-| `GET` | `/api/portfolio/export` | User | CSV |
+| `GET` | `/api/portfolio/export` | User | CSV. Prices count `price_unit`; values are in `value_currency` |
 | `GET` | `/api/price/{ticker}` | User | Live price, 5 s cache |
 | `GET` | `/api/asset/info/{ticker}` | User | Instrument type, exchange, market open/closed, 30 s cache |
 | `GET` | `/api/signals/latest` | User | 20 preloaded assets, 20 s cache |

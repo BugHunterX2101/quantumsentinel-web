@@ -34,7 +34,7 @@ def user(db):
 def _add_trade(db, user_id, asset, side, qty, price):
     t = models.Trade(
         user_id=user_id, asset=asset, side=side, quantity=qty,
-        filled_price=price, status="FILLED",
+        filled_price=price, status="FILLED", currency="USD",
     )
     db.add(t)
     db.commit()

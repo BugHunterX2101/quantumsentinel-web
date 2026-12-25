@@ -16,6 +16,8 @@ import pytest
 
 from backend.services import fx_rates
 
+current_sheet = fx_rates.current_sheet      # the real one: in a test, conftest.py refuses it
+
 
 def utc(*parts) -> float:
     return dt.datetime(*parts, tzinfo=dt.timezone.utc).timestamp()
@@ -49,6 +51,11 @@ def answer_all(price=2.0, at=NOW, **special):
             raise p
         return bars(p, end=at), quote(p, at, symbol.removesuffix("=X"))
     return fetch
+
+
+@pytest.fixture(autouse=True)
+def _real_sheets(monkeypatch):
+    monkeypatch.setattr(fx_rates, "current_sheet", current_sheet)
 
 
 @pytest.fixture

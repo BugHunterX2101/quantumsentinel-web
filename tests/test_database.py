@@ -84,6 +84,11 @@ class TestMigrations:
             conn.execute(text("DROP TABLE research_pipeline_days, research_pipelines"))
             # Revision 0033 moved the paper cash out of paper_accounts.
             conn.execute(text("DROP TABLE paper_entries, paper_balances"))
+            # And revision 0034 gave trades and positions a currency.
+            conn.execute(text("DROP TABLE fx_sheets"))
+            for table, columns in (("trades", ("currency", "price_unit", "holds")), ("positions", ("currency", "price_unit"))):
+                for column in columns:
+                    conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
             conn.execute(text("ALTER TABLE paper_accounts ADD COLUMN cash_micros BIGINT NOT NULL,"
                               " ADD COLUMN reserved_micros BIGINT NOT NULL"))
             conn.execute(text("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'old@example.com', 'h')"))
@@ -98,10 +103,10 @@ class TestMigrations:
         assert schema_diff(engine) == []
         with engine.connect() as conn:
             user = conn.execute(text("SELECT email, role FROM users WHERE id = 'u1'")).one()
-            trade = conn.execute(text("SELECT asset, quantity FROM trades WHERE id = 't1'")).one()
+            trade = conn.execute(text("SELECT asset, quantity, currency, price_unit FROM trades WHERE id = 't1'")).one()
             cash = conn.execute(text("SELECT * FROM paper_balances")).one()
         assert tuple(user) == ("old@example.com", "user")
-        assert trade.asset == "AAPL" and float(trade.quantity) == 2.5
+        assert tuple(trade) == ("AAPL", 2.5, "USD", None)
         assert tuple(cash)[:4] == ("u1", "USD", 1234567, 67)
 
     def test_concurrent_startups_migrate_once_and_all_succeed(self, make_engine):
@@ -169,6 +174,10 @@ def _legacy_sqlite_database(path, orphan_trade=False):
     identity = security_service.server_identity
     identity.sign(b"ensure a key")
     with engine.begin() as conn:
+        # Those releases took every price for dollars.
+        for table, columns in (("trades", ("currency", "price_unit", "holds")), ("positions", ("currency", "price_unit"))):
+            for column in columns:
+                conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
         conn.execute(models.User.__table__.insert(), [{"id": "u1", "email": "old@example.com",
                                                         "password_hash": "h", "created_at": created}])
         conn.execute(models.ServerSigningKey.__table__.insert(), [{
@@ -185,6 +194,13 @@ def _legacy_sqlite_database(path, orphan_trade=False):
         conn.execute(models.Trade.__table__.insert(), [{
             "id": "t1", "user_id": "ghost" if orphan_trade else "u1", "asset": "AAPL", "side": "buy",
             "quantity": 1.5, "status": "FILLED", "filled_price": 101.25, "submitted_at": created}])
+        conn.execute(models.Trade.__table__.insert(), [
+            {"id": name, "user_id": "u1", "asset": "7203.T", "side": side, "quantity": 0.5, "status": "ACCEPTED",
+             "order_type": kind, "limit_price": 0.5 if kind == "limit" else None, "stop_price": 0.4,
+             "submitted_at": created}
+            for name, side, kind in (("t2", "buy", "limit"), ("t3", "buy", "market"), ("t4", "sell", "limit"))])
+        conn.execute(models.Position.__table__.insert(), [{
+            "id": "p1", "user_id": "u1", "asset": "7203.T", "quantity": 2, "avg_entry_price": 3000}])
         # Those releases kept the paper cash in the account's own row.
         for column, amount in (("cash_micros", 99_848_125_000), ("reserved_micros", 250_000)):
             conn.execute(text(f"ALTER TABLE paper_accounts ADD COLUMN {column} BIGINT NOT NULL DEFAULT {amount}"))
@@ -201,8 +217,13 @@ class TestSqliteImport:
         assert manage._import_sqlite(_legacy_sqlite_database(tmp_path / "old.db"), target) == 0
         with target.connect() as conn:
             assert conn.execute(text("SELECT email FROM users")).scalar_one() == "old@example.com"
-            trade = conn.execute(text("SELECT quantity, filled_price, submitted_at FROM trades")).one()
+            trade = conn.execute(text("SELECT quantity, filled_price, submitted_at FROM trades WHERE id = 't1'")).one()
             assert (float(trade.quantity), float(trade.filled_price)) == (1.5, 101.25)
+            # What migration 0034 says of trades that were in PostgreSQL already.
+            assert set(conn.execute(text("SELECT currency, price_unit FROM trades UNION ALL"
+                                         " SELECT currency, price_unit FROM positions")).all()) == {("USD", None)}
+            assert dict(conn.execute(text("SELECT id, holds FROM trades")).all()) == {
+                "t1": None, "t2": {"USD": 250_000}, "t3": {}, "t4": None}
             # The naive SQLite timestamp was UTC and still names the same instant.
             assert trade.submitted_at == dt.datetime(2026, 9, 20, 17, 16, 5, 383516, tzinfo=dt.timezone.utc)
             assert tuple(conn.execute(text("SELECT * FROM paper_balances")).one())[:4] == (

@@ -77,6 +77,8 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "dataset_holdouts": ("SELECT", "INSERT"),
     # Immutable once written (migration 0004's triggers): no UPDATE or DELETE.
     "dataset_versions": ("SELECT", "INSERT"),
+    # The rates paper money moved at: append-only (migration 0034's triggers).
+    "fx_sheets": ("SELECT", "INSERT"),
     # Append-only (migration 0011's triggers), written only by the research
     # evaluator. The API counts a family's holdout attempts as trials
     # (trial_matrix.family_state), checks an attempt is unspent before

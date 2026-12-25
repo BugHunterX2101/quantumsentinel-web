@@ -214,7 +214,7 @@ def _fetch_pair(symbol: str) -> tuple[list[tuple[float, object]], dict]:
     ticker = yf.Ticker(symbol)
     bars = ticker.history(period="5d", interval="5m", timeout=10)
     meta = getattr(ticker, "history_metadata", None) or {}
-    if bars is None or "Close" not in getattr(bars, "columns", ()):
+    if "Close" not in getattr(bars, "columns", ()):
         return [], meta
     return [(float(stamp.timestamp()), close) for stamp, close in bars["Close"].items()], meta
 

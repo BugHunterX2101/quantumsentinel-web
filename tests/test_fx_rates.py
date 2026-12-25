@@ -247,17 +247,18 @@ class TestSheet:
         assert dict(sheet.problems) == {"THB": "Yahoo returned no rate for THB=X"}
 
     def test_a_pair_that_does_not_answer_is_given_up(self, yahoo, monkeypatch):
-        release, fetch = threading.Event(), answer_all()
+        release, fetch, answered = threading.Event(), answer_all(), []
 
         def slow(symbol):
             if symbol == "KRW=X":
-                release.wait(30)
+                release.wait(10)
+                answered.append(symbol)
             return fetch(symbol)
         yahoo(slow)
         monkeypatch.setattr(fx_rates, "FETCH_DEADLINE", 1.0)
         try:
             sheet = fx_rates.current_sheet(lambda: NOW)
-            assert not release.is_set()
+            assert not answered                           # nor waited for
         finally:
             release.set()
         assert dict(sheet.problems) == {"KRW": "Yahoo did not answer for KRW=X within 1 seconds"}

@@ -465,6 +465,19 @@ class TestSharesBookedAsDollars:
         assert [o.status for _t, o in paper_broker.process_open_orders(db)] == ["FILLED"]
         assert held(db, user) == {"USD": (START + 20 * MILLION, 0)}
 
+    def test_a_resting_sale_of_them_never_sells_shares_bought_in_yen(self, db, user, quote, rates):
+        """Two sales at once can both be accepted for one share. When the other
+        one filled first and a share was then bought in yen, this one has none
+        left to sell; it must not pay out that share's yen price in dollars."""
+        late = resting_as_dollars(db, user, side="sell", limit_price=110)
+        quote("7203.T", 3_300.0, "JPY")
+        order(db, user)
+        before = held(db, user)
+        assert paper_broker.fill_order(db, late, 3_300.0).status == "REJECTED"
+        assert held(db, user) == before
+        (position,) = main.positions(user, db)
+        assert (position["currency"], position["quantity"]) == ("JPY", 1.0)
+
     def test_a_buy_waits_while_its_currency_is_not_named(self, db, user, quote):
         placed = resting_as_dollars(db, user, asset="AAPL")
         quote("AAPL", 80.0, None)                                # low enough to fill
@@ -574,6 +587,7 @@ class TestAtTheSameTime:
         free = []
 
         def fetch():
+            assert not db.in_transaction()     # nor a connection kept from the other requests
             with engine.connect() as other:
                 for table in ("trades", "paper_accounts", "paper_balances"):
                     free.append(len(other.execute(select(models.Base.metadata.tables[table])
@@ -584,6 +598,30 @@ class TestAtTheSameTime:
         order(db, user)
         main.portfolio_account(user, db)
         assert len(free) >= 9 and all(free)
+
+    def test_a_dollar_order_that_needs_a_conversion_fetches_them_with_nothing_locked_too(
+            self, engine, db, user, quote, rates, uncapped, monkeypatch):
+        """It learns that only once it has locked everything, so it lets go and starts again."""
+        quote("7203.T", 3_300.0, "JPY")
+        order(db, user, quantity=4_500)
+        order(db, user, side="sell", quantity=4_500)                                 # 14,850,000 yen, 970.30 dollars
+        quote("AAPL", 100.0)
+        placed = order(db, user, asset="AAPL", quantity=20, order_type="limit", limit_price=90.0)
+        assert set(trade(db, placed).holds) == {"USD", "JPY"}
+        free = []
+
+        def fetch():
+            assert not db.in_transaction()
+            with engine.connect() as other:
+                for table in ("trades", "paper_accounts", "paper_balances"):
+                    free.append(len(other.execute(select(models.Base.metadata.tables[table])
+                                                  .with_for_update(nowait=True)).all()))
+            return rates.now
+        monkeypatch.setattr(fx_rates, "current_sheet", fetch)
+        assert paper_broker.fill_order(db, db.get(models.Trade, placed["order_id"]), 90.0).status == "FILLED"
+        assert len(free) == 3 and all(free)
+        assert [e[:2] for e in entries(db, user)[-3:]] == [("convert", "JPY"), ("convert", "USD"), ("buy", "USD")]
+        assert held(db, user)["USD"] == (0, 0)
 
     def test_fills_cancels_and_new_orders_in_three_currencies_add_up(self, engine, db, user, rates):
         """Whatever order they come in: no deadlock, no lost or doubled cash

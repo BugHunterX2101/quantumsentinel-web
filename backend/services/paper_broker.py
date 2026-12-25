@@ -29,6 +29,9 @@ from ..config import PAPER_INITIAL_CASH
 from . import portfolio_service, trading_service
 
 MICROS = Decimal(1_000_000)
+# What every account holds. Nothing converts a price yet, so an account buys
+# only what is priced in it: one 7203.T at 3,314 yen would take $3,314.
+CURRENCY = "USD"
 OPEN_STATUSES = ("PENDING", "ACCEPTED")
 _Account = models.PaperAccount
 _Trade = models.Trade
@@ -320,6 +323,9 @@ def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
     Only the orders the current price can act on are loaded (see
     _actionable): a book of resting orders far from the market costs one
     small indexed query per asset, not a load of every order every sweep.
+
+    A buy fills only in the account's CURRENCY. One priced in another is
+    turned down at any price; one whose quote names no currency waits.
     """
     assets = db.execute(
         select(_Trade.asset).where(_Trade.status == "ACCEPTED").distinct()
@@ -327,12 +333,18 @@ def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
 
     outcomes: list[tuple[models.Trade, FillOutcome]] = []
     for asset in assets:
+        currency = trading_service.quote_currency(asset)
+        if currency not in (None, CURRENCY):
+            outcomes += _turn_down_buys(db, asset, foreign_buy_refusal(asset, currency))
         try:
             last = trading_service.get_last_price(asset)
         except trading_service.MarketDataUnavailable:
             continue
+        fillable = _actionable(last)
+        if currency != CURRENCY:
+            fillable = and_(fillable, _Trade.side == "sell")
         trades = db.execute(
-            select(_Trade).where(_Trade.status == "ACCEPTED", _Trade.asset == asset, _actionable(last))
+            select(_Trade).where(_Trade.status == "ACCEPTED", _Trade.asset == asset, fillable)
             .order_by(_Trade.submitted_at)
         ).scalars().all()
         for t in trades:
@@ -355,6 +367,20 @@ def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
             if fill_price is not None:
                 outcomes.append((t, fill_order(db, t, fill_price)))
     return outcomes
+
+
+def foreign_buy_refusal(asset: str, currency: str) -> str:
+    return (f"{asset} is priced in {currency}: the paper account holds US dollars and cannot convert "
+            "other currencies yet, so it buys only what is priced in dollars")
+
+
+def _turn_down_buys(db: Session, asset: str, reason: str) -> list[tuple[models.Trade, FillOutcome]]:
+    """Reject every resting buy of ``asset`` and release its cash."""
+    buys = db.execute(
+        select(_Trade).where(_Trade.status == "ACCEPTED", _Trade.asset == asset, _Trade.side == "buy")
+        .order_by(_Trade.submitted_at)
+    ).scalars().all()
+    return [(t, FillOutcome("REJECTED", reason)) for t in buys if close_order(db, t, "REJECTED")]
 
 
 def _actionable(last: float):

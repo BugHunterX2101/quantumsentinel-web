@@ -210,9 +210,14 @@ def replay_session(
         latency and queue model, and the result carries its fills,
         portfolio and execution analytics.
     """
+    from backend.services import l2_native
     from backend.services.order_book import OrderBook, OrderType
 
     config = config or ReplayConfig()
+    # The Rust core runs the replay when it reproduces this run exactly (see l2_native).
+    native = l2_native.replay(stream, strategy_fn, config, exchange)
+    if native is not None:
+        return native
     result = ReplayResult(dataset_id=stream.dataset_id, dataset_hash=stream.dataset_hash,
                           data_source=stream.source)
     book = exchange.book if exchange is not None else OrderBook(tick_size=config.tick_size)
@@ -269,14 +274,19 @@ def replay_session(
         result.signal_history.append(signal)
 
     if exchange is not None:
-        result.execution = {
-            "portfolio": exchange.portfolio_summary(),
-            "exchange_stats": exchange.exchange_stats(),
-            "orders": exchange.order_summary(),
-            "fills": [f.to_dict() for f in exchange.fill_history],
-            "analytics": exchange.execution_report(config.adverse_selection_horizons_s),
-        }
+        result.execution = _execution(exchange, config)
     return result
+
+
+def _execution(exchange, config: ReplayConfig) -> dict:
+    """The execution section of a result: the exchange's portfolio, fills and analytics."""
+    return {
+        "portfolio": exchange.portfolio_summary(),
+        "exchange_stats": exchange.exchange_stats(),
+        "orders": exchange.order_summary(),
+        "fills": [f.to_dict() for f in exchange.fill_history],
+        "analytics": exchange.execution_report(config.adverse_selection_horizons_s),
+    }
 
 
 def _order_for_signal(exchange, signal: str | None, config: ReplayConfig, OrderType):
@@ -338,3 +348,22 @@ def obi_momentum_strategy(
         "spread_bps": round(spread_bps, 2) if spread_bps else None,
         "trade_imbalance": round(trade_imb, 4) if trade_imb is not None else None,
     }
+
+
+class ObiMomentum:
+    """``obi_momentum_strategy`` with a fixed threshold.
+
+    It behaves exactly like ``lambda s, t: obi_momentum_strategy(s, t,
+    obi_threshold=...)``, but ``replay_session`` can recognise it, so the
+    native core can run the strategy itself (see ``l2_native``).
+    """
+    __slots__ = ("obi_threshold",)
+
+    def __init__(self, obi_threshold: float = 0.3):
+        self.obi_threshold = obi_threshold
+
+    def __call__(self, snap: OrderBookSnapshot, recent_trades: list[TradeEvent]) -> dict | None:
+        return obi_momentum_strategy(snap, recent_trades, obi_threshold=self.obi_threshold)
+
+    def __repr__(self) -> str:
+        return f"ObiMomentum(obi_threshold={self.obi_threshold!r})"

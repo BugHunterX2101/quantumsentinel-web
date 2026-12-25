@@ -2814,7 +2814,7 @@ def microstructure_replay(req: schemas.MicrostructureReplayRequest,
     latency preset, queue-aware matching, fills, portfolio and execution
     analytics are returned. Deterministic for a given seed.
     """
-    from .services.l2_event_replay import L2EventStream, ReplayConfig, replay_session, obi_momentum_strategy
+    from .services.l2_event_replay import L2EventStream, ObiMomentum, ReplayConfig, replay_session
     from .services.latency_model import LATENCY_PRESETS
     from .services.paper_exchange import PaperExchange
     if req.latency_preset not in LATENCY_PRESETS:
@@ -2831,9 +2831,8 @@ def microstructure_replay(req: schemas.MicrostructureReplayRequest,
         exchange = PaperExchange(symbol="SYNTHETIC", tick_size=req.tick_size,
                                  latency_ms=LATENCY_PRESETS[req.latency_preset].total_latency_ms)
 
-    def strategy(snap, trades):
-        return obi_momentum_strategy(snap, trades, obi_threshold=req.obi_threshold)
-
+    # ObiMomentum, not a closure: the native core recognises it (see l2_native).
+    strategy = ObiMomentum(req.obi_threshold)
     result = replay_session(stream, strategy_fn=strategy, config=config, exchange=exchange).to_dict()
     result["latency_preset"] = req.latency_preset
     return result

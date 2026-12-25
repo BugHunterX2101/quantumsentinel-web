@@ -249,7 +249,7 @@ def run_strategy(strategy_id: str, dataset: Any, parameters: dict, seed: int) ->
     byte-identical results.
     """
     p = check_strategy_inputs(strategy_id, dataset, parameters)
-    from backend.services.l2_event_replay import L2EventStream, ReplayConfig, replay_session, obi_momentum_strategy
+    from backend.services.l2_event_replay import L2EventStream, ObiMomentum, ReplayConfig, replay_session
     from backend.services.latency_model import LATENCY_PRESETS
     from backend.services.paper_exchange import PaperExchange
 
@@ -261,8 +261,8 @@ def run_strategy(strategy_id: str, dataset: Any, parameters: dict, seed: int) ->
                           tick_size=float(p["tick_size"]), order_quantity=float(p["order_quantity"]),
                           order_style=p["order_style"], cancel_after_events=p["cancel_after_events"])
     threshold = float(p["obi_threshold"])
-    result = replay_session(stream, lambda s, t: obi_momentum_strategy(s, t, obi_threshold=threshold),
-                            config, exchange=exchange)
+    # ObiMomentum, not a closure: the native core recognises it (see l2_native).
+    result = replay_session(stream, ObiMomentum(threshold), config, exchange=exchange)
     execution = result.execution
     analytics = execution["analytics"]
     return {

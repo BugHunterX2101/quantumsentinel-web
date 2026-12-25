@@ -81,6 +81,10 @@ PostgreSQL 16+ is the only supported database.
 - **Migrations.** Alembic, [`backend/migrations`](../backend/migrations). Each API process applies pending revisions at startup, serialised by a database lock and atomic through transactional DDL. Workers wait until the schema reaches their code's revision.
 - **From SQLite** (releases before 1.3): `python -m backend.manage import-sqlite path/to/quantumsentinel.db` copies every row into an empty PostgreSQL database in one transaction, verifying row counts and the audit hash chain before commit. It refuses a non-empty database.
 - **Duplicate positions** (upgrades from earlier releases): concurrent fills could leave several `positions` rows per asset. Fills now rebuild positions in their own transaction; `python -m backend.manage repair-positions` fixes every user at once and is safe under live order traffic.
+- **Paper ledger.**
+  - `paper_balances` holds each account's cash per currency, and `paper_entries` every movement of it, append-only.
+  - `python -m backend.manage verify-paper-ledger` compares the two and exits 1 if a balance differs.
+  - Migration `0033` moves the cash out of `paper_accounts`. An API process of an earlier release that is still running then answers trading and account requests with an error until it is replaced; no cash is lost.
 - **Audit chain.**
   - `GET /api/security/audit-chain` checks only links added since that process last verified: under 1 s at 1M links on the laptop below.
   - A process's first check, and any check after a failure, verifies every link.
@@ -102,7 +106,7 @@ The image's superuser bypasses every grant, RLS policy and trigger, and can run 
 | `qs_app` | Yes | The API: exactly `APP_TABLE_PRIVILEGES` (`SELECT` only on `alembic_version`). No DDL, `TRUNCATE`, role, ownership or trigger changes |
 | `qs_research_worker` | Yes | `WORKER_TABLE_PRIVILEGES`: job queue, research results, server signing key, backtest history (insert only), audit trail (read + append). Nothing on users, accounts, orders, positions, API keys, user keys, refresh tokens or webhooks |
 | `qs_evaluator` | Yes | `EVALUATOR_TABLE_PRIVILEGES`: claims and finishes its own jobs (cannot queue or delete), heartbeat, signing key, audit trail; reads the verdict, manifest, evaluation, version and holdout start. **Sole writer** of `holdout_attempts` and `holdout_evaluations`. No user, account, order or key table |
-| `qs_runtime` | Yes | `RUNTIME_TABLE_PRIVILEGES`: claims and finishes its own jobs, heartbeat, signing key, audit trail; reads deployments and versions; registers its snapshots (`dataset_versions`, `user_datasets`); reads and appends shadow sessions and orders, which no role can change. **No privilege on any trading table** (`trades`, `positions`, `paper_accounts`, `order_security_records`), so the database refuses any order it might place; none on holdout, user, key, approval or research tables |
+| `qs_runtime` | Yes | `RUNTIME_TABLE_PRIVILEGES`: claims and finishes its own jobs, heartbeat, signing key, audit trail; reads deployments and versions; registers its snapshots (`dataset_versions`, `user_datasets`); reads and appends shadow sessions and orders, which no role can change. **No privilege on any trading table** (`trades`, `positions`, `paper_accounts`, `paper_balances`, `paper_entries`, `order_security_records`), so the database refuses any order it might place; none on holdout, user, key, approval or research tables |
 | `qs_ai_worker` | Yes | `AI_WORKER_TABLE_PRIVILEGES` in the `ai` schema only; not even `USAGE` on `public`. Connection limit 8; role-level statement 30 s, lock 10 s, idle-in-transaction 60 s |
 | `qs_backup` | Yes | `pg_read_all_data`, for `pg_dump` |
 

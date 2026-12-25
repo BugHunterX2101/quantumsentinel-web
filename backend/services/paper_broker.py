@@ -1,12 +1,17 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — internal paper broker: cash ledger, reservations, fills.
 
-This module is the single authority over paper-account money. Every write
-preserves the invariant ``0 <= reserved_micros <= cash_micros`` and is a
-single conditional UPDATE, so concurrent requests (threads or separate
-gunicorn workers) can never spend the same dollars twice. A sell fill also
-locks the account row while it checks the holding, so concurrent sells can
-never be credited for the same shares.
+This module is the single authority over paper-account money. An account has
+one balance per currency (models.PaperBalance). Every write to one preserves
+the invariant ``0 <= reserved_micros <= cash_micros``, which the database
+checks too, and is a single conditional UPDATE, so concurrent requests
+(threads or separate gunicorn workers) can never spend the same dollars twice.
+
+Cash moves only in fill_order, which writes the movement to the append-only
+ledger (models.PaperEntry) in the same transaction, so the entries of a
+balance always add up to its cash (ledger_mismatches). A fill locks the
+trade, then the account row, then the balance. The account row serialises one
+user's fills, so concurrent sells can never be credited for the same shares.
 
 Order lifecycle (all transitions are compare-and-set on ``trades.status``)::
 
@@ -20,8 +25,7 @@ import datetime as dt
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import Float, and_, case, literal, not_, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Float, and_, case, func, insert, literal, not_, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from .. import models
@@ -34,6 +38,8 @@ MICROS = Decimal(1_000_000)
 CURRENCY = "USD"
 OPEN_STATUSES = ("PENDING", "ACCEPTED")
 _Account = models.PaperAccount
+_Balance = models.PaperBalance
+_Entry = models.PaperEntry
 _Trade = models.Trade
 
 
@@ -86,15 +92,33 @@ def _now() -> dt.datetime:
 # Account
 # ---------------------------------------------------------------------------
 
-def get_or_create_account(db: Session, user_id: str) -> models.PaperAccount:
-    """Return the user's ledger row, opening it on first use.
+# One statement, because a GET request opens the account of a user who looks
+# at it first, and its session commits each statement (database.get_db): an
+# account can never be seen without its balance, or a balance without its
+# opening entry. Of two requests at once, the later one inserts nothing.
+_OPEN_ACCOUNT = text("""
+    WITH account AS (
+        INSERT INTO paper_accounts (user_id, created_at, updated_at) VALUES (:user_id, :now, :now)
+        ON CONFLICT (user_id) DO NOTHING RETURNING user_id
+    ), balance AS (
+        INSERT INTO paper_balances (user_id, currency, cash_micros, reserved_micros, updated_at)
+        SELECT user_id, :currency, :cash, :reserved, :now FROM account
+    )
+    INSERT INTO paper_entries (user_id, currency, amount_micros, reason, created_at)
+    SELECT user_id, :currency, :cash, 'opening', :now FROM account
+""")
 
-    Users who traded before the ledger existed are migrated by replaying
-    their filled trades, so their balance is continuous with history.
+
+def get_or_create_balance(db: Session, user_id: str) -> models.PaperBalance:
+    """Return the user's CURRENCY balance, opening the account on first use.
+
+    Users who traded before accounts were stored get what their filled
+    trades left of the starting cash, so their balance is continuous with
+    history.
     """
-    account = db.get(_Account, user_id)
-    if account is not None:
-        return account
+    balance = db.get(_Balance, (user_id, CURRENCY))
+    if balance is not None:
+        return balance
     trades = db.execute(select(_Trade).where(_Trade.user_id == user_id)).scalars().all()
     cash = to_micros(PAPER_INITIAL_CASH)
     reserved = 0
@@ -105,14 +129,10 @@ def get_or_create_account(db: Session, user_id: str) -> models.PaperAccount:
         elif t.status in OPEN_STATUSES:
             reserved += trade_reservation_micros(t)
     cash = max(0, cash)
-    db.add(_Account(user_id=user_id, cash_micros=cash, reserved_micros=min(reserved, cash)))
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()  # a concurrent request opened it first
-    account = db.get(_Account, user_id)
-    db.refresh(account)
-    return account
+    db.execute(_OPEN_ACCOUNT, {"user_id": user_id, "currency": CURRENCY, "cash": cash,
+                               "reserved": min(reserved, cash), "now": _now()})
+    db.commit()
+    return db.get(_Balance, (user_id, CURRENCY))
 
 
 def try_reserve(db: Session, user_id: str, amount: int) -> bool:
@@ -124,23 +144,32 @@ def try_reserve(db: Session, user_id: str, amount: int) -> bool:
     if amount <= 0:
         return True
     result = db.execute(
-        update(_Account)
-        .where(_Account.user_id == user_id,
-               _Account.cash_micros - _Account.reserved_micros >= amount)
-        .values(reserved_micros=_Account.reserved_micros + amount, updated_at=_now())
-        .execution_options(synchronize_session=False)
+        _update_balance(user_id)
+        .where(_Balance.cash_micros - _Balance.reserved_micros >= amount)
+        .values(reserved_micros=_Balance.reserved_micros + amount)
     )
     return result.rowcount == 1
 
 
+def _update_balance(user_id: str):
+    return (update(_Balance).where(_Balance.user_id == user_id, _Balance.currency == CURRENCY)
+            .values(updated_at=_now()).execution_options(synchronize_session=False))
+
+
 def _released(amount: int):
-    return case((_Account.reserved_micros >= amount, _Account.reserved_micros - amount), else_=0)
+    return case((_Balance.reserved_micros >= amount, _Balance.reserved_micros - amount), else_=0)
 
 
-def _release_stmt(user_id: str, amount: int):
-    return (update(_Account).where(_Account.user_id == user_id)
-            .values(reserved_micros=_released(amount), updated_at=_now())
-            .execution_options(synchronize_session=False))
+def ledger_mismatches(db: Session) -> list[dict]:
+    """Every balance whose cash is not the sum of its ledger entries. Both are
+    written in one transaction, so there is none unless something else wrote
+    to the database."""
+    booked = func.coalesce(select(func.sum(_Entry.amount_micros)).where(
+        _Entry.user_id == _Balance.user_id, _Entry.currency == _Balance.currency).scalar_subquery(), 0)
+    rows = db.execute(select(_Balance.user_id, _Balance.currency, _Balance.cash_micros, booked.label("booked"))
+                      .where(_Balance.cash_micros != booked).order_by(_Balance.user_id, _Balance.currency))
+    return [{"user_id": r.user_id, "currency": r.currency, "cash_micros": r.cash_micros,
+             "entries_micros": int(r.booked)} for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +194,7 @@ def close_order(db: Session, trade: models.Trade, to_status: str, reserved: int 
         db.rollback()
         return False
     if reserved > 0:
-        db.execute(_release_stmt(trade.user_id, reserved))
+        db.execute(_update_balance(trade.user_id).values(reserved_micros=_released(reserved)))
     db.commit()
     db.refresh(trade)
     return True
@@ -204,41 +233,41 @@ def fill_order(db: Session, trade: models.Trade, fill_price: float,
     if not _cas_status(db, trade.id, "FILLED", filled_price=fill_price, filled_at=_now()):
         db.rollback()
         return FillOutcome("NOT_OPEN")
+    # Serialises this user's fills across every process: the holding check and
+    # the positions rebuild below each see every fill before this one.
+    if db.execute(select(_Account.user_id).where(_Account.user_id == trade.user_id)
+                  .with_for_update()).first() is None:
+        # An order from before accounts were stored, whose user has not
+        # looked at the account since.
+        db.rollback()
+        get_or_create_balance(db, trade.user_id)
+        return fill_order(db, trade, fill_price, reserved)
 
     if trade.side == "buy":
+        moved = -cost
         new_reserved = _released(reserved)
         result = db.execute(
-            update(_Account)
-            .where(_Account.user_id == trade.user_id,
-                   _Account.cash_micros - cost >= new_reserved)
-            .values(cash_micros=_Account.cash_micros - cost, reserved_micros=new_reserved,
-                    updated_at=_now())
-            .execution_options(synchronize_session=False)
+            _update_balance(trade.user_id)
+            .where(_Balance.cash_micros - cost >= new_reserved)
+            .values(cash_micros=_Balance.cash_micros - cost, reserved_micros=new_reserved)
         )
         if result.rowcount != 1:
             db.rollback()
             close_order(db, trade, "REJECTED", reserved)
             return FillOutcome("REJECTED", "insufficient available cash at fill")
     else:
-        # Concurrent sells of one holding must not each be credited. Locking
-        # the ledger row serialises this user's fills across every process,
-        # and the holding is then read from the filled trades themselves
-        # (committed fills included), not from the positions projection,
-        # which is only rebuilt after a fill commits.
-        db.execute(select(_Account.user_id).where(_Account.user_id == trade.user_id).with_for_update())
+        # Concurrent sells of one holding must not each be credited, so the
+        # holding is read under the account lock, from the filled trades
+        # themselves.
+        moved = cost
         held = held_quantity(db, trade.user_id, trade.asset, exclude_trade_id=trade.id)
         if Decimal(str(trade.quantity)) > held:
             db.rollback()
             close_order(db, trade, "REJECTED", reserved)
             return FillOutcome("REJECTED", "sell quantity exceeds the current position")
-        db.execute(
-            update(_Account).where(_Account.user_id == trade.user_id)
-            .values(cash_micros=_Account.cash_micros + cost, updated_at=_now())
-            .execution_options(synchronize_session=False)
-        )
-    # Positions are rebuilt in the fill's own transaction, while this user's
-    # account row (updated or locked above) is held, so concurrent fills of
-    # one user rebuild one after another and each sees the fills before it.
+        db.execute(_update_balance(trade.user_id).values(cash_micros=_Balance.cash_micros + cost))
+    db.execute(insert(_Entry).values(user_id=trade.user_id, currency=CURRENCY, amount_micros=moved,
+                                     reason=trade.side, trade_id=trade.id, created_at=_now()))
     portfolio_service.rebuild_positions(db, trade.user_id)
     db.commit()
     db.refresh(trade)
@@ -285,8 +314,8 @@ def account_snapshot(db: Session, user_id: str, positions: list[dict]) -> dict:
     Exposure is measured on what is held now (quantity x mark), so a closed
     round trip contributes nothing — unlike summing historical trade notional.
     """
-    account = get_or_create_account(db, user_id)
-    cash, reserved = int(account.cash_micros), int(account.reserved_micros)
+    balance = get_or_create_balance(db, user_id)
+    cash, reserved = int(balance.cash_micros), int(balance.reserved_micros)
     # Unrounded quantity x mark: the per-row market_value is rounded for display.
     values = [float(p["quantity"]) * float(p["current_price"]) for p in positions]
     long_exposure = sum(v for v in values if v > 0)

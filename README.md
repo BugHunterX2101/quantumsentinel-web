@@ -291,6 +291,9 @@ erDiagram
     users ||--o{ trades : "user_id"
     users ||--o{ positions : "user_id"
     users ||--o| paper_accounts : "user_id"
+    paper_accounts ||--|{ paper_balances : "user_id"
+    paper_balances ||--|{ paper_entries : "user_id, currency"
+    trades ||--o| paper_entries : "trade_id"
     users ||--o{ order_security_records : "user_id"
     trades ||--o| order_security_records : "trade_id"
     users ||--o{ idempotency_records : "user_id"
@@ -409,7 +412,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   | Asset info | 30 s | |
 
 - **Paper broker.**
-  - Server-side cash ledger with atomic reservations, starting at `PAPER_INITIAL_CASH` (default 100,000).
+  - Server-side cash with atomic reservations, starting at `PAPER_INITIAL_CASH` (default 100,000), and an append-only ledger of every movement.
   - Fills at the live Yahoo Finance price. An order with no current price is rejected.
   - Accounts hold US dollars and prices are not converted yet, so an account buys only what is priced in dollars.
   - Resting orders are swept every `ORDER_SWEEP_INTERVAL_SECONDS` (default 5).
@@ -561,15 +564,15 @@ quantumsentinel-web/
 │   ├── main.py                     FastAPI app: routes, middleware, WebSocket stream, shadow scheduler loop, SPA fallback
 │   ├── config.py                   Settings from the environment, with production safety checks
 │   ├── database.py                 PostgreSQL via SQLAlchemy 2 and psycopg 3; migrations at startup
-│   ├── models.py                   ORM models: the 41 tables of schema public
+│   ├── models.py                   ORM models: the 43 tables of schema public
 │   ├── schemas.py                  Pydantic v2 request and job schemas
 │   ├── db_roles.py                 Least-privilege PostgreSQL roles and their privilege allow-lists
-│   ├── manage.py                   Operator CLI: migrations, roles, keys, holdouts, flags, AI jobs, audit-chain check
+│   ├── manage.py                   Operator CLI: migrations, roles, keys, holdouts, flags, AI jobs, audit-chain and paper-ledger checks
 │   ├── worker.py                   Job worker: claims its tier's jobs, runs each in a killable child process
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0028
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0033
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing

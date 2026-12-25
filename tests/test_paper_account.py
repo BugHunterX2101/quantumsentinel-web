@@ -18,6 +18,9 @@ from backend.services import order_entry, order_security, paper_broker, portfoli
 def db(make_engine):
     session = sessionmaker(bind=make_engine())()
     yield session
+    # Whatever the test did, the ledger adds up to the cash.
+    session.rollback()
+    assert paper_broker.ledger_mismatches(session) == []
     session.close()
 
 
@@ -275,7 +278,7 @@ class TestReservations:
         u = models.User(email="race@example.com", password_hash="x")
         setup.add(u)
         setup.commit()
-        paper_broker.get_or_create_account(setup, u.id)
+        paper_broker.get_or_create_balance(setup, u.id)
         user_id = u.id
         setup.close()
 
@@ -298,7 +301,7 @@ class TestReservations:
         for t in threads:
             t.join()
         check = Session()
-        acct = check.get(models.PaperAccount, user_id)
+        acct = check.get(models.PaperBalance, (user_id, "USD"))
         assert wins.count(True) == 6                       # 6 x $15k <= $100k < 7 x $15k
         assert acct.reserved_micros == paper_broker.to_micros(90_000)
         check.close()
@@ -344,7 +347,7 @@ class TestSells:
             setup.add_all(sells)
             setup.commit()
             user_id, sell_ids = u.id, [t.id for t in sells]
-            cash_before = paper_broker.get_or_create_account(setup, user_id).cash_micros
+            cash_before = paper_broker.get_or_create_balance(setup, user_id).cash_micros
         outcomes, barrier = [], threading.Barrier(len(sell_ids))
 
         def fill(trade_id):
@@ -360,7 +363,7 @@ class TestSells:
             t.join()
         assert sorted(outcomes) == ["FILLED"] + ["REJECTED"] * 5
         with Session() as check:
-            cash_after = check.get(models.PaperAccount, user_id).cash_micros
+            cash_after = check.get(models.PaperBalance, (user_id, "USD")).cash_micros
             assert cash_after - cash_before == paper_broker.to_micros(500)   # one sale of 5 x $100
             assert paper_broker.held_quantity(check, user_id, "AAPL") == 0
 
@@ -374,7 +377,7 @@ class TestSells:
             setup.add(u)
             setup.commit()
             user_id = u.id
-            paper_broker.get_or_create_account(setup, user_id)
+            paper_broker.get_or_create_balance(setup, user_id)
         for round_number in range(1, 4):
             with Session() as setup:
                 buys = [models.Trade(user_id=user_id, asset=asset, side="buy", quantity=1, order_type="limit",
@@ -407,7 +410,7 @@ class TestSells:
                              limit_price=100, status="ACCEPTED")
         db.add(trade)
         db.commit()
-        cash_before = paper_broker.get_or_create_account(db, user.id).cash_micros
+        cash_before = paper_broker.get_or_create_balance(db, user.id).cash_micros
 
         def broken_rebuild(_db, _user_id):
             raise RuntimeError("positions rebuild failed")
@@ -418,7 +421,7 @@ class TestSells:
         db.rollback()
         db.expire_all()
         assert db.get(models.Trade, trade.id).status == "ACCEPTED"
-        assert db.get(models.PaperAccount, user.id).cash_micros == cash_before
+        assert db.get(models.PaperBalance, (user.id, "USD")).cash_micros == cash_before
 
     def test_repair_positions_rebuilds_only_users_with_duplicate_rows(self, db, user, capsys):
         from backend import manage

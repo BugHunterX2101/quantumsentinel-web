@@ -82,9 +82,15 @@ class TestMigrations:
             conn.execute(text("DROP TABLE user_strategy_tags, user_strategy_versions, strategy_versions"))
             # And revision 0018 these.
             conn.execute(text("DROP TABLE research_pipeline_days, research_pipelines"))
+            # Revision 0033 moved the paper cash out of paper_accounts.
+            conn.execute(text("DROP TABLE paper_entries, paper_balances"))
+            conn.execute(text("ALTER TABLE paper_accounts ADD COLUMN cash_micros BIGINT NOT NULL,"
+                              " ADD COLUMN reserved_micros BIGINT NOT NULL"))
             conn.execute(text("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'old@example.com', 'h')"))
             conn.execute(text("INSERT INTO trades (id, user_id, asset, side, quantity, status) "
                               "VALUES ('t1', 'u1', 'AAPL', 'buy', 2.5, 'FILLED')"))
+            conn.execute(text("INSERT INTO paper_accounts (user_id, cash_micros, reserved_micros) "
+                              "VALUES ('u1', 1234567, 67)"))
         assert schema_diff(engine) != []
 
         database.migrate(engine)
@@ -93,8 +99,10 @@ class TestMigrations:
         with engine.connect() as conn:
             user = conn.execute(text("SELECT email, role FROM users WHERE id = 'u1'")).one()
             trade = conn.execute(text("SELECT asset, quantity FROM trades WHERE id = 't1'")).one()
+            cash = conn.execute(text("SELECT * FROM paper_balances")).one()
         assert tuple(user) == ("old@example.com", "user")
         assert trade.asset == "AAPL" and float(trade.quantity) == 2.5
+        assert tuple(cash)[:4] == ("u1", "USD", 1234567, 67)
 
     def test_concurrent_startups_migrate_once_and_all_succeed(self, make_engine):
         """Every gunicorn worker runs init_db at boot; they must not race."""
@@ -177,6 +185,10 @@ def _legacy_sqlite_database(path, orphan_trade=False):
         conn.execute(models.Trade.__table__.insert(), [{
             "id": "t1", "user_id": "ghost" if orphan_trade else "u1", "asset": "AAPL", "side": "buy",
             "quantity": 1.5, "status": "FILLED", "filled_price": 101.25, "submitted_at": created}])
+        # Those releases kept the paper cash in the account's own row.
+        for column, amount in (("cash_micros", 99_848_125_000), ("reserved_micros", 250_000)):
+            conn.execute(text(f"ALTER TABLE paper_accounts ADD COLUMN {column} BIGINT NOT NULL DEFAULT {amount}"))
+        conn.execute(text("INSERT INTO paper_accounts (user_id) VALUES ('u1')"))
     engine.dispose()
     return path
 
@@ -193,9 +205,29 @@ class TestSqliteImport:
             assert (float(trade.quantity), float(trade.filled_price)) == (1.5, 101.25)
             # The naive SQLite timestamp was UTC and still names the same instant.
             assert trade.submitted_at == dt.datetime(2026, 9, 20, 17, 16, 5, 383516, tzinfo=dt.timezone.utc)
+            assert tuple(conn.execute(text("SELECT * FROM paper_balances")).one())[:4] == (
+                "u1", "USD", 99_848_125_000, 250_000)
+            assert tuple(conn.execute(text("SELECT user_id, currency, amount_micros, reason, trade_id"
+                                           " FROM paper_entries")).one()) == (
+                "u1", "USD", 99_848_125_000, "opening", None)
         with sessionmaker(bind=target)() as db:
             assert security_service.audit_chain_status(db)["valid"]
         assert "audit chain verified (1 links)" in capsys.readouterr().out
+
+    def test_a_release_without_paper_accounts_has_no_cash_to_carry(self, tmp_path, make_engine):
+        import sqlite3
+
+        from backend import manage
+
+        target = make_engine(migrated=True)
+        source = _legacy_sqlite_database(tmp_path / "old.db")
+        old = sqlite3.connect(source)
+        old.execute("DROP TABLE paper_accounts")
+        old.commit()
+        old.close()
+        assert manage._import_sqlite(source, target) == 0
+        with target.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM paper_balances")).scalar() == 0
 
     def test_a_database_that_already_has_rows_is_never_merged_into(self, tmp_path, make_engine, capsys):
         from backend import manage

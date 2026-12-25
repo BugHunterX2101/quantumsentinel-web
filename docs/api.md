@@ -117,6 +117,7 @@ Rationale, statement and quote fields of a proposal are model output: render the
 | `POST` | `/api/research/strategy-deployments/{deployment_id}/stop` | **Session** | Stop, as a new row (`201`; `200` again) |
 | `GET` | `/api/research/strategy-deployments` | User | Starts and stops; a start is `running` until stopped (`?limit=` ≤ 200) |
 | `GET` | `/api/research/strategy-deployments/{deployment_id}` | User | One row |
+| `GET` | `/api/research/strategy-deployments/{deployment_id}/sessions` | User | The sessions it has run in shadow, newest first: equity, cash, positions at their closes, labels, and the orders it intended, none of which was placed (`?limit=` ≤ 500) |
 
 ## Jobs and queue
 
@@ -155,7 +156,7 @@ All **User**.
 
 | Method | Endpoint | Auth | Notes |
 |---|---|---|---|
-| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
+| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. A buy must be priced in US dollars, as prices are not converted yet: one in another currency is refused with 400, and a resting one becomes `REJECTED`. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
 | `GET` | `/api/trading/orders` | User | Order history |
 | `DELETE` | `/api/trading/orders/{order_id}` | User | Cancel a pending order |
 | `GET` | `/api/portfolio/positions` | User | Mark-to-market positions |

@@ -734,6 +734,19 @@ def test_only_the_runtime_writes_shadow_runs_and_no_role_changes_one(provisioned
     assert provisioned.connect().execute("SELECT count(*) FROM shadow_orders").fetchone() == (1,)
 
 
+def test_set_holdout_warns_of_shadow_sessions_as_the_app_role(provisioned, capsys):
+    """``manage set-holdout`` connects as qs_app, which may read what its warning needs."""
+    from backend import manage
+
+    _a_start_past_its_parents(provisioned)
+    provisioned.connect(provisioned.roles.runtime).execute(SHADOW_SESSION, ("dep",))  # 2026-12-14
+    session_factory = sessionmaker(bind=provisioned.engine_as(provisioned.roles.app))
+    with session_factory() as db:
+        assert db.execute(text("SELECT current_user")).scalar() == provisioned.roles.app
+    assert manage._set_holdout(session_factory, "EQUITY_EOD", dt.date(2026, 12, 14), "ops", "roll forward") == 0
+    assert "have run the session of 2026-12-14, inside this holdout" in capsys.readouterr().err
+
+
 def test_the_app_schedules_shadow_sessions_from_what_it_may_read(provisioned, monkeypatch):
     """The scheduler runs in the API as qs_app (services/shadow_scheduler.py):
     it reads the running deployments, what their sessions recorded, the limits

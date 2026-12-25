@@ -46,6 +46,11 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **What jobs see.** Research jobs see only the family's bars and dividends from before the start. `market_data.py` drops the rest before it computes the trailing window, so a job computes exactly what it would on datasets cut at the start.
 - **A start that changes mid-job.** The worker reads the starts before each job. It refuses the result (`409`) if a start changed while the job ran. The result's `market_data.holdouts` and the audit event name the starts that applied.
 - **Only later.** A start can only move later, which releases the old holdout to research. Triggers refuse earlier starts and any `UPDATE`, `DELETE` or `TRUNCATE`.
+- **Sessions shadow has run.** Shadow deployments read past the start, and their owners see the results, so a holdout that contains those sessions is no longer unseen.
+  - `set-holdout` sets the start but warns when shadow deployments of the family have already run sessions from that date on. It counts every user's deployments, stopped ones too.
+  - The warning names the day after the last of them, the first start that holds back only sessions not run yet. A grade needs 63 sessions (section 7), so a holdout from there on cannot pass one for about three months of trading days.
+  - A deployment that is still running goes on to run sessions of the new holdout. Stop it first if they must stay unseen.
+  - `manage holdouts` prints the sessions run so far next to each start, so look there before choosing a date.
 - **Limits:**
   - The held-back rows are still in the blobs the worker can read. This code path keeps them from jobs; storage permissions do not.
   - Yahoo's prices are split-adjusted when fetched, so a split after the start still scales earlier price levels. Returns are unchanged.
@@ -303,6 +308,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Only while the deployment runs.**
   - The runtime checks that the deployment still runs when it starts a session, and again, under the version's lock, when it records it. A stop in between records nothing.
   - Sessions and orders are append-only, and each session is a signed audit event (`SHADOW_SESSION`).
+- **Reading them.** The owner reads a deployment's sessions, newest first, from `GET /api/research/strategy-deployments/{deployment_id}/sessions`: each book's equity, cash and positions, its labels, whether it was late, and its intended orders. A stopped deployment keeps its sessions.
 
 ## Accepting an AI proposal
 

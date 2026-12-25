@@ -42,6 +42,11 @@ hold:
 
 * a run error: a shadow job refused because the version cannot run as asked
   (research_tasks.RUN_ERROR), at once;
+* a session not reproduced by what it recorded: a shadow job refused because
+  running the session before it again gave other prices, another book or
+  other orders (research_tasks.NOT_REPRODUCIBLE), at once;
+* a final close restated: a shadow job refused because its snapshot moved one
+  that the session before it ran on (research_tasks.BAR_RESTATED), at once;
 * its risk past what the version declares (``_breach``): the equity used up,
   or ``max_drawdown_bps`` or ``max_position_bps`` breached;
 * another engine version than the one it was validated on
@@ -74,17 +79,19 @@ from .. import models
 from ..config import SHADOW_RETRY_PAUSE_SECONDS
 from . import (event_simulator, market_calendars, market_data, research_jobs, security_service, shadow_runs,
                strategy_approvals, strategy_deployments, strategy_registry, validation_policy)
-from .research_tasks import RUN_ERROR
+from .research_tasks import BAR_RESTATED, NOT_REPRODUCIBLE, RUN_ERROR
 
 log = logging.getLogger(__name__)
 
 RETRY_PAUSE = dt.timedelta(seconds=SHADOW_RETRY_PAUSE_SECONDS)
-# Stop reasons, with RUN_ERROR (strategy_deployments.DEMOTIONS).
+# Stop reasons, with those a failed job names (strategy_deployments.DEMOTIONS).
 EQUITY_EXHAUSTED = "equity_exhausted"
 RISK_BREACH = "risk_breach"
 ENGINE_MISMATCH = "engine_mismatch"
 MISSED_SESSIONS = "missed_sessions"
 MISSES_TO_DEMOTE = 2
+# Those that a failed job names itself (its error_code), in the order a stop names one.
+NAMED_BY_A_JOB = (RUN_ERROR, NOT_REPRODUCIBLE, BAR_RESTATED)
 
 
 def next_session(markets: list[str], after: dt.date) -> dt.date | None:
@@ -279,11 +286,12 @@ def _trigger(db: Session, deployment_id: str, user_id: str) -> tuple[str, dict] 
     records a session, so one recorded on time meanwhile is not missed. The
     others rest on rows that never change, so they need no lock."""
     jobs = _jobs(db, user_id, deployment_id)
-    failed = next((j for j in jobs if j.status == research_jobs.FAILED and j.error_code == RUN_ERROR), None)
-    if failed is not None:
-        return RUN_ERROR, {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
-                           "error_status": failed.error_status, "error_detail": failed.error_detail,
-                           "failed_at": _utc_iso(failed.finished_at)}
+    for code in NAMED_BY_A_JOB:
+        failed = next((j for j in jobs if j.status == research_jobs.FAILED and j.error_code == code), None)
+        if failed is not None:
+            return code, {"job_id": failed.id, "as_of": (failed.params_json or {}).get("as_of"),
+                          "error_status": failed.error_status, "error_detail": failed.error_detail,
+                          "failed_at": _utc_iso(failed.finished_at)}
     deployment = db.get(models.StrategyDeployment, deployment_id)
     found = _breach(db, deployment) or _engine_mismatch(db, deployment)
     if found is not None:
@@ -304,7 +312,7 @@ def _trigger(db: Session, deployment_id: str, user_id: str) -> tuple[str, dict] 
 
 def _shown(reason: str, demotion: dict) -> str:
     """What showed a trigger, for the log."""
-    if reason == RUN_ERROR:
+    if reason in NAMED_BY_A_JOB:
         return demotion["error_detail"]
     if reason == EQUITY_EXHAUSTED:
         return f"equity {demotion['equity']:g} on {demotion['as_of']}"

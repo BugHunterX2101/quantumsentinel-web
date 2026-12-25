@@ -117,6 +117,7 @@ Rationale, statement and quote fields of a proposal are model output: render the
 | `POST` | `/api/research/strategy-deployments/{deployment_id}/stop` | **Session** | Stop, as a new row (`201`; `200` again) |
 | `GET` | `/api/research/strategy-deployments` | User | Starts and stops; a start is `running` until stopped (`?limit=` ≤ 200) |
 | `GET` | `/api/research/strategy-deployments/{deployment_id}` | User | One row |
+| `GET` | `/api/research/strategy-deployments/{deployment_id}/sessions` | User | The sessions it has run in shadow, newest first: equity, cash, positions at their closes, labels, and the orders it intended, none of which was placed (`?limit=` ≤ 500) |
 
 ## Jobs and queue
 

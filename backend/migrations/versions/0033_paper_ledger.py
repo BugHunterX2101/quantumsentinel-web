@@ -91,7 +91,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("LOCK TABLE paper_accounts, paper_balances IN ACCESS EXCLUSIVE MODE")
+    # Dropping the ledger drops its foreign key to trades, which locks trades:
+    # taken first, as a fill does, or the two could each wait for the other.
+    op.execute("LOCK TABLE trades, paper_accounts, paper_balances IN ACCESS EXCLUSIVE MODE")
     for column in MONEY:
         op.add_column("paper_accounts", sa.Column(column, sa.BigInteger(), nullable=True))
     op.execute("UPDATE paper_accounts a SET cash_micros = b.cash_micros, reserved_micros = b.reserved_micros"

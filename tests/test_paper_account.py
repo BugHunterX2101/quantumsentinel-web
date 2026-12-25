@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
-from backend.services import order_security, paper_broker, portfolio_service, trading_service
+from backend.services import order_entry, order_security, paper_broker, portfolio_service, trading_service
 
 
 @pytest.fixture
@@ -47,7 +47,7 @@ def market(monkeypatch):
 @pytest.fixture
 def uncapped(monkeypatch):
     """Lift the per-asset concentration cap to test pure cash limits."""
-    monkeypatch.setattr(main, "PAPER_MAX_POSITION_FRACTION", 1.0)
+    monkeypatch.setattr(order_entry, "PAPER_MAX_POSITION_FRACTION", 1.0)
     monkeypatch.setattr(order_security, "PAPER_MAX_POSITION_FRACTION", 1.0)
 
 

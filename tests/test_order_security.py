@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
 from backend import models
-from backend.services import order_security, security_service
+from backend.services import order_security, security_service, trading_service
 
 
 @pytest.fixture
@@ -96,7 +96,7 @@ def test_order_endpoint_returns_original_response_for_idempotent_retry(db, monke
     db.add(user)
     db.commit()
 
-    monkeypatch.setattr(main.trading_service, "get_last_price", lambda _: 100.0)
+    monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
     request = schemas.OrderRequest(asset="AAPL", side="buy", quantity=10, order_type="market")
     first = main.place_order(request, user, db, "retry_key_12345")
 
@@ -105,7 +105,7 @@ def test_order_endpoint_returns_original_response_for_idempotent_retry(db, monke
     # is unavailable.
     monkeypatch.setattr(main.portfolio_service, "get_positions_with_pnl",
                         lambda *_: pytest.fail("completed retry read positions"))
-    monkeypatch.setattr(main.trading_service, "get_last_price",
+    monkeypatch.setattr(trading_service, "get_last_price",
                         lambda *_: pytest.fail("completed retry fetched price"))
     second = main.place_order(request, user, db, "retry_key_12345")
     assert first["order_id"] == second["order_id"]
@@ -122,13 +122,13 @@ def test_sdk_order_forwards_idempotency_key(db, monkeypatch):
                         key_hash="hash", scopes=["trade"])
     db.add(key)
     db.commit()
-    monkeypatch.setattr(main.trading_service, "get_last_price", lambda _: 100.0)
+    monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
     request = schemas.OrderRequest(asset="MSFT", side="buy", quantity=10, order_type="market")
     first = main.sdk_order(request, key, db, "sdk_retry_12345")
 
     monkeypatch.setattr(main.portfolio_service, "get_positions_with_pnl",
                         lambda *_: pytest.fail("completed SDK retry read positions"))
-    monkeypatch.setattr(main.trading_service, "get_last_price",
+    monkeypatch.setattr(trading_service, "get_last_price",
                         lambda *_: pytest.fail("completed SDK retry fetched price"))
     second = main.sdk_order(request, key, db, "sdk_retry_12345")
     assert first["order_id"] == second["order_id"]

@@ -210,7 +210,6 @@ def replay_session(
         latency and queue model, and the result carries its fills,
         portfolio and execution analytics.
     """
-    from backend.services import l2_native
     from backend.services.order_book import OrderBook, OrderType
 
     config = config or ReplayConfig()
@@ -367,3 +366,7 @@ class ObiMomentum:
 
     def __repr__(self) -> str:
         return f"ObiMomentum(obi_threshold={self.obi_threshold!r})"
+
+
+# Last: l2_native takes note of the definitions above, which it reproduces.
+from backend.services import l2_native  # noqa: E402

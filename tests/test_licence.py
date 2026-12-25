@@ -8,6 +8,7 @@ gnu.org publishes it, and NOTICE must keep the copyright line and the
 """
 import hashlib
 import re
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +88,14 @@ def test_the_native_package_declares_the_licence_and_its_author():
     assert "Classifier" not in setup and "classifiers" not in setup
 
 
+def test_the_rust_package_declares_them_too():
+    package = tomllib.loads((ROOT / "rust" / "qs_core" / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    crate = tomllib.loads((ROOT / "rust" / "qs_core" / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    assert package["license"] == crate["license"] == "AGPL-3.0-only"
+    assert package["authors"] == [{"name": "Vedit Agrawal"}]
+    assert package["version"] == crate["version"]
+
+
 ATTRIBUTION = "QuantumSentinel by Vedit Agrawal"
 REPO_URL = "https://github.com/BugHunterX2101/quantumsentinel-web"
 
@@ -157,6 +166,7 @@ POINTER = "Additional terms under AGPL-3.0 section 7: see NOTICE"
 # experiment's environment hash (backend/services/experiment_registry.py).
 SOURCE_GLOBS = (
     "backend/**/*.py", "backend/**/*.mako", "tests/**/*.py", "cpp/*.py", "cpp/*.cpp", "cpp/pyproject.toml",
+    "rust/*/src/**/*.rs", "rust/*/*.toml",
     ".github/scripts/*", ".github/workflows/*.yml", "deploy/**/*.sh", "deploy/**/*.conf", "deploy/**/*.yaml",
     "deploy/**/Dockerfile", "frontend/*.js", "frontend/*.html", "frontend/*.css",
     "frontend/vendor/three-global.js", "Dockerfile", "docker-compose*.yml",
@@ -171,7 +181,8 @@ def test_every_source_file_points_to_the_section_7_terms():
              if path.is_file() and "__pycache__" not in path.parts}
     names = {path.relative_to(ROOT).as_posix() for path in files}
     assert {"backend/main.py", "backend/migrations/script.py.mako", "frontend/index.html", "Dockerfile",
-            "deploy/backup.sh", "deploy/smokescreen/Dockerfile", ".github/workflows/ci.yml"} <= names
+            "deploy/backup.sh", "deploy/smokescreen/Dockerfile", ".github/workflows/ci.yml",
+            "rust/qs_core/src/lib.rs", "rust/qs_core/Cargo.toml", "rust/qs_core/pyproject.toml"} <= names
     missing = sorted(path.relative_to(ROOT).as_posix() for path in files
                      if POINTER not in "\n".join(path.read_text(encoding="utf-8").splitlines()[:2]))
     assert not missing, f"start these files with the line {POINTER!r}: {missing}"

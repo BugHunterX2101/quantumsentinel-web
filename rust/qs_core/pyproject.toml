@@ -1,0 +1,18 @@
+# Additional terms under AGPL-3.0 section 7: see NOTICE
+# Builds the Python module: python -m pip install ./rust/qs_core
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "qs_core"
+version = "0.1.0"
+description = "QuantumSentinel's native L2 order book, matching engine and paper exchange"
+requires-python = ">=3.12"
+license = "AGPL-3.0-only"
+authors = [{ name = "Vedit Agrawal" }]
+urls = { Source = "https://github.com/BugHunterX2101/quantumsentinel-web" }
+
+[tool.maturin]
+module-name = "_qs_core"
+locked = true

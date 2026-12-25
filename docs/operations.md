@@ -49,6 +49,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 | Variable | Default | Notes |
 |---|---|---|
 | `RESEARCH_WORKER_MODE` | `embedded` | `embedded`: each API process runs one worker subprocess. `external`: start workers with `python -m backend.worker`. `off`: nothing runs jobs |
+| `QS_L2_NATIVE` | `auto` | L2 replays run in the native core (`rust/qs_core`) when it is installed and reproduces the run exactly, else in Python with the same result. `off`: always Python. `require`: an error if the core is missing, fails, or was not verified against this version of the Python code |
 | `RESEARCH_JOB_TIMEOUT_SECONDS` | `900` | Hard limit; the job's process is killed |
 | `RESEARCH_JOB_LEASE_SECONDS` | `60` | A job whose worker stops renewing it returns to the queue |
 | `RESEARCH_JOB_MAX_ATTEMPTS` | `2` | Runs before a job lost mid-run is marked failed |

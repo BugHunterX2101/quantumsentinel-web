@@ -67,6 +67,12 @@ def holdouts_task(params: dict) -> TaskOutput:
         return TaskOutput({"holdouts": {f: d.isoformat() for f, d in data.holdouts.items()}}, {})
 
 
+def l2_mode_task(params: dict) -> TaskOutput:
+    """Whether this job process may run L2 replays in the native core."""
+    from backend.services import l2_native
+    return TaskOutput({"mode": l2_native.mode()}, {})
+
+
 def environment_task(params: dict) -> TaskOutput:
     """What the job process can see: its environment and the secrets its config holds."""
     from backend import config

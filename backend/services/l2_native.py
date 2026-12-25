@@ -26,8 +26,8 @@ Safeguards:
 * the reference code it reproduces is pinned by :data:`REFERENCE_SHA256`:
   an edit to that code turns the native path off until the parity tests
   are rerun against the port and the pin is updated;
-* those functions and classes must still be the objects their modules
-  define (a monkeypatch turns the native path off);
+* those functions and classes must still be the ones their modules defined
+  when they were imported (a monkeypatch turns the native path off);
 * a panic in the core (a port defect) discards its state, and in ``auto``
   mode the reference reruns the input.
 
@@ -39,22 +39,15 @@ runs are native).
 
 from __future__ import annotations
 
-import ast
-import builtins
-import dis
-import enum
+import functools
 import hashlib
 import importlib
-import importlib.machinery
-import importlib.util
 import inspect
 import logging
 import math
 import os
 import random
-import sys
 import threading
-import types
 from collections import Counter
 from pathlib import Path
 
@@ -205,8 +198,7 @@ def _self_test(mod) -> str | None:
 # ---------------------------------------------------------------------------
 
 # The port reproduces these three modules whole, and of the other two these
-# parts. The pin hashes exactly this code; the run-time check (below) also
-# compares every global these parts' code can read.
+# parts. The pin hashes exactly this code.
 _WHOLE = (_ob, _me, _pe)
 _ROOTS = (
     (_ler, ("ReplayConfig", "ReplayResult", "L2EventStream", "replay_session", "_execution",
@@ -214,16 +206,6 @@ _ROOTS = (
     (_mm, ("BookEventType", "TradeSide", "PriceLevel", "OrderBookSnapshot", "BookEvent", "TradeEvent",
            "compute_mid_price", "compute_spread", "compute_spread_bps", "compute_microprice",
            "compute_order_book_imbalance", "compute_trade_imbalance", "snapshot_to_dict")),
-)
-# Code the roots reach that the port does not reproduce, so the pin leaves
-# it out (the run-time check still compares it): the stream's constructors
-# build the event list both paths read, and snapshot_to_dict, which calls
-# compute_microprice_deviation, runs in Python in both paths (the rebuild
-# calls it). tests/test_l2_native.py requires the reach beyond the roots to
-# be exactly this, so new reach is a decision, not an accident.
-_UNPINNED = (
-    (_ler, ("L2DataError", "generate_synthetic_l2", "validate_events")),
-    (_mm, ("compute_microprice_deviation",)),
 )
 _ABSENT = object()
 
@@ -241,476 +223,44 @@ def reference_hash() -> str:
     """
     h = hashlib.sha256()
     for mod in _WHOLE:
-        h.update(mod.__name__.encode() + b"\0")
-        h.update(_text(Path(mod.__file__).read_text(encoding="utf-8")) + b"\0")
+        h.update(mod.__name__.encode() + b"\0" + _text(Path(mod.__file__).read_text(encoding="utf-8")) + b"\0")
     for mod, names in _ROOTS:
-        g = vars(mod)
         for name in names:
-            v = g[name]
-            h.update(f"{mod.__name__}.{name}".encode() + b"\0")
-            if isinstance(v, (types.FunctionType, type)):
-                h.update(_text(inspect.getsource(v)) + b"\0")
-            else:
-                h.update(repr(_canon(v, {}, portable=True)).encode() + b"\0")
+            v = getattr(mod, name)
+            code = inspect.getsource(v) if callable(v) else repr(v)
+            h.update(f"{mod.__name__}.{name}".encode() + b"\0" + _text(code) + b"\0")
     return h.hexdigest()
 
 
-# ---------------------------------------------------------------------------
-# The reference must be the code its files define
-# ---------------------------------------------------------------------------
-#
-# A function, class member or constant replaced at run time (a monkeypatch,
-# a mock, a decorator) makes the reference compute something the port does
-# not. The standard is a fresh copy of each module, executed from its file
-# under a private name, with the names it imports from the other four bound
-# to their copies: every global the reproduced code can read, and everything
-# in the classes those modules define, must render the same in the live
-# module as in the copy (functions by their bytecode, constants by value).
-# The copies share the builtins and the standard library with the live
-# code, so each builtin or standard-library function that code loads must
-# instead come from its own module. After that, a run only checks that the
-# same objects are still where they were, unchanged in place.
-
-_PRISTINE = "_qs_l2_pristine_"
+def _definitions():
+    """``(namespace, name, object)`` for every global of the five modules and every member of their classes."""
+    for mod in (*_WHOLE, *(m for m, _names in _ROOTS)):
+        for name, obj in list(vars(mod).items()):
+            if name.startswith("__"):
+                continue
+            yield vars(mod), name, obj
+            if isinstance(obj, type) and obj.__module__ == mod.__name__:
+                yield from ((vars(obj), k, v) for k, v in list(vars(obj).items()))
 
 
-class _TooDeep(Exception):
-    pass
+# Taken as the modules are imported (l2_event_replay imports this one last).
+_DEFINED = list(_definitions())
 
 
-def _parts() -> list:
-    """``(module, roots)`` for the five modules; None means every global."""
-    return [(m, None) for m in _WHOLE] + list(_ROOTS)
-
-
-def _code_names(co, out: set) -> None:
-    out.update(co.co_names)
-    for c in co.co_consts:
-        if type(c) is types.CodeType:
-            _code_names(c, out)
-
-
-def _codes(obj, g: dict, out: list) -> None:
-    """Append to ``out`` the code of ``obj`` (a function, or a class's methods) that is defined in ``g``."""
-    if isinstance(obj, (staticmethod, classmethod)):
-        obj = obj.__func__
-    if isinstance(obj, property):
-        for f in (obj.fget, obj.fset, obj.fdel):
-            if f is not None:
-                _codes(f, g, out)
-    elif type(obj) is types.FunctionType:
-        if obj.__globals__ is g:
-            out.append(obj.__code__)
-        wrapped = obj.__dict__.get("__wrapped__")
-        if wrapped is not None and wrapped is not obj:
-            _codes(wrapped, g, out)
-    elif isinstance(obj, type):
-        for v in vars(obj).values():
-            if isinstance(v, (types.FunctionType, staticmethod, classmethod, property)):
-                _codes(v, g, out)
-
-
-def _selection(mod, roots) -> tuple[list[str], list]:
-    """The global names of ``mod`` to compare, sorted, and the code reached.
-
-    The roots (every global that is not a dunder when ``roots`` is None),
-    then transitively every name their code looks up and every base class
-    of a selected class. Names that are not globals are kept too: in the
-    copy they are absent, so a global added at run time that shadows a
-    builtin is a difference. Attribute names among them only add a few
-    harmless comparisons.
-    """
-    g = vars(mod)
-    todo = [k for k in g if not k.startswith("__")] if roots is None else list(roots)
-    seen: set[str] = set()
-    codes: list = []
-    while todo:
-        k = todo.pop()
-        if k in seen:
-            continue
-        seen.add(k)
-        v = g.get(k, _ABSENT)
-        mine: list = []
-        _codes(v, g, mine)
-        codes.extend(mine)
-        found: set[str] = set()
-        for co in mine:
-            _code_names(co, found)
-        if isinstance(v, type):
-            found.update(b.__name__ for b in v.__mro__[1:] if g.get(b.__name__) is b)
-        todo.extend(n for n in found if not n.startswith("__"))
-    return sorted(seen), codes
-
-
-def _reach_beyond_roots() -> dict:
-    """``{module name: names}``: the functions and classes of the five modules the roots reach, unpinned.
-
-    Pinned means defined in a whole module, or a root of the module that
-    defines it.
-    """
-    pinned = {(m.__name__, n) for m, names in _ROOTS for n in names}
-    open_homes = {m.__name__ for m, _names in _ROOTS}
-    out = {}
-    for mod, roots in _ROOTS:
-        g = vars(mod)
-        sel, _reached = _selection(mod, roots)
-        out[mod.__name__] = tuple(sorted(
-            k for k in sel
-            if isinstance(g.get(k), (types.FunctionType, type)) and g[k].__module__ in open_homes
-            and (g[k].__module__, g[k].__qualname__) not in pinned))
-    return out
-
-
-def _loads(co, names: set, attrs: set) -> None:
-    """The globals ``co`` (and the code nested in it) loads by name, and the ``global.attribute`` pairs it reads."""
-    prev = None
-    for ins in dis.get_instructions(co):
-        if ins.opname == "LOAD_GLOBAL":
-            names.add(ins.argval)
-        elif ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and prev is not None and prev.opname == "LOAD_GLOBAL":
-            attrs.add((prev.argval, ins.argval))
-        prev = ins
-    for c in co.co_consts:
-        if type(c) is types.CodeType:
-            _loads(c, names, attrs)
-
-
-def _project(name: str) -> bool:
-    return name.split(".")[0] == "backend" or name.startswith(_PRISTINE)
-
-
-def _outside(mod, copy, codes: list) -> list:
-    """``(label, mapping, key, home)`` for each builtin and standard-library attribute the code loads.
-
-    Builtins it loads by name and attributes it reads from the standard
-    modules it imports (``bisect.insort``, ``time.time``); ``home`` is the
-    module the object must come from.
-    """
-    g = vars(copy)
-    names: set = set()
-    attrs: set = set()
-    for co in codes:
-        _loads(co, names, attrs)
-    out = []
-    table = vars(builtins)
-    for n in sorted(names):
-        if n not in g and n in table:
-            out.append((f"builtins.{n}", table, n, "builtins"))
-    for m, a in sorted(attrs):
-        lib = g.get(m)
-        if type(lib) is types.ModuleType and not _project(lib.__name__) and vars(mod).get(m) is lib:
-            out.append((f"{mod.__name__}.{m}.{a}", vars(lib), a, lib.__name__))
-    return out
-
-
-def _home(obj) -> str | None:
-    """The module a function or class comes from; None for any other object."""
-    if type(obj) is types.BuiltinFunctionType:
-        owner = obj.__self__
-        if owner is None:
-            return getattr(obj, "__module__", None)
-        return owner.__name__ if type(owner) is types.ModuleType else type(owner).__module__
-    if type(obj) is types.FunctionType or isinstance(obj, type):
-        return obj.__module__
-    return None
-
-
-def _compiled(name: str) -> bool:
-    """A C module of the interpreter (such as ``_bisect``, the accelerator of ``bisect``)."""
-    m = sys.modules.get(name)
-    return (name.startswith("_") and m is not None
-            and (name in sys.builtin_module_names
-                 or str(getattr(m, "__file__", "")).endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES))))
-
-
-def _own(obj, home: str) -> bool:
-    """Whether ``obj`` is a function or class of module ``home`` (or of a C module), or plain data."""
-    if obj is _ABSENT:
-        return False
-    h = _home(obj)
-    if h is None:
-        return not callable(obj)
-    return h == home or _compiled(h)
-
-
-def _canon(x, nmap: dict, depth: int = 0, portable: bool = False):
-    """A comparable rendering of ``x``: functions by their code, data by value.
-
-    Module names go through ``nmap`` (a copy's private name to the module's
-    own). Anything callable that is not a function or a class (a mock, a
-    partial, a builtin) renders by identity, so it equals only itself.
-    ``portable`` renders functions and those callables by name instead, the
-    same in every process and on every Python version.
-    """
-    if depth > 24:
-        raise _TooDeep
-    d = depth + 1
-    t = type(x)
-    if x is _ABSENT:
-        return ("absent",)
-    if t is str:
-        # A class's __module__ in a copy is the copy's private name.
-        return ("str", nmap.get(x, x))
-    if t is type(None) or t is bool or t is int or t is bytes:
-        return (t.__name__, x)
-    if t is float:
-        return ("float", x.hex())
-    if t is complex:
-        return ("complex", x.real.hex(), x.imag.hex())
-    if t is tuple or t is list:
-        return (t.__name__, *(_canon(v, nmap, d, portable) for v in x))
-    if t is set or t is frozenset:
-        return (t.__name__, *sorted(repr(_canon(v, nmap, d, portable)) for v in x))
-    if t is dict or t is types.MappingProxyType:
-        return (t.__name__, *((_canon(k, nmap, d, portable), _canon(v, nmap, d, portable)) for k, v in x.items()))
-    if isinstance(x, enum.Enum):
-        return ("enum", nmap.get(t.__module__, t.__module__), t.__qualname__, x.name)
-    if isinstance(x, type):
-        return ("class", nmap.get(x.__module__, x.__module__), x.__qualname__)
-    if t is types.ModuleType:
-        return ("module", nmap.get(x.__name__, x.__name__))
-    if t is staticmethod or t is classmethod:
-        return (t.__name__, _canon(x.__func__, nmap, d, portable))
-    if t is property:
-        return ("property", *(_canon(f, nmap, d, portable) for f in (x.fget, x.fset, x.fdel)))
-    if t is types.FunctionType:
-        name = ("function", nmap.get(x.__module__, x.__module__), x.__qualname__)
-        if portable:
-            return name
-        return (*name, _canon_code(x.__code__, nmap, d), _canon(x.__defaults__, nmap, d),
-                _canon(x.__kwdefaults__, nmap, d), _canon_closure(x, nmap, d), _canon(x.__dict__, nmap, d))
-    if t is types.CodeType:
-        return _canon_code(x, nmap, d)
-    if t is types.MemberDescriptorType or t is types.GetSetDescriptorType:
-        return (t.__name__, x.__name__, x.__objclass__.__qualname__)
-    if callable(x):
-        return ("callable", t.__module__, t.__qualname__) if portable else ("callable", id(x))
-    state = {}
-    for c in reversed(t.__mro__):
-        slots = c.__dict__.get("__slots__", ())
-        for k in (slots,) if isinstance(slots, str) else slots:
-            if hasattr(x, k):
-                state[k] = getattr(x, k)
-    state.update(getattr(x, "__dict__", {}))
-    return ("object", nmap.get(t.__module__, t.__module__), t.__qualname__,
-            *((k, _canon(v, nmap, d, portable)) for k, v in sorted(state.items())))
-
-
-def _canon_code(co, nmap: dict, depth: int):
-    # Everything that decides what the code does; not its file name or line numbers.
-    return ("code", co.co_name, co.co_qualname, co.co_argcount, co.co_posonlyargcount, co.co_kwonlyargcount,
-            co.co_flags, co.co_code, co.co_exceptiontable, co.co_names, co.co_varnames, co.co_freevars,
-            co.co_cellvars, *(_canon(c, nmap, depth + 1) for c in co.co_consts))
-
-
-def _canon_closure(f, nmap: dict, depth: int):
-    out = []
-    for cell in f.__closure__ or ():
-        try:
-            v = cell.cell_contents
-        except ValueError:   # an empty cell
-            out.append(("empty",))
-            continue
-        # A set here is the recursion guard of a dataclass __repr__: run-time state, not code.
-        out.append(("set",) if type(v) is set else _canon(v, nmap, depth + 1))
-    return ("closure", *out)
-
-
-def _entries(mod, name: str, selection, nmap: dict) -> list:
-    """``(label, object, holder, key)`` for the selected globals of ``mod`` and the contents of the classes it defines.
-
-    ``holder`` is the mapping the object is found in under ``key``, or (for
-    an enum member's value) the member, whose attribute ``key`` it is.
-    """
-    g = vars(mod)
-    out = []
-    for k in selection:
-        v = g.get(k, _ABSENT)
-        out.append((k, v, g, k))
-        if not isinstance(v, type) or nmap.get(v.__module__, v.__module__) != name:
-            continue
-        ns = vars(v)
-        if issubclass(v, enum.Enum):
-            # Members cannot be rebound; their values and the class's callables can differ.
-            out.extend((f"{k}.{n}", m._value_, m, "_value_") for n, m in v.__members__.items())
-            out.extend((f"{k}.{mk}", mv, ns, mk) for mk, mv in ns.items()
-                       if (callable(mv) and not isinstance(mv, enum.Enum))
-                       or isinstance(mv, (staticmethod, classmethod, property)))
-        else:
-            out.extend((f"{k}.{mk}", mv, ns, mk) for mk, mv in ns.items())
-    return out
-
-
-def _pristine_copies() -> dict:
-    """Fresh copies of the five modules, executed from their files under private names.
-
-    A copy imports the other four from the live modules; afterwards each
-    name it imports from one of them is bound to that module's copy, so no
-    live object (patched or not) stands in the standard.
-    """
-    order = (_mm, _ob, _me, _pe, _ler)
-    copies = {}
-    try:
-        for mod in order:
-            name = _PRISTINE + mod.__name__.replace(".", "_")
-            spec = importlib.util.spec_from_file_location(name, mod.__file__)
-            copy = importlib.util.module_from_spec(spec)
-            sys.modules[name] = copy    # dataclasses read a class's module from here
-            copies[mod.__name__] = copy
-            spec.loader.exec_module(copy)
-    finally:
-        for copy in copies.values():
-            sys.modules.pop(copy.__name__, None)
-    for mod in order:
-        g = vars(copies[mod.__name__])
-        for node in ast.parse(Path(mod.__file__).read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in copies:
-                src = vars(copies[node.module])
-                for a in node.names:
-                    g[a.asname or a.name] = src[a.name]
-    return copies
-
-
-def _compare(mod, want: dict, got: dict, nmap: dict, whole: bool, outside: list) -> str | None:
-    where = f"{mod.__name__}."
-    added = sorted(got.keys() - want.keys())
-    if whole:
-        added += sorted(k for k in vars(mod) if not k.startswith("__") and k not in want)
-    if added:
-        return f"{where}{added[0]} was added at run time"
-    for k, a in want.items():
-        try:
-            if k not in got:
-                return f"{where}{k} was deleted at run time"
-            if _canon(a, nmap) != _canon(got[k], {}):
-                return f"{where}{k} is not what {Path(mod.__file__).name} defines (replaced at run time?)"
-        except _TooDeep:
-            return f"{where}{k} is nested too deeply to compare"
-    for label, mapping, key, home in outside:
-        if not _own(mapping.get(key, _ABSENT), home):
-            return f"{label}, which {Path(mod.__file__).name} uses, is not from the {home} module (replaced at run time?)"
-    return None
-
-
-def _differences():
-    """Compare the live reference with fresh copies of its files.
-
-    Returns ``(watch, reason)``: what :func:`_unchanged` checks on later
-    runs (taken before comparing), and None or the first difference found.
-    """
-    copies = _pristine_copies()
-    nmap = {copy.__name__: live for live, copy in copies.items()}
-    watch = _Watch()
-    reason = None
-    for mod, roots in _parts():
-        copy = copies[mod.__name__]
-        sel, codes = _selection(copy, roots)
-        got = _entries(mod, mod.__name__, sel, {})
-        outside = _outside(mod, copy, codes)
-        watch.add(mod, roots is None, got, outside)
-        if reason is None:
-            want = {label: v for label, v, _h, _k in _entries(copy, mod.__name__, sel, nmap)}
-            reason = _compare(mod, want, {label: v for label, v, _h, _k in got}, nmap, roots is None, outside)
-    return watch, reason
-
-
-def _cell(c):
-    try:
-        return c.cell_contents
-    except ValueError:   # an empty cell
-        return _ABSENT
-
-
-class _Watch:
-    """Where each compared object was found, and its parts that can change in place.
-
-    :meth:`unchanged` is true while every object is still where it was, the
-    whole modules and the classes have no member added, and no function's
-    code, defaults or closure has been rebound.
-    """
-
-    def __init__(self):
-        self.found = []    # (mapping, key, object)
-        self.attrs = []    # (object, attribute, value)
-        self.cells = []    # (cell, contents)
-        self.sizes = []    # (mapping, number of entries)
-
-    def add(self, mod, whole: bool, entries: list, outside: list) -> None:
-        if whole:
-            self.sizes.append((vars(mod), len(vars(mod))))
-        for _label, v, holder, key in entries:
-            if isinstance(holder, (dict, types.MappingProxyType)):
-                self.found.append((holder, key, v))
-            else:
-                self.attrs.append((holder, key, v))
-            if isinstance(v, type) and holder is vars(mod):
-                self.sizes.append((vars(v), len(vars(v))))
-            self._inside(v)
-        for _label, mapping, key, _home in outside:
-            self.found.append((mapping, key, mapping.get(key, _ABSENT)))
-
-    def _inside(self, v) -> None:
-        if isinstance(v, (staticmethod, classmethod)):
-            v = v.__func__
-        if isinstance(v, property):
-            for f in (v.fget, v.fset, v.fdel):
-                if f is not None:
-                    self._inside(f)
-        elif type(v) is types.FunctionType:
-            for a in ("__code__", "__defaults__", "__kwdefaults__", "__dict__"):
-                self.attrs.append((v, a, getattr(v, a)))
-            d = v.__dict__
-            self.sizes.append((d, len(d)))
-            for k, x in d.items():
-                self.found.append((d, k, x))
-                if k == "__wrapped__" and x is not v:
-                    self._inside(x)
-            self.cells.extend((c, _cell(c)) for c in v.__closure__ or ())
-        elif type(v) is dict:
-            self.sizes.append((v, len(v)))
-            self.found.extend((v, k, x) for k, x in v.items())
-
-    def unchanged(self) -> bool:
-        return (all(len(m) == n for m, n in self.sizes)
-                and all(m.get(k, _ABSENT) is v for m, k, v in self.found)
-                and all(getattr(o, a, _ABSENT) is v for o, a, v in self.attrs)
-                and all(_cell(c) is v for c, v in self.cells))
-
-
-_ref_lock = threading.Lock()
-_ref_state: dict = {}
-
-
-def _checked() -> str | None | bool:
-    """The cached verdict when the compared objects are all still in place, else False."""
-    last = _ref_state.get("checked")
-    if last is None:
-        return False
-    watch, why = last
-    return why if watch.unchanged() else False
+@functools.lru_cache(maxsize=None)
+def _edited() -> str | None:
+    if reference_hash() == REFERENCE_SHA256:
+        return None
+    return ("the reference code differs from the code the port was verified against "
+            "(rerun the parity tests, then update l2_native.REFERENCE_SHA256)")
 
 
 def reference_intact() -> str | None:
-    """None when the reference is the pinned code and unpatched, else why not."""
-    verdict = _checked()
-    if verdict is not False:
-        return verdict
-    with _ref_lock:
-        verdict = _checked()
-        if verdict is not False:
-            return verdict
-        try:
-            watch, why = _differences()
-        except Exception as exc:   # a reference file that no longer imports, say
-            return f"the reference could not be compared with its files ({type(exc).__name__}: {exc})"
-        if why is None:
-            if "hash" not in _ref_state:
-                _ref_state["hash"] = reference_hash()
-            if _ref_state["hash"] != REFERENCE_SHA256:
-                why = ("the reference code differs from the code the port was verified against "
-                       "(rerun the parity tests, then update l2_native.REFERENCE_SHA256)")
-        _ref_state["checked"] = (watch, why)
-        return why
+    """None when the reference is the pinned code and nothing in it was replaced since import, else why not."""
+    for namespace, name, obj in _DEFINED:
+        if namespace.get(name, _ABSENT) is not obj:
+            return f"{name} was replaced at run time"
+    return _edited()
 
 
 # ---------------------------------------------------------------------------

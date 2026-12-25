@@ -282,7 +282,7 @@ flowchart LR
 
 ### Data model
 
-Schema `public` has 41 tables, defined in [`backend/models.py`](backend/models.py). The two diagrams below show every foreign key in it.
+Schema `public` has 43 tables, defined in [`backend/models.py`](backend/models.py). The two diagrams below show every foreign key in it.
 
 **Accounts, trading and audit.**
 

@@ -138,6 +138,23 @@ def _research_data_stays_offline():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _exchange_rates_stay_offline():
+    """No test fetches an exchange rate from Yahoo: a test that needs a
+    sheet fakes fx_rates._fetch_pair. Every test also starts without a
+    cached sheet, so one test's rates never price another's."""
+    from backend.services import fx_rates
+
+    def refuse(symbol):
+        raise RuntimeError("a test fetched an exchange rate from the network; fake fx_rates._fetch_pair")
+
+    fx_rates._sheet = None
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fx_rates, "_fetch_pair", refuse)
+        yield
+    fx_rates._sheet = None
+
+
 @pytest.fixture
 def make_engine():
     """Factory for engines on a fresh, fully created schema of their own.

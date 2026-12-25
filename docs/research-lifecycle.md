@@ -46,6 +46,11 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **What jobs see.** Research jobs see only the family's bars and dividends from before the start. `market_data.py` drops the rest before it computes the trailing window, so a job computes exactly what it would on datasets cut at the start.
 - **A start that changes mid-job.** The worker reads the starts before each job. It refuses the result (`409`) if a start changed while the job ran. The result's `market_data.holdouts` and the audit event name the starts that applied.
 - **Only later.** A start can only move later, which releases the old holdout to research. Triggers refuse earlier starts and any `UPDATE`, `DELETE` or `TRUNCATE`.
+- **Sessions shadow has run.** Shadow deployments read past the start, and their owners see the results, so a holdout that contains those sessions is no longer unseen.
+  - `set-holdout` sets the start but warns when shadow deployments of the family have already run sessions from that date on. It counts every user's deployments, stopped ones too.
+  - The warning names the day after the last of them, the first start that holds back only sessions not run yet. A grade needs 63 sessions (section 7), so a holdout from there on cannot pass one for about three months of trading days.
+  - A deployment that is still running goes on to run sessions of the new holdout. Stop it first if they must stay unseen.
+  - `manage holdouts` prints the sessions run so far next to each start, so look there before choosing a date.
 - **Limits:**
   - The held-back rows are still in the blobs the worker can read. This code path keeps them from jobs; storage permissions do not.
   - Yahoo's prices are split-adjusted when fetched, so a split after the start still scales earlier price levels. Returns are unchanged.
@@ -190,6 +195,16 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - The owner can stop a deployment (`owner_stopped`), and withdrawing its approval stops it in the same transaction (`approval_withdrawn`).
   - The shadow scheduler demotes a deployment on a trigger of decision 7 (migration 0029). For now the triggers are, in the order the stop names one when several hold:
     - **A run error (`run_error`), at once:** a session refused because the version cannot run as asked (its spec does not load, its family is not supported, or the prices place a symbol on an exchange no market calendar covers).
+    - **A session not reproduced by its own record (`not_reproducible`), at once:** before a session continues a book, the runtime runs the session that left it again, from the datasets, closes and book that one recorded. It must give the same prices (`bars_sha256`), book and orders.
+      - So a release that changes how prices are read or a spec is run, without changing `ENGINE_VERSION`, demotes every deployment that has recorded a session. Treat such a change as an engine change.
+      - A dataset that cannot be read back does not demote at once: the session is refused with `500` and queued again, and counts as missed after its deadline.
+      - A session recorded on another engine version is not run again; `engine_mismatch` names that.
+    - **A final close restated (`bar_restated`):** Yahoo's history API moved a close that the last session ran on by more than 100 bp (`RESTATED_TOLERANCE_BP`).
+      - What every earlier close of the symbol moved by does not count: a split scales them alike, and so does a dividend in the total-return series.
+      - A split or a dividend that Yahoo adds late, for a day the last session's prices already held, moves only the closes before it. So it counts, if it moves them by more than 100 bp.
+      - The next session finds it, in its own snapshot. It waits (`409`) until two hours before its deadline (`FALLBACK_LEAD`), because a later read may give the close again. After that the deployment is demoted.
+      - A provisional close replaced by the history API's is recorded, and never demotes. A close that is gone is a gap, not a restatement.
+      - Each session is compared with the one before it, so a close that moves by less than that at each session is not found.
     - **Its equity used up (`equity_exhausted`):** a session measured it at zero or below.
     - **A declared risk limit passed (`risk_breach`):** the deployment is held to its version's `risk_limits`, measured as validation measures the backtest.
       - `max_drawdown_bps`: a session's fall from the highest equity so far, the initial capital included.
@@ -293,6 +308,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Only while the deployment runs.**
   - The runtime checks that the deployment still runs when it starts a session, and again, under the version's lock, when it records it. A stop in between records nothing.
   - Sessions and orders are append-only, and each session is a signed audit event (`SHADOW_SESSION`).
+- **Reading them.** The owner reads a deployment's sessions, newest first, from `GET /api/research/strategy-deployments/{deployment_id}/sessions`: each book's equity, cash and positions, its labels, whether it was late, and its intended orders. A stopped deployment keeps its sessions.
 
 ## Accepting an AI proposal
 

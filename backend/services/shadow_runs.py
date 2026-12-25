@@ -40,6 +40,29 @@ not supported, the prices place a symbol on an exchange no calendar covers)
 carries RUN_ERROR, on which the scheduler demotes the deployment at once
 (decision 7).
 
+Before a session continues a book, the job process runs the session that
+left it again, from what that one recorded (``_replay``): its datasets, read
+back, the closes it took from the quote API or carried, and the book it
+continued itself. The prices must give the same ``bars_sha256``, and the
+engine the same book and orders; if not, something else than the record made
+the book (a release that reads prices or runs a spec another way, a job
+process that misreported, a changed row), and the session is refused with
+422 and NOT_REPRODUCIBLE, on which the scheduler demotes the deployment as
+well. A dataset that cannot be read back now refuses the session with 500
+instead, so that it is queued again. A session another engine version
+recorded is not run again: that is a trigger of its own.
+
+It then compares the final closes that session ran on with its own
+snapshot's closes of the same days (``_restated``). The snapshots' units
+differ by a split or a dividend since, which scales every earlier close of a
+symbol alike; a close that moved by more than RESTATED_TOLERANCE_BP beyond
+that has been restated by the history API, so the orders already recorded
+rest on a price it no longer gives. The session then waits (409) until
+FALLBACK_LEAD ahead of its deadline, since a later read may give the close
+again, and after that it is refused with 422 and BAR_RESTATED, on which the
+scheduler demotes the deployment too. A provisional close is not a final
+one: replacing it is recorded (below), never a trigger.
+
 Each session records the markets whose calendars judged its date and
 deadline (``markets``), and the scheduler, which cannot read the datasets
 that say where a universe trades, takes the next session from them. Before
@@ -129,6 +152,7 @@ import hashlib
 import json
 import logging
 import math
+import statistics
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
@@ -138,7 +162,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from . import dataset_format, dataset_providers, dataset_store, market_data
-from .research_tasks import RUN_ERROR, TaskError, TaskOutput
+from .research_tasks import BAR_RESTATED, NOT_REPRODUCIBLE, RUN_ERROR, TaskError, TaskOutput
 
 log = logging.getLogger(__name__)
 
@@ -178,7 +202,8 @@ PROVENANCE_SCHEME = "qs-shadow-provenance-v3"
 _PENDING_SCHEMES = frozenset({"qs-shadow-provenance-v2", PROVENANCE_SCHEME})
 PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
 FALLBACK_SOURCE = dataset_providers.YahooQuoteCloses.name  # the quote API's closes (the fallback)
-# How long before a session's deadline a close may come from the quote API.
+# How long before a session's deadline a close may come from the quote API,
+# and a restated one stops waiting for the history API (``_refuse_restated``).
 # The scheduler queues a session refused with 409 again after
 # SHADOW_RETRY_PAUSE_SECONDS (30 minutes by default) and a job runs for at
 # most 900 s, so a session waiting for its bar is tried several times in it.
@@ -186,6 +211,10 @@ FALLBACK_LEAD = dt.timedelta(hours=2)
 # The providers each instrument type's closes are checked against, in the
 # order a symbol's checks list them; a type with none stays single_source.
 SECOND_SOURCES = {"crypto": (dataset_providers.CoinbaseProvider, dataset_providers.KrakenProvider)}
+# How close a session run again must come to what it recorded, relative and
+# absolute. The same build gives the same floats; another one (a new numpy, or
+# another platform) may sum them another way.
+REPLAY_TOLERANCE = 1e-9
 # The most two closes may differ by and still confirm each other, in basis
 # points. Over 289 days for six pairs (dataset_providers), Coinbase's closes
 # were within 54 bp of Yahoo's and Kraken's within 53 bp (Kraken's within
@@ -193,6 +222,11 @@ SECOND_SOURCES = {"crypto": (dataset_providers.CoinbaseProvider, dataset_provide
 # apart; it cannot tell a bar from the next day's on a day the price moved
 # less than this.
 CROSS_CHECK_TOLERANCE_BP = 100.0
+# The most a final close may move from one session's snapshot to the next's,
+# beyond what every close of its symbol moved by, before it counts as
+# restated (``_restated``), in basis points. Of six symbols' year of closes
+# read on 2026-12-14 and again on 2026-12-19, none had moved by 0.1 bp.
+RESTATED_TOLERANCE_BP = 100.0
 VERIFIED, DISAGREE, UNCONFIRMED, PROVISIONAL = "verified", "disagree", "single_source", "provisional"
 
 
@@ -285,11 +319,29 @@ def inputs(db: Session, job: models.ResearchJob) -> dict:
     return {"deployment_id": deployment.id, "strategy_version_id": version_id,
             "spec": json.loads(strategy_spec.canonical(spec)),
             "period": deployment.period, "initial_capital": deployment.initial_capital,
-            "previous": None if previous is None else {"seq": previous.seq, "as_of": previous.as_of.isoformat(),
-                                                       "end_state": previous.end_state,
-                                                       "pending": _pending(previous.provenance,
-                                                                           previous.as_of.isoformat()),
-                                                       "anchors": _anchors(previous.provenance)}}
+            "previous": None if previous is None else {**_book(previous), "recorded": _recorded(db, previous)}}
+
+
+def _book(session: models.ShadowSession) -> dict:
+    """What the session after ``session`` continues."""
+    as_of = session.as_of.isoformat()
+    return {"seq": session.seq, "as_of": as_of, "end_state": session.end_state,
+            "pending": _pending(session.provenance, as_of), "anchors": _anchors(session.provenance)}
+
+
+def _recorded(db: Session, session: models.ShadowSession) -> dict:
+    """What ``session`` recorded of its run beside its book, with the book it
+    continued itself (None for the first): what ``_replay`` runs it again from."""
+    before = None if session.follows is None else db.execute(
+        select(models.ShadowSession).where(models.ShadowSession.deployment_id == session.deployment_id,
+                                           models.ShadowSession.seq == session.follows)).scalar_one()
+    o = models.ShadowOrder
+    orders = db.execute(select(o.symbol, o.quantity, o.reference_close).where(
+        o.deployment_id == session.deployment_id, o.as_of == session.as_of)).all()
+    return {"engine_version": session.engine_version, "dataset_ids": list(session.dataset_ids),
+            "bars_sha256": session.bars_sha256, "provenance": session.provenance,
+            "orders": sorted(list(order) for order in orders),  # in Python's order, not a collation's
+            "continued": None if before is None else _book(before)}
 
 
 def _pending(provenance, as_of: str) -> list[dict]:
@@ -766,6 +818,34 @@ def _spliced(raw: pd.DataFrame, as_of: dt.date, closes: dict[str, float]) -> pd.
     return frame
 
 
+def _with_carried(raw: pd.DataFrame, carried: list[dict]) -> pd.DataFrame:
+    """``raw`` with each close of ``carried`` (a provenance's) spliced in."""
+    for day in sorted({c["as_of"] for c in carried}):
+        raw = _spliced(raw, dt.date.fromisoformat(day), {c["symbol"]: c["close"] for c in carried if c["as_of"] == day})
+    return raw
+
+
+def _closes_of(panel, tickers: list[str]) -> dict[str, list[float]]:
+    return {t: [float(c) for c in panel.close[t].to_numpy(dtype=float)] for t in tickers}
+
+
+def _continued(book: dict, raw: pd.DataFrame, closes: dict[str, list[float]]) -> dict:
+    """The start state of a session that continues ``book`` (``_book``), the
+    one before the last of ``closes``: restated in the units of ``raw``, the
+    session's own prices. ValueError if the stored book cannot be."""
+    from . import event_simulator
+
+    restated = {t: values[-2] for t, values in closes.items()}
+    return event_simulator.restate_state(_restatable(book["end_state"], book.get("anchors") or {}, raw, restated),
+                                         restated)
+
+
+def _run_bar(compiled, panel, initial_capital: float, start_state: dict | None) -> dict:
+    """The engine's run of the last bar of ``panel``, from ``start_state``."""
+    return compiled.run({t: panel.close[t].to_numpy(dtype=float) for t in compiled.tickers}, initial_capital,
+                        risk_metrics=True, start_bar=len(panel) - 1, start_state=start_state, end_state=True)
+
+
 def _restatable(end_state: dict, anchors: dict[str, list], raw: pd.DataFrame, closes: dict[str, float]) -> dict:
     """``end_state`` ready for event_simulator.restate_state(..., ``closes``),
     the new snapshot's closes of the session it ended on. restate_state
@@ -814,6 +894,119 @@ def _intents(end_state: dict, allow_short: bool) -> list[tuple[str, float]]:
     return intents
 
 
+def _same(recorded, replayed) -> bool:
+    """Whether two pieces of a session are equal, their numbers within
+    REPLAY_TOLERANCE and their lists in the same order."""
+    if isinstance(recorded, dict) and isinstance(replayed, dict):
+        return recorded.keys() == replayed.keys() and all(_same(recorded[k], replayed[k]) for k in recorded)
+    if isinstance(recorded, (list, tuple)) and isinstance(replayed, (list, tuple)):
+        return len(recorded) == len(replayed) and all(map(_same, recorded, replayed))
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (recorded, replayed)):
+        return type(recorded) is type(replayed) and recorded == replayed
+    return math.isclose(recorded, replayed, rel_tol=REPLAY_TOLERANCE, abs_tol=REPLAY_TOLERANCE)
+
+
+def _replay(compiled, allow_short: bool, period: str, initial_capital: float,
+            previous: dict) -> dict[str, dict[str, float]] | None:
+    """Run the deployment's last session again from what it recorded
+    (``previous``: ``_book`` with ``_recorded``), refusing with 422 and
+    NOT_REPRODUCIBLE if that does not give the prices, the book and the
+    orders it recorded (module docstring). Returns the final closes it ran
+    on, {symbol: {day: close}}: its prices but those from the quote API, its
+    own or carried. None for a session another engine version recorded, which
+    is not run again."""
+    from ..config import DATASET_ROOT
+    from . import event_simulator
+    from .research_tasks import _aligned_strategy_panel
+
+    recorded, as_of = previous["recorded"], dt.date.fromisoformat(previous["as_of"])
+    if recorded["engine_version"] != event_simulator.ENGINE_VERSION:
+        return None  # the scheduler demotes for that itself (shadow_scheduler._engine_mismatch)
+    store = dataset_store.DatasetStore(DATASET_ROOT)
+    try:
+        sources = [(dataset_id, store.get(dataset_id)) for dataset_id in recorded["dataset_ids"]]
+    except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
+        log.error("shadow session of %s: a dataset it read could not be read back: %s", as_of, exc)
+        raise TaskError(500, f"The prices of {as_of.isoformat()}, the deployment's last session, could not be "
+                             "read back") from exc
+    tickers, book, provenance = list(compiled.tickers), recorded["continued"], recorded["provenance"] or {}
+    quoted = {e["symbol"]: e["close"] for e in provenance.get("symbols", []) if e.get("fallback") is not None}
+    differs = None
+    try:
+        raw, _, _ = market_data.frame_from(sources, tickers, period, until=as_of)
+        raw = _with_carried(_restatable_from(raw, book["pending"] if book is not None else []),
+                            provenance.get("carried", []))
+        panel = _aligned_strategy_panel(_spliced(raw, as_of, quoted) if quoted else raw, tickers)
+        closes = _closes_of(panel, tickers)
+        if bars_sha256(panel.date_strings(), closes) != recorded["bars_sha256"]:
+            differs = "its prices differ"
+        else:
+            end_state = _run_bar(compiled, panel, initial_capital,
+                                 None if book is None else _continued(book, raw, closes))["end_state"]
+            orders = [[t, quantity, closes[t][-1]] for t, quantity in sorted(_intents(end_state, allow_short))]
+            if not _same(previous["end_state"], end_state):
+                differs = "its book differs"
+            elif not _same(recorded["orders"], orders):
+                differs = "its orders differ"
+    except (TaskError, ValueError) as exc:  # market_data.MarketDataError and StrategySpecError are ValueErrors
+        log.error("shadow session of %s could not be run again: %s", as_of, exc)
+        differs = "it cannot be run again"
+    if differs is not None:
+        raise TaskError(422, f"The deployment's last session, of {as_of.isoformat()}, is not reproduced by what it "
+                             f"recorded ({differs}), so its book is not continued", NOT_REPRODUCIBLE)
+    provisional = {(t, previous["as_of"]) for t in quoted} | {(c["symbol"], c["as_of"])
+                                                             for c in provenance.get("carried", [])}
+    return {t: {day: close for day, close in zip(panel.date_strings(), closes[t]) if (t, day) not in provisional}
+            for t in tickers}
+
+
+def _restated(final: dict[str, dict[str, float]], dates: list[str],
+              closes: dict[str, list[float]]) -> tuple[str, str, float, float] | None:
+    """The close of ``final`` (``_replay``: the final closes the last session
+    ran on) that this session's prices (``closes`` on ``dates``) restate the
+    most, if by more than RESTATED_TOLERANCE_BP: (symbol, day, the close it
+    would have in this session's units, the close it has now).
+
+    A split, or a dividend in the total-return series, scales every close
+    before it alike, so a symbol's change of units is the median of its
+    closes' ratios, and what one close differs from it by is a restatement.
+    The low median is one of the ratios: between two halves of the days, the
+    mean of the middle two would put half of the difference on each. A day
+    only one of the two sessions has is not compared (a bar gone from the
+    history is a gap: BAR_GAPS)."""
+    most = None
+    for ticker, earlier in final.items():
+        now = {day: close for day, close in zip(dates, closes[ticker]) if day in earlier}
+        if not now:
+            continue
+        units = statistics.median_low(close / earlier[day] for day, close in now.items())
+        for day, close in now.items():
+            expected = earlier[day] * units
+            moved = _diff_bp(close, expected)
+            if moved > RESTATED_TOLERANCE_BP and (most is None or moved > _diff_bp(most[3], most[2])):
+                most = ticker, day, expected, close
+    return most
+
+
+def _refuse_restated(final: dict[str, dict[str, float]], dates: list[str], closes: dict[str, list[float]],
+                     deadline: dt.datetime, now: dt.datetime) -> None:
+    """Refuse a session whose prices restate a final close the last session
+    ran on (``_restated``): with 409 until FALLBACK_LEAD ahead of its
+    ``deadline``, so that it is queued again and a passing error of the
+    history API demotes nothing; then with 422 and BAR_RESTATED."""
+    restated = _restated(final, dates, closes)
+    if restated is None:
+        return
+    ticker, day, expected, found = restated
+    why = (f"The history API has restated the close of {ticker} on {day}, which the deployment's last session ran "
+           f"on, by {_diff_bp(found, expected):.1f} bp, more than {RESTATED_TOLERANCE_BP:g} (from {expected:.6g} to "
+           f"{found:.6g} in today's units)")
+    opens = deadline - FALLBACK_LEAD
+    if now < opens:
+        raise TaskError(409, f"{why}; if it still does at {opens.isoformat()}, the deployment is demoted")
+    raise TaskError(422, why, BAR_RESTATED)
+
+
 def shadow_session(params: dict, prepared: dict) -> TaskOutput:
     """Run one session of a deployment (module docstring), in the job
     process. ``prepared`` is what ``inputs`` read."""
@@ -840,7 +1033,8 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         as_of = req.as_of
     # The provisional closes the last session leaves (_pending): this session replaces or carries each.
     pending = (previous.get("pending") or []) if previous is not None else []
-    anchors = (previous.get("anchors") or {}) if previous is not None else {}
+    final = None if previous is None else _replay(compiled, spec.allow_short, prepared["period"],
+                                                  float(prepared["initial_capital"]), previous)
     with market_data.session(None, until=as_of) as data:
         try:
             raw = _read(data, tickers, prepared["period"])
@@ -866,9 +1060,7 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         raw = _restatable_from(raw, pending)
         carried, to_replace = ([], []) if not pending else _carry(raw, tickers, pending, previous["as_of"],
                                                                   deadline, market_data.utcnow())
-        for day in sorted({c["as_of"] for c in carried}):
-            raw = _spliced(raw, dt.date.fromisoformat(day),
-                           {c["symbol"]: c["close"] for c in carried if c["as_of"] == day})
+        raw = _with_carried(raw, carried)
         fallbacks = {}
         lacking = _unpublished(raw, tickers, as_of)
         if lacking:
@@ -878,9 +1070,11 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         dates = panel.date_strings()
         if dates[-1] != as_of.isoformat():
             raise TaskError(409, f"The prices of {as_of.isoformat()} are not all published yet")
+        closes = _closes_of(panel, tickers)
+        if final is not None:
+            _refuse_restated(final, dates, closes, deadline, market_data.utcnow())
         # The panel's last session is as_of (just checked), so these are the closes of as_of.
-        provenance = _cross_check(data, tickers, instruments, as_of,
-                                  {t: float(panel.close[t].to_numpy(dtype=float)[-1]) for t in tickers}, fallbacks)
+        provenance = _cross_check(data, tickers, instruments, as_of, {t: closes[t][-1] for t in tickers}, fallbacks)
         provenance["carried"] = carried
         # The history API's closes of each day whose provisional close is replaced, as its datasets hold them.
         confirmed = {day: _closes_on(data.datasets_used(), dt.date.fromisoformat(day))
@@ -890,11 +1084,9 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
         # Registered with the session's own (dataset_registry.record_market_data), so a recorded session
         # accounts for every read it made. A refused one registers none (research_jobs.complete).
         record["snapshots"] = [*probe, *record["snapshots"]]
-    closes = {t: [float(c) for c in panel.close[t].to_numpy(dtype=float)] for t in tickers}
-    last = len(dates) - 1
     start_state = None
     if previous is not None:
-        before = dates[last - 1]
+        before = dates[-2]
         if before > previous["as_of"]:
             day = dt.date.fromisoformat(before)
             if any(day in checks.closed_day_bars or day in checks.unknown_day_bars for checks in data.checks.values()):
@@ -914,25 +1106,21 @@ def shadow_session(params: dict, prepared: dict) -> TaskOutput:
             provenance["replaced"].append({
                 "symbol": p["symbol"], "as_of": p["as_of"], "provisional": p["provisional"],
                 "dataset_id": dataset_id, "close": close, "diff_bp": _diff_bp(close, p["provisional"])})
-        restated = {t: closes[t][last - 1] for t in tickers}
-        book = _restatable(previous["end_state"], anchors, raw, restated)
         try:
-            start_state = event_simulator.restate_state(book, restated)
+            start_state = _continued(previous, raw, closes)
         except ValueError as exc:
             log.error("shadow session of %s on %s: the stored book could not be restated: %s",
                       req.deployment_id, as_of, exc)
             raise TaskError(500, "The deployment's last book could not be continued") from exc
     try:
-        run = compiled.run({t: panel.close[t].to_numpy(dtype=float) for t in tickers},
-                           float(prepared["initial_capital"]), risk_metrics=True, start_bar=last,
-                           start_state=start_state, end_state=True)
+        run = _run_bar(compiled, panel, float(prepared["initial_capital"]), start_state)
     except strategy_spec.StrategySpecError as exc:
         raise TaskError(422, str(exc)) from exc
     end_state = run["end_state"]
     orders = []
     for ticker, quantity in sorted(_intents(end_state, spec.allow_short)):
         quote = live_quotes.live_quote(ticker)
-        orders.append({"symbol": ticker, "quantity": quantity, "reference_close": closes[ticker][last],
+        orders.append({"symbol": ticker, "quantity": quantity, "reference_close": closes[ticker][-1],
                        "quote": None if quote is None else {
                            "price": quote[0], "source": QUOTE_SOURCE,
                            "at": dt.datetime.fromtimestamp(quote[1], dt.timezone.utc).isoformat()}})
@@ -1172,6 +1360,51 @@ def _risk_ok(risk, end_state: dict) -> bool:
         return risk["equity_exhausted"]
     closes = dict(end_state["closes"])
     return share >= max((abs(quantity) * closes[t] for t, quantity in end_state["positions"]), default=0.0) / equity
+
+
+def list_sessions(db: Session, deployment_id: str, limit: int) -> list[dict]:
+    """The deployment's sessions, newest first: the book each one ended with,
+    what qualifies it, and the orders it intended."""
+    sessions = db.execute(select(models.ShadowSession).where(models.ShadowSession.deployment_id == deployment_id)
+                          .order_by(models.ShadowSession.seq.desc()).limit(limit)).scalars().all()
+    if not sessions:
+        return []
+    orders: dict[dt.date, list[dict]] = {}
+    for order in db.execute(select(models.ShadowOrder)
+                            .where(models.ShadowOrder.deployment_id == deployment_id,
+                                   models.ShadowOrder.as_of >= sessions[-1].as_of)
+                            .order_by(models.ShadowOrder.symbol)).scalars():
+        orders.setdefault(order.as_of, []).append({
+            "symbol": order.symbol, "quantity": order.quantity, "reference_close": order.reference_close,
+            "quote_price": order.quote_price, "quote_at": _utc(order.quote_at), "quote_source": order.quote_source})
+    return [_session_view(session, orders.get(session.as_of, [])) for session in sessions]
+
+
+def _utc(moment: dt.datetime | None) -> str | None:
+    return None if moment is None else moment.astimezone(dt.timezone.utc).isoformat()
+
+
+def _session_view(session: models.ShadowSession, orders: list[dict]) -> dict:
+    book = session.end_state
+    closes = dict(book["closes"])  # finalize_job read the closes, positions and equity, but not the cash (_risk_ok)
+    return {
+        "seq": session.seq,
+        "as_of": session.as_of.isoformat(),
+        "equity": book["equity"],
+        "cash": book.get("cash"),
+        # The engine keeps a closed position at 0.0.
+        "positions": [{"symbol": symbol, "quantity": quantity, "close": closes[symbol]}
+                      for symbol, quantity in sorted(book["positions"]) if quantity],
+        "orders": orders,
+        "labels": session.labels,
+        "markets": session.markets,
+        "engine_version": session.engine_version,
+        "late": session.late,
+        "deadline_at": _utc(session.deadline_at),
+        "recorded_at": _utc(session.created_at),
+        "execution_environment": session.execution_environment,
+        "fill_model": session.fill_model,
+    }
 
 
 def finalize_job(db: Session, job: models.ResearchJob, result: dict, audit: dict):

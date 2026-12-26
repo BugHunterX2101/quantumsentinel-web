@@ -89,6 +89,9 @@ class TestMigrations:
             for table, columns in (("trades", ("currency", "price_unit", "holds")), ("positions", ("currency", "price_unit"))):
                 for column in columns:
                     conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+            # Revision 0035 gave accounts settings.
+            conn.execute(text("ALTER TABLE paper_accounts DROP COLUMN home_currency, DROP COLUMN after_sale,"
+                              " DROP COLUMN fx_spread"))
             conn.execute(text("ALTER TABLE paper_accounts ADD COLUMN cash_micros BIGINT NOT NULL,"
                               " ADD COLUMN reserved_micros BIGINT NOT NULL"))
             conn.execute(text("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'old@example.com', 'h')"))

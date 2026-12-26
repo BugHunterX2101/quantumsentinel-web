@@ -244,8 +244,9 @@ def test_the_app_role_is_refused_everything_but_its_own_rows(provisioned):
 
 def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned, monkeypatch):
     """An account opened, a buy in dollars and one in yen filled, valued at
-    the rates saved with it, and the ledger checked as qs_app, which may add
-    an entry but neither change nor remove one."""
+    the rates saved with it, its home changed, a conversion made by hand and
+    the ledger checked as qs_app, which may add an entry but neither change
+    nor remove one."""
     sessions = sessionmaker(bind=provisioned.engine_as(provisioned.roles.app))
     with sessions() as db:
         user = models.User(email="ledger@example.com", password_hash="x", role="user")
@@ -264,8 +265,10 @@ def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned, 
         db.commit()
         assert paper_broker.fill_order(db, abroad, 3_000.0, sheet()).status == "FILLED"
         monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(JPY=None))
-        rates = fx_sheets.HomeRates(db)
+        rates = fx_sheets.home_rates(db, user.id)
         assert (rates.worth("JPY"), rates.stale) == (sheet().convert(1, "JPY", "USD"), True)
+        assert paper_broker.change_terms(db, user.id, {"home_currency": "EUR"}).home == "EUR"
+        assert paper_broker.convert(db, user.id, "by-hand", "USD", "EUR", 1_000_000)[1] is True
         assert paper_broker.ledger_mismatches(db) == []
     app = provisioned.connect(provisioned.roles.app)
     for statement in ("UPDATE paper_entries SET amount_micros = 0", "DELETE FROM paper_entries",

@@ -104,7 +104,7 @@ def verify_or_attest(db: Session, user_id: str, canonical: str,
 def reserve_idempotency(db: Session, user_id: str, key: str | None,
                         payload_hash: str) -> dict | None:
     """Return the original response for a safe retry, or reserve a new key."""
-    _validate_idempotency_key(key)
+    validate_idempotency_key(key)
     if not key:
         return None
     existing = db.query(models.IdempotencyRecord).filter_by(user_id=user_id, idempotency_key=key).first()
@@ -137,7 +137,7 @@ def get_completed_idempotency_response(db: Session, user_id: str, key: str | Non
     cryptographic attestation. New submissions still use
     :func:`reserve_idempotency` only after their normal authorization checks.
     """
-    _validate_idempotency_key(key)
+    validate_idempotency_key(key)
     if not key:
         return None
     existing = db.query(models.IdempotencyRecord).filter_by(user_id=user_id, idempotency_key=key).first()
@@ -150,11 +150,11 @@ def get_completed_idempotency_response(db: Session, user_id: str, key: str | Non
     raise HTTPException(409, "an order with this Idempotency-Key is in progress")
 
 
-def _validate_idempotency_key(key: str | None) -> None:
+def validate_idempotency_key(key: str | None, what: str = "order submission") -> None:
     """Apply the shared idempotency-key policy without creating state."""
     if not key:
         if ENVIRONMENT == "production":
-            raise HTTPException(400, "Idempotency-Key is required for order submission")
+            raise HTTPException(400, f"Idempotency-Key is required for {what}")
         return
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key):
         raise HTTPException(400, "invalid Idempotency-Key")

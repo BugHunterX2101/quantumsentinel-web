@@ -416,7 +416,8 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - Server-side cash with atomic reservations, starting at `PAPER_INITIAL_CASH` (default 100,000), and an append-only ledger of every movement.
   - Fills at the live Yahoo Finance price. An order with no current price is rejected.
   - An account starts with US dollars and holds cash in up to 26 currencies. An order is paid in the currency its price is in; a buy converts only what that balance is missing, at a checked Yahoo Finance rate plus `PAPER_FX_SPREAD` (default 0.03%). What a sale brings in stays in its currency.
-  - Totals, profits and limits are in US dollars at the current rates.
+  - Each account chooses its home currency (US dollars at first), whether a sale's proceeds are converted into it, and its own conversion spread. Changing them resets nothing and moves no money.
+  - Totals, profits and limits are in the home currency at the current rates. Cash can also be converted by hand, and a statement lists every movement.
   - Resting orders are swept every `ORDER_SWEEP_INTERVAL_SECONDS` (default 5).
 - **Orders:**
   - market, limit, stop and stop-limit;
@@ -566,7 +567,7 @@ quantumsentinel-web/
 │   ├── main.py                     FastAPI app: routes, middleware, WebSocket stream, shadow scheduler loop, SPA fallback
 │   ├── config.py                   Settings from the environment, with production safety checks
 │   ├── database.py                 PostgreSQL via SQLAlchemy 2 and psycopg 3; migrations at startup
-│   ├── models.py                   ORM models: the 43 tables of schema public
+│   ├── models.py                   ORM models: the 44 tables of schema public
 │   ├── schemas.py                  Pydantic v2 request and job schemas
 │   ├── db_roles.py                 Least-privilege PostgreSQL roles and their privilege allow-lists
 │   ├── manage.py                   Operator CLI: migrations, roles, keys, holdouts, flags, AI jobs, audit-chain and paper-ledger checks
@@ -574,7 +575,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0033
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0035
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -660,7 +661,7 @@ quantumsentinel-web/
 │   ├── smokescreen/                The AI tier's egress proxy and its host allow-list
 │   └── backup.sh                   Database dump and dataset-blob copy
 ├── docs/                           research-lifecycle.md · api.md · operations.md · ai-tier.md
-├── tests/                          78 test modules run against PostgreSQL, with helpers and fixtures
+├── tests/                          93 test modules run against PostgreSQL, with helpers and fixtures
 ├── .github/
 │   ├── workflows/ci.yml            Tests on Linux, macOS and Windows; compose deploy; bandit, pip-audit, gitleaks, semgrep, trivy
 │   └── scripts/                    Compose cutover and smoke checks

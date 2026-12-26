@@ -23,7 +23,8 @@ FORBIDDEN = {
     "backend.main", "backend.manage", "backend.crypto.message_protocol",
     "backend.services.auth_service", "backend.services.trading_service", "backend.services.paper_broker",
     "backend.services.portfolio_service", "backend.services.order_security", "backend.services.order_entry",
-    "backend.services.integration_service", "backend.services.redis_store",
+    "backend.services.integration_service", "backend.services.redis_store", "backend.services.fx_sheets",
+    "backend.services.paper_funding", "backend.services.paper_statement",
 }
 RESEARCH_TASKS = "backend.services.research_tasks"
 # Modules whose finalizers or preparers a worker runs (research_jobs.JobKind

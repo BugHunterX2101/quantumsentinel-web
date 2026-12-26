@@ -170,11 +170,14 @@ class Position(Base):
 
 
 class PaperAccount(Base):
-    """A user's paper-trading account. Its cash is in PaperBalance; its row
-    is what a fill locks, so one user's fills happen one after another
-    (paper_broker.fill_order)."""
+    """A user's paper-trading account and its settings (fx_sheets.Terms). Its
+    cash is in PaperBalance; its row is what a fill locks, so one user's fills
+    happen one after another (paper_broker.fill_order)."""
     __tablename__ = "paper_accounts"
     user_id = Column(String, ForeignKey("users.id"), primary_key=True)
+    home_currency = Column(String(3), nullable=False, default="USD", server_default="USD")
+    after_sale = Column(String(8), nullable=False, default="keep", server_default="keep")  # keep | convert
+    fx_spread = Column(Numeric(7, 6), nullable=True)  # NULL: the server's PAPER_FX_SPREAD
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -211,8 +214,9 @@ class FxSheet(Base):
 
 class PaperEntry(Base):
     """One movement of paper cash: the opening balance, what a filled buy
-    took (negative) or a filled sell brought in, or one side of a conversion
-    that a buy needed, with the rates it was made at.
+    took (negative) or a filled sell brought in, or one side of a conversion,
+    with the rates it was made at. A conversion is part of a trade, or one the
+    user asked for: then ``conversion_id`` is that request's idempotency key.
 
     Append-only: migration 0033 adds triggers that refuse UPDATE, DELETE and
     TRUNCATE, and the CHECKs on the values. A reservation is no movement and
@@ -231,6 +235,8 @@ class PaperEntry(Base):
               postgresql_where=text("reason IN ('buy', 'sell')")),
         Index("uq_paper_entries_convert", "trade_id", "currency", unique=True,
               postgresql_where=text("reason = 'convert'")),
+        Index("uq_paper_entries_conversion", "user_id", "conversion_id", "currency", unique=True,
+              postgresql_where=text("conversion_id IS NOT NULL")),
     )
     id = Column(BigInteger, Identity(always=True), primary_key=True)
     user_id = Column(String, nullable=False)
@@ -239,6 +245,7 @@ class PaperEntry(Base):
     reason = Column(String(16), nullable=False)  # opening | buy | sell | convert
     trade_id = Column(String, nullable=True)
     sheet_id = Column(String(64), nullable=True)
+    conversion_id = Column(String(128), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

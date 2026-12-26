@@ -63,8 +63,8 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (dataset_registry, fx_sheets, paper_broker, proposal_acceptance, research_jobs, research_pipelines,
-                       research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
+from .services import (dataset_registry, fx_rates, fx_sheets, paper_broker, paper_statement, proposal_acceptance,
+                       research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
 from .services import walk_forward as walk_forward_service
@@ -1479,7 +1479,7 @@ def cancel_order(order_id: str, user: models.User = Depends(get_current_user), d
 # --------------------------------------------------------------------------
 @app.get("/api/sdk/portfolio")
 def sdk_portfolio(key: models.ApiKey = Depends(require_api_scope("read")), db: Session = Depends(get_db)):
-    rates = fx_sheets.HomeRates(db)
+    rates = fx_sheets.home_rates(db, key.user_id)
     positions = portfolio_service.get_positions_with_pnl(db, key.user_id, rates)
     return {"positions": positions,
             "account": paper_broker.account_snapshot(db, key.user_id, positions, rates),
@@ -1568,9 +1568,64 @@ def positions(user: models.User = Depends(get_current_user), db: Session = Depen
 @app.get("/api/portfolio/account")
 def portfolio_account(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Server-side paper account: cash, reserved cash, buying power, equity, exposure."""
-    rates = fx_sheets.HomeRates(db)
+    rates = fx_sheets.home_rates(db, user.id)
     return paper_broker.account_snapshot(db, user.id, portfolio_service.get_positions_with_pnl(db, user.id, rates),
                                          rates)
+
+
+def _held_currency(code: str) -> str:
+    try:
+        return fx_rates.currency(code)
+    except fx_rates.UnsupportedCurrency as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.patch("/api/portfolio/account")
+def change_portfolio_account(req: schemas.PaperAccountSettings, user: models.User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    """Change the paper account's home currency, what happens after a sale, or
+    the conversion spread. Nothing is reset and no money moves."""
+    changes = req.model_dump(exclude_unset=True)
+    _held_currency(req.home_currency)
+    try:
+        terms = paper_broker.change_terms(db, user.id, changes)
+    except fx_rates.RateUnavailable as exc:
+        db.rollback()
+        raise HTTPException(503, f"{exc}; the home currency was not changed") from exc
+    settings = {"home_currency": terms.home, "after_sale": terms.after_sale, "fx_spread": float(terms.spread)}
+    if changes:
+        security_service.write_audit_log(db, user.id, "PAPER_SETTINGS_CHANGED", "paper_account", user.id, settings)
+    return settings
+
+
+@app.post("/api/portfolio/conversions", status_code=201)
+def convert_paper_cash(req: schemas.ConversionRequest, user: models.User = Depends(get_current_user),
+                       db: Session = Depends(get_db),
+                       idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    """Convert paper cash that no open order holds from one currency into
+    another, at the current rate and the account's spread."""
+    order_security.validate_idempotency_key(idempotency_key, "a conversion")
+    try:
+        made, new = paper_broker.convert(db, user.id, idempotency_key or models.gen_uuid(),
+                                         _held_currency(req.from_currency), _held_currency(req.to_currency),
+                                         paper_broker.to_micros(req.amount))
+    except paper_broker.ConversionRefused as exc:
+        raise HTTPException(409 if exc.conflict else 400, str(exc)) from exc
+    except fx_rates.RateUnavailable as exc:
+        raise HTTPException(503, f"{exc}; nothing was converted") from exc
+    if new:
+        security_service.write_audit_log(db, user.id, "PAPER_CONVERSION", "paper_account", user.id, made)
+    return made
+
+
+@app.get("/api/portfolio/statement")
+def paper_statement_page(currency: schemas.CurrencyCode | None = None,
+                         before: int | None = Query(None, ge=1, le=2**63 - 1),
+                         limit: int = Query(50, ge=1, le=200), user: models.User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    """Every movement of the account's paper cash, newest first. Pass
+    ``next_before`` as ``before`` for the page after."""
+    return paper_statement.page(db, user.id, currency and _held_currency(currency), before, limit)
 
 
 @app.get("/api/portfolio/risk-metrics")
@@ -1665,7 +1720,7 @@ def export_portfolio(user: models.User = Depends(get_current_user), db: Session 
     def _csv_row(*values) -> str:
         return ",".join(f'"{str(v)}"' for v in values)
 
-    rates = fx_sheets.HomeRates(db)
+    rates = fx_sheets.home_rates(db, user.id)
     positions_data = portfolio_service.get_positions_with_pnl(db, user.id, rates)
     metrics = portfolio_service.risk_metrics(db, user.id, rates)
     rows = [_csv_row("section", "asset", "quantity", "avg_entry_price",
@@ -1674,10 +1729,10 @@ def export_portfolio(user: models.User = Depends(get_current_user), db: Session 
         rows.append(_csv_row(
             "position", p["asset"], p["quantity"], p["avg_entry_price"],
             p["current_price"], p["market_value"], p["unrealized_pnl"],
-            p["price_unit"] or p["currency"], fx_sheets.HOME,
+            p["price_unit"] or p["currency"], rates.home,
         ))
     for name, value in metrics.items():
-        if name != "equity_curve":
+        if name not in ("equity_curve", "home_currency"):
             rows.append(_csv_row("metric", name, value))
     return Response(
         "\n".join(rows) + "\n", media_type="text/csv",

@@ -527,12 +527,12 @@ fn replay<'py>(
         return Err(PyValueError::new_err("snapshot_interval must be positive"));
     }
     let c = Classes::new(classes)?;
-    let mut ids = Interner::new(seed);
-    let mut strs = Strs::default();
     let n = match max_events {
         Some(m) => m.min(events.len() as u64) as usize,
         None => events.len(),
     };
+    let mut ids = Interner::new(seed, n);
+    let mut strs = Strs::default();
     let mut evs = Vec::with_capacity(n);
     for k in 0..n {
         let item = events.get_item(k)?;
@@ -627,7 +627,7 @@ fn run_script<'py>(
 ) -> PyResult<Option<Obj<'py>>> {
     check_grid(tick, decimals)?;
     let c = Classes::new(classes)?;
-    let mut ids = Interner::new(seed);
+    let mut ids = Interner::new(seed, ops.len());
     let mut strs = Strs::default();
     let mut parsed = Vec::with_capacity(ops.len());
     let price_ok = |p: Option<f64>| p.is_none_or(|p| (p / tick).abs() < TICKS_LIMIT);

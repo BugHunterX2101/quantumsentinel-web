@@ -65,11 +65,11 @@ MODE_ENV = "QS_L2_NATIVE"
 MODES = ("auto", "off", "require")
 #: SHA-256 of the reference code the port reproduces, as :func:`reference_hash`
 #: computes it. Update it only after rerunning the parity tests on the port.
-#: Set 2026-12-25 after, on this reference: 300 core replay seeds and 300
-#: exchange-op scripts, 1000 end-to-end replay_session cases (off against
-#: require, full state and later behaviour) and 21 run_strategy cases, all
-#: identical; the same hash on Python 3.12, 3.13 and 3.14.
-REFERENCE_SHA256 = "a4f9006ed8452bdabb7dd44c410a80dabeb23d73de701e638e423068fd63e958"
+#: Set 2026-12-26 after, on this reference: 420 core replay seeds, 420
+#: exchange-op scripts, 420 end-to-end replay_session cases (off against
+#: require, full state and later behaviour) and 38 run_strategy cases, all
+#: identical.
+REFERENCE_SHA256 = "b353dadf79f44ba434be04a7c4eb40dc3b27f9cf70644623ac29c451352aa70a"
 #: How runs were handled: "native", "fallback:<reason>", "panic".
 STATS: Counter[str] = Counter()
 

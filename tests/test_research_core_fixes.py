@@ -449,7 +449,7 @@ class TestQuoteFreshness:
     def test_fresh_trade_is_executable(self, monkeypatch):
         self._quote(monkeypatch, 60)
         assert trading_service.get_last_price("AAPL") == 341.07
-        assert trading_service.get_mark_price("AAPL") == (341.07, False)
+        assert trading_service.get_mark("AAPL")[:2] == (341.07, False)
 
     def test_closed_market_close_is_a_mark_not_an_execution_price(self, monkeypatch):
         self._quote(monkeypatch, 62 * 3600)
@@ -457,7 +457,7 @@ class TestQuoteFreshness:
             trading_service.get_last_price("AAPL")
         assert exc.value.price == 341.07 and exc.value.age_seconds > 61 * 3600
         assert "2.6 days ago" in str(exc.value)
-        assert trading_service.get_mark_price("AAPL") == (341.07, True)
+        assert trading_service.get_mark("AAPL")[:2] == (341.07, True)
 
     @pytest.fixture
     def market(self, monkeypatch):

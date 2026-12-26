@@ -1,12 +1,11 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — exchange rates for the paper account (R7-B2-2).
 
-The paper account is to hold cash per currency and convert only what a buy
-is missing (design review, section 3.6.1). This module is what it will
-convert with: the currencies it can hold, the units Yahoo prices listings
-in, and a *sheet*, every supported currency's rate at one moment, each rate
-checked before it can be used. Nothing calls it yet; R7-B2-3 and R7-B2-4
-will.
+The paper account holds cash per currency and converts only what a buy is
+missing (design review, section 3.6.1). This module is what it converts
+with: the currencies it can hold, the units Yahoo prices listings in, and a
+*sheet*, every supported currency's rate at one moment, each rate checked
+before it can be used. fx_sheets.py saves the sheets money moves at.
 
 The rules, each measured on live Yahoo data on 2026-12-20, 2026-12-21 and
 2026-12-25:
@@ -151,6 +150,13 @@ def unit(spelled: str | None) -> Unit:
     if found is None:
         raise UnsupportedCurrency(spelled)
     return found
+
+
+def booked_unit(spelled: str | None) -> Unit:
+    """The unit an order's or a position's prices are counted in. None is one
+    from before units were recorded: booked in dollars at face value,
+    whatever its price was counted in."""
+    return Unit(DOLLAR) if spelled is None else unit(spelled)
 
 
 def open_seconds(start: float, end: float) -> float:

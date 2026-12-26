@@ -7,7 +7,8 @@ from sqlalchemy import select
 
 from .. import models
 from ..config import PAPER_INITIAL_CASH
-from . import trading_service
+from . import fx_rates, trading_service
+from .fx_sheets import HomeRates
 
 # ---------------------------------------------------------------------------
 # SPY benchmark history cache
@@ -51,19 +52,26 @@ def rebuild_positions(db: Session, user_id: str) -> None:
     paper account row. Two rebuilds that overlapped used to each delete only
     the rows they could see and then insert their own, so a user could end up
     with duplicate position rows.
+
+    A position is what is held of an asset in one currency: amounts in two
+    are never added up. Its cost is counted in whole units of the currency,
+    so an exchange that turns from pence to pounds leaves it as it was.
     """
-    # Only the four columns the fold needs: loading every filled trade as an
+    # Only the columns the fold needs: loading every filled trade as an
     # ORM object made each fill several times slower on a long history.
     trades = db.execute(
-        select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price)
+        select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price,
+               models.Trade.currency, models.Trade.price_unit)
         .where(models.Trade.user_id == user_id, models.Trade.status == "FILLED")
         .order_by(models.Trade.filled_at)
     ).all()
 
-    book: dict[str, dict] = {}
+    book: dict[tuple[str, str], dict] = {}
     for t in trades:
-        b = book.setdefault(t.asset, {"qty": 0.0, "cost": 0.0, "realized": 0.0})
-        qty, price = float(t.quantity), float(t.filled_price or 0)
+        b = book.setdefault((t.asset, t.currency), {"qty": 0.0, "cost": 0.0, "realized": 0.0, "unit": None})
+        qty, price = float(t.quantity), _major_price(t)
+        # Without a unit only while none of its trades recorded one.
+        b["unit"] = t.price_unit or b["unit"]
         if t.side == "buy":
             b["cost"] += qty * price
             b["qty"] += qty
@@ -80,79 +88,128 @@ def rebuild_positions(db: Session, user_id: str) -> None:
     db.execute(
         models.Position.__table__.delete().where(models.Position.user_id == user_id)
     )
-    for asset, b in book.items():
+    for (asset, currency), b in book.items():
         if b["qty"] <= 0:
             continue  # flat position — no row needed
-        avg_entry = b["cost"] / b["qty"]
+        avg_entry = b["cost"] / b["qty"] * fx_rates.booked_unit(b["unit"]).per_major
         db.add(models.Position(
-            user_id=user_id, asset=asset, quantity=round(b["qty"], 6),
+            user_id=user_id, asset=asset, currency=currency, price_unit=b["unit"], quantity=round(b["qty"], 6),
             avg_entry_price=round(avg_entry, 4), realized_pnl=round(b["realized"], 2),
         ))
     db.flush()
 
 
-def get_positions_with_pnl(db: Session, user_id: str) -> list[dict]:
-    """Return open positions enriched with live mark-to-market data."""
+def _major_price(trade) -> float:
+    """What the trade filled at, in whole units of its currency."""
+    return float(trade.filled_price or 0) / fx_rates.booked_unit(trade.price_unit).per_major
+
+
+def _mark(asset: str, price_unit: str | None) -> tuple[float | None, bool]:
+    """(price, is stale) to value a holding at, counted as its own prices are.
+
+    A holding from before units were recorded was bought at the quote's
+    number taken for dollars, and is valued the same way. A quote in another
+    currency than the holding's is no price for it."""
+    price, stale, spelled = trading_service.get_mark(asset)
+    if price is None or price_unit is None or spelled in (None, price_unit):
+        return price, stale
+    own = fx_rates.unit(price_unit)
+    try:
+        quoted = fx_rates.unit(spelled)
+    except fx_rates.UnsupportedCurrency:
+        return None, True
+    if quoted.currency != own.currency:
+        return None, True
+    return price * own.per_major / quoted.per_major, stale
+
+
+def get_positions_with_pnl(db: Session, user_id: str, rates: HomeRates | None = None) -> list[dict]:
+    """Return open positions enriched with live mark-to-market data.
+
+    The two prices are counted in ``price_unit``. The value and the profits
+    are in the home currency, at today's exchange rate throughout: what the
+    currency itself gained or lost is not in them. ``home_per_price`` is what
+    one unit of the price is worth there.
+    """
+    rates = rates or HomeRates(db)
+    # Columns, not Position objects: taking an exchange rate ends the
+    # transaction, and each object would then be read again on its own.
     positions = db.execute(
-        select(models.Position).where(
+        select(models.Position.asset, models.Position.quantity, models.Position.avg_entry_price,
+               models.Position.realized_pnl, models.Position.currency, models.Position.price_unit).where(
             models.Position.user_id == user_id,
             models.Position.quantity > 0,
         )
-    ).scalars().all()
+    ).all()
     out = []
     for p in positions:
         quantity, avg_entry = float(p.quantity), float(p.avg_entry_price)
-        current_price, stale = trading_service.get_mark_price(p.asset)
+        current_price, stale = _mark(p.asset, p.price_unit)
         if current_price is None:
             # Never observed a price: carry at cost rather than inventing one.
             current_price = avg_entry
+        worth = float(rates.worth(p.currency))
+        home_per_price = worth / fx_rates.booked_unit(p.price_unit).per_major
         unrealized = (current_price - avg_entry) * quantity
         out.append({
             "asset": p.asset,
             "quantity": quantity,
+            "currency": p.currency,
+            "price_unit": p.price_unit,
+            "home_per_price": home_per_price,
             "avg_entry_price": avg_entry,
             "current_price": current_price,
             "price_stale": stale,
-            "unrealized_pnl": round(unrealized, 2),
-            "realized_pnl": float(p.realized_pnl),
-            "market_value": round(current_price * quantity, 2),
+            "unrealized_pnl": round(unrealized * home_per_price, 2),
+            "realized_pnl": round(float(p.realized_pnl) * worth, 2),
+            "market_value": round(current_price * quantity * home_per_price, 2),
         })
     return out
 
 
 def equity_curve_from_trades(
-    db: Session, user_id: str, starting_capital: float = PAPER_INITIAL_CASH
+    db: Session, user_id: str, starting_capital: float = PAPER_INITIAL_CASH, rates: HomeRates | None = None
 ) -> list[float]:
-    """Build a mark-to-market equity curve from filled trades.
+    """Build a mark-to-market equity curve from filled trades, in the home
+    currency.
+
+    Every amount is converted at today's exchange rate, so the curve shows
+    what the trades gained, not what the currencies did or what conversions
+    cost: once an account has converted money, its last point is not the
+    account's equity.
 
     FIX: Batch-fetches live prices for each unique asset ONCE before the
     trade loop instead of calling get_last_price() inside the loop.
     The old approach caused O(N_trades × N_assets) yfinance calls per
     risk_metrics request.
     """
+    rates = rates or HomeRates(db)
     trades = db.execute(
-        select(models.Trade).where(
+        select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price,
+               models.Trade.currency, models.Trade.price_unit).where(
             models.Trade.user_id == user_id, models.Trade.status == "FILLED"
         ).order_by(models.Trade.filled_at)
-    ).scalars().all()
+    ).all()
 
-    # One mark per unique asset — not per trade event. Without any observed
+    # One mark per unique holding — not per trade event. Without any observed
     # price, an asset is carried at its most recent fill price.
-    last_fill: dict[str, float] = {t.asset: float(t.filled_price or 0) for t in trades}
-    current_prices: dict[str, float] = {}
-    for asset in last_fill:
-        mark, _stale = trading_service.get_mark_price(asset)
-        current_prices[asset] = mark if mark is not None else last_fill[asset]
+    last_fill = {(t.asset, t.currency): t for t in trades}
+    current_prices: dict[tuple[str, str], float] = {}
+    for (asset, currency), t in last_fill.items():
+        mark, _stale = _mark(asset, t.price_unit)
+        major = (mark / fx_rates.booked_unit(t.price_unit).per_major) if mark is not None else _major_price(t)
+        current_prices[asset, currency] = major * float(rates.worth(currency))
 
     equity = starting_capital
     curve = [equity]
-    book: dict[str, float] = {}
+    book: dict[tuple[str, str], float] = {}
 
     for t in trades:
-        qty, price = float(t.quantity), float(t.filled_price or 0)
+        holding = (t.asset, t.currency)
+        qty, price = float(t.quantity), _major_price(t) * float(rates.worth(t.currency))
         if t.side == "buy":
             equity -= qty * price
-            book[t.asset] = book.get(t.asset, 0.0) + qty
+            book[holding] = book.get(holding, 0.0) + qty
         else:
             # Clamp sell qty to available holding, mirroring
             # recompute_positions(): the HTTP-layer oversell guard is a
@@ -164,22 +221,22 @@ def equity_curve_from_trades(
             # excess — the equity curve (and every risk metric derived
             # from it) would then reflect a phantom short position that
             # disagrees with the user's actual (flat) position row.
-            held_qty = book.get(t.asset, 0.0)
+            held_qty = book.get(holding, 0.0)
             sell_qty = min(qty, held_qty)
             equity += sell_qty * price
-            book[t.asset] = held_qty - sell_qty
+            book[holding] = held_qty - sell_qty
 
         # Mark open positions to market using the pre-fetched current prices
         open_value = sum(
-            held_qty * current_prices.get(asset, 0.0)
-            for asset, held_qty in book.items()
+            held_qty * current_prices.get(holding, 0.0)
+            for holding, held_qty in book.items()
             if held_qty > 0
         )
         curve.append(equity + open_value)
     return curve
 
 
-def risk_metrics(db: Session, user_id: str) -> dict:
+def risk_metrics(db: Session, user_id: str, rates: HomeRates | None = None) -> dict:
     """Compute portfolio risk metrics from the user's trade history.
 
     Returns comprehensive risk metrics including:
@@ -195,27 +252,30 @@ def risk_metrics(db: Session, user_id: str) -> dict:
     """
     import numpy as np
 
+    rates = rates or HomeRates(db)
     trades = db.execute(
-        select(models.Trade).where(
+        select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price,
+               models.Trade.currency, models.Trade.price_unit).where(
             models.Trade.user_id == user_id, models.Trade.status == "FILLED"
         ).order_by(models.Trade.filled_at)
-    ).scalars().all()
+    ).all()
 
     def closed_trade_results() -> tuple[int, int]:
         """Count round-trip wins and total closed trades."""
-        book: dict[str, tuple[float, float]] = {}  # asset -> (qty, total_cost)
+        book: dict[tuple[str, str], tuple[float, float]] = {}  # (asset, currency) -> (qty, total_cost)
         wins = closed = 0
         for trade in trades:
-            qty, price = float(trade.quantity), float(trade.filled_price or 0)
-            current_qty, cost = book.get(trade.asset, (0.0, 0.0))
+            holding = (trade.asset, trade.currency)
+            qty, price = float(trade.quantity), _major_price(trade)
+            current_qty, cost = book.get(holding, (0.0, 0.0))
             if trade.side == "buy":
-                book[trade.asset] = (current_qty + qty, cost + qty * price)
+                book[holding] = (current_qty + qty, cost + qty * price)
             elif current_qty > 0:
                 avg = cost / current_qty if current_qty else 0.0
                 closed += 1
                 wins += int(price > avg)
                 remaining = max(0.0, current_qty - qty)
-                book[trade.asset] = (remaining, avg * remaining)
+                book[holding] = (remaining, avg * remaining)
         return wins, closed
 
     wins, closed = closed_trade_results()
@@ -228,13 +288,13 @@ def risk_metrics(db: Session, user_id: str) -> dict:
         "downside_deviation": 0.0, "volatility": 0.0,
         "beta": 0.0, "alpha": 0.0, "tracking_error": 0.0,
         "information_ratio": 0.0,
-        "equity_curve": equity_curve_from_trades(db, user_id),
+        "equity_curve": equity_curve_from_trades(db, user_id, rates=rates),
     }
 
     if len(trades) < 2:
         return empty_metrics
 
-    curve = equity_curve_from_trades(db, user_id)
+    curve = equity_curve_from_trades(db, user_id, rates=rates)
     returns = np.array([
         (curve[i] - curve[i - 1]) / curve[i - 1] if curve[i - 1] else 0.0
         for i in range(1, len(curve))

@@ -127,6 +127,16 @@ class Trade(Base):
     asset = Column(String, nullable=False)
     side = Column(String, nullable=False)  # buy | sell
     quantity = Column(Numeric, nullable=False)
+    # The currency the order is paid in. No default: an order that does not
+    # say is refused, never taken for dollars.
+    currency = Column(String(3), nullable=False)
+    # What its prices are counted in, spelled as Yahoo does ("GBp": pence,
+    # paid in GBP). NULL: a trade from before units were recorded (migration
+    # 0034), booked in dollars at face value.
+    price_unit = Column(String(3), nullable=True)
+    # What an open buy has reserved: millionths per balance, as {"USD": 1}.
+    # NULL for every other order (ck_trades_holds), which reserves nothing.
+    holds = Column(JSON(none_as_null=True), nullable=True)
     order_type = Column(String, default="market")  # market | limit
     limit_price = Column(Numeric, nullable=True)
     stop_price = Column(Numeric, nullable=True)
@@ -148,6 +158,10 @@ class Position(Base):
     user_id = Column(String, ForeignKey("users.id"), nullable=False)
     asset = Column(String, nullable=False)
     quantity = Column(Numeric, default=0)
+    # As in Trade. The average entry price is counted in price_unit (NULL:
+    # dollars at face value), the realized profit in currency.
+    currency = Column(String(3), nullable=False)
+    price_unit = Column(String(3), nullable=True)
     avg_entry_price = Column(Numeric, default=0)
     realized_pnl = Column(Numeric, default=0)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
@@ -183,9 +197,22 @@ class PaperBalance(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class FxSheet(Base):
+    """An exchange rate sheet (services/fx_rates.py) that paper money moved
+    at: {currency: {"per_dollar", "at", "source"}}. Its id is the hash of its
+    content, so a sheet is stored once. Append-only (migration 0034's
+    triggers)."""
+    __tablename__ = "fx_sheets"
+    __table_args__ = (Index("ix_fx_sheets_taken_at", "taken_at"),)
+    id = Column(String(64), primary_key=True)
+    taken_at = Column(DateTime(timezone=True), nullable=False)
+    rates = Column(JSON, nullable=False)
+
+
 class PaperEntry(Base):
-    """One movement of paper cash: the opening balance, or what a filled buy
-    took (negative) or a filled sell brought in.
+    """One movement of paper cash: the opening balance, what a filled buy
+    took (negative) or a filled sell brought in, or one side of a conversion
+    that a buy needed, with the rates it was made at.
 
     Append-only: migration 0033 adds triggers that refuse UPDATE, DELETE and
     TRUNCATE, and the CHECKs on the values. A reservation is no movement and
@@ -196,18 +223,22 @@ class PaperEntry(Base):
         ForeignKeyConstraint(["user_id", "currency"], ["paper_balances.user_id", "paper_balances.currency"],
                              name="fk_paper_entries_balance"),
         ForeignKeyConstraint(["trade_id"], ["trades.id"], name="fk_paper_entries_trade"),
+        ForeignKeyConstraint(["sheet_id"], ["fx_sheets.id"], name="fk_paper_entries_sheet"),
         Index("ix_paper_entries_balance", "user_id", "currency", "id"),
         Index("uq_paper_entries_opening", "user_id", "currency", unique=True,
               postgresql_where=text("reason = 'opening'")),
         Index("uq_paper_entries_trade", "trade_id", unique=True,
               postgresql_where=text("reason IN ('buy', 'sell')")),
+        Index("uq_paper_entries_convert", "trade_id", "currency", unique=True,
+              postgresql_where=text("reason = 'convert'")),
     )
     id = Column(BigInteger, Identity(always=True), primary_key=True)
     user_id = Column(String, nullable=False)
     currency = Column(String(3), nullable=False)
     amount_micros = Column(BigInteger, nullable=False)
-    reason = Column(String(16), nullable=False)  # opening | buy | sell
+    reason = Column(String(16), nullable=False)  # opening | buy | sell | convert
     trade_id = Column(String, nullable=True)
+    sheet_id = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

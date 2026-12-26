@@ -12,6 +12,7 @@ valid valuation mark, but never an execution price.
 """
 import threading
 import time
+from typing import NamedTuple
 
 import yfinance as yf
 
@@ -34,6 +35,23 @@ _QUOTE_FAILURES_PRUNE_AT = 1024
 _fetch_locks = tuple(threading.Lock() for _ in range(64))
 
 
+class Quote(NamedTuple):
+    """An executable price and what it is counted in, spelled as Yahoo does:
+    "USD", "JPY", "GBp" for pence, None when the quote names nothing. Both
+    come from one answer of the source: a price read at one moment and its
+    unit at another could be pounds taken for pence."""
+    price: float
+    currency: str | None
+
+
+class Mark(NamedTuple):
+    """A price to value a holding with, never to execute at. ``price`` is
+    None when none was ever observed."""
+    price: float | None
+    stale: bool
+    currency: str | None
+
+
 class MarketDataUnavailable(Exception):
     """No trustworthy price could be obtained. Callers must reject, never guess."""
 
@@ -48,12 +66,14 @@ def _human_age(seconds: float) -> str:
 
 class StaleMarketData(MarketDataUnavailable):
     """A real price exists but its last trade is too old, or of unknown time,
-    to execute against (typically: the market is closed). ``price`` is still
-    a valid valuation mark."""
+    to execute against (typically: the market is closed). ``price``, counted
+    in ``currency``, is still a valid valuation mark."""
 
-    def __init__(self, asset: str, price: float, market_time: float | None, max_age: float):
+    def __init__(self, asset: str, price: float, market_time: float | None, max_age: float,
+                 currency: str | None = None):
         self.asset = asset
         self.price = price
+        self.currency = currency
         self.market_time = market_time
         self.age_seconds = None if market_time is None else max(0.0, time.time() - market_time)
         detail = ("the time of its last trade is unknown" if self.age_seconds is None
@@ -142,44 +162,38 @@ def _fresh_quote(asset: str, now: float) -> tuple[float, float | None, str | Non
     return None
 
 
-def get_last_price(asset: str) -> float:
+def get_quote(asset: str) -> Quote:
     """Latest executable price: a real trade at most MAX_QUOTE_AGE_SECONDS old.
 
     Raises StaleMarketData when the last trade is older than that or its time
     is unknown, and MarketDataUnavailable when no finite positive price exists.
     """
-    price, market_time, _currency = _quote(asset)
+    price, market_time, currency = _quote(asset)
     if market_time is None or time.time() - market_time > MAX_QUOTE_AGE_SECONDS:
-        raise StaleMarketData(asset, price, market_time, MAX_QUOTE_AGE_SECONDS)
-    return price
+        raise StaleMarketData(asset, price, market_time, MAX_QUOTE_AGE_SECONDS, currency)
+    return Quote(price, currency)
 
 
-def quote_currency(asset: str) -> str | None:
-    """What ``asset``'s price is counted in, spelled as Yahoo does ("USD",
-    "JPY", "GBp" for pence), or None when its quote names no currency. After a
-    failed fetch it is the one last seen."""
-    try:
-        return _quote(asset)[2]
-    except MarketDataUnavailable:
-        cached = _price_cache.get(asset)
-        return cached[3] if cached else None
+def get_last_price(asset: str) -> float:
+    """get_quote's price alone."""
+    return get_quote(asset).price
 
 
-def get_mark_price(asset: str) -> tuple[float | None, bool]:
+def get_mark(asset: str) -> Mark:
     """Best available price for valuation only — never for execution.
 
-    Returns (price, is_stale). A closed market's last trade is a stale but
-    valid mark; after a failed fetch it falls back to the last cached
-    observation of any age, and to (None, True) when nothing was ever
-    observed.
+    A closed market's last trade is a stale but valid mark; after a failed
+    fetch it falls back to the last cached observation of any age, and to no
+    price at all when nothing was ever observed.
     """
     try:
-        return get_last_price(asset), False
+        quote = get_quote(asset)
+        return Mark(quote.price, False, quote.currency)
     except StaleMarketData as exc:
-        return exc.price, True
+        return Mark(exc.price, True, exc.currency)
     except MarketDataUnavailable:
         cached = _price_cache.get(asset)
-        return (cached[0], True) if cached else (None, True)
+        return Mark(cached[0], True, cached[3]) if cached else Mark(None, True, None)
 
 
 def simulate_fill(asset: str, side: str, qty: float, order_type: str,

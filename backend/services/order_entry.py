@@ -15,6 +15,7 @@ detail are what the routes answer.
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -22,7 +23,8 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..config import PAPER_MAX_POSITION_FRACTION
-from . import integration_service, order_security, paper_broker, portfolio_service, security_service, trading_service
+from . import (fx_rates, fx_sheets, integration_service, order_security, paper_broker, paper_funding,
+               portfolio_service, security_service, trading_service)
 
 
 def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key: str | None = None,
@@ -54,46 +56,46 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     if cached_response is not None:
         return cached_response
 
-    # A buy takes the price from a dollar account, so the price has to be in
-    # dollars. Shares bought before this was checked can still be sold.
-    currency = trading_service.quote_currency(req.asset) if req.side == "buy" else paper_broker.CURRENCY
-    if currency not in (None, paper_broker.CURRENCY):
-        raise HTTPException(400, paper_broker.foreign_buy_refusal(req.asset, currency))
-
-    # One strict price observation drives both the risk checks and the fill
-    # decision. Without a real price the order is refused — the paper broker
-    # never substitutes a guessed price — and it never executes against a
-    # stale one (a closed market's last close).
-    quote_stale = False
+    # One strict price observation drives the risk checks, the fill decision
+    # and what the order is paid in. Without a real price the order is refused
+    # — the paper broker never substitutes a guessed price — and it never
+    # executes against a stale one (a closed market's last close).
+    stale = None
     try:
-        last_price = trading_service.get_last_price(req.asset)
+        last_price, spelled = trading_service.get_quote(req.asset)
     except trading_service.StaleMarketData as exc:
-        if req.order_type == "market":
-            raise HTTPException(409, f"{exc}. Market orders need a live market; "
-                                     "a limit or stop order can rest until it opens.") from exc
         # A limit or stop order rests until the market trades again, and the
         # sweeper fills it only against a live quote. The stale price feeds
         # nothing but position valuation here: risk uses the order's own price.
-        last_price, quote_stale = exc.price, True
+        last_price, spelled, stale = exc.price, exc.currency, exc
     except trading_service.MarketDataUnavailable as exc:
         raise HTTPException(503, f"no current market price for {req.asset}; order not accepted") from exc
-    if currency is None:
-        raise HTTPException(503, f"the currency of {req.asset}'s price is unknown; order not accepted")
+    if req.side == "buy":
+        _supported_unit(req.asset, spelled)       # says so even when the market is closed
+    if stale is not None and req.order_type == "market":
+        raise HTTPException(409, f"{stale}. Market orders need a live market; "
+                                 "a limit or stop order can rest until it opens.") from stale
 
-    positions = portfolio_service.get_positions_with_pnl(db, user_id)
+    rates = fx_sheets.HomeRates(db)
+    positions = portfolio_service.get_positions_with_pnl(db, user_id, rates)
     position = next((p for p in positions if p["asset"] == req.asset), None)
     held = position["quantity"] if position else 0.0
-    buy_reserved, pending_sell = paper_broker.open_order_exposure(db, user_id)
+    buy_reserved, pending_sell = paper_broker.open_order_exposure(db, user_id, rates)
     # Shares already promised to open sell orders cannot be sold twice.
     sellable = held - pending_sell.get(req.asset, 0.0)
     if req.side == "sell" and req.quantity > sellable + 1e-9:
         raise HTTPException(400, "sell quantity exceeds the available paper position "
                                  "(held quantity minus open sell orders)")
 
-    account = paper_broker.account_snapshot(db, user_id, positions)
-    reserve = paper_broker.reservation_micros(
-        req.side, req.quantity, req.order_type, req.limit_price, req.stop_price, market_price=last_price,
-    )
+    price_unit = _price_unit(req.asset, req.side, spelled, position)
+    unit = fx_rates.booked_unit(price_unit)
+    try:
+        # A holding can be sold whether or not there is a rate to value it at.
+        worth = rates.checked(unit.currency) if req.side == "buy" else rates.worth(unit.currency)
+    except fx_rates.RateUnavailable as exc:
+        raise HTTPException(503, f"{exc}; order not accepted") from exc
+
+    account = paper_broker.account_snapshot(db, user_id, positions, rates)
     # Buys are sized at the price they reserve (their worst-case cost).
     if req.limit_price is not None:
         price_for_risk = float(req.limit_price)
@@ -101,11 +103,14 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         price_for_risk = float(req.stop_price)
     else:
         price_for_risk = last_price
+    # In the home currency, like the equity it is compared with.
+    price_for_risk = float(unit.to_major(Decimal(str(price_for_risk))) * worth)
+    cost = 0
     equity = account["equity"]
     if req.side == "buy":
         cap = equity * PAPER_MAX_POSITION_FRACTION
         projected = ((position["market_value"] if position else 0.0)
-                     + paper_broker.from_micros(buy_reserved.get(req.asset, 0))
+                     + buy_reserved.get(req.asset, 0.0)
                      + req.quantity * price_for_risk)
         if projected > cap + 1e-6:
             raise HTTPException(
@@ -113,11 +118,13 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
                 f"order would take the {req.asset} position to ${projected:,.2f}, above the "
                 f"{PAPER_MAX_POSITION_FRACTION:.0%} per-asset limit (${cap:,.2f} of account equity)",
             )
-        if reserve > paper_broker.to_micros(account["available_cash"]):
-            raise HTTPException(
-                400, f"insufficient available cash: order needs ${paper_broker.from_micros(reserve):,.2f}, "
-                     f"${account['available_cash']:,.2f} available",
-            )
+        cost = paper_broker.cost_micros(req.quantity, paper_broker.reference_price(
+            req.order_type, req.limit_price, req.stop_price, last_price), unit)
+        try:
+            paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.fund(
+                cost, unit.currency, paper_broker.balances(db, user_id), sheet))
+        except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
+            raise _unfunded(exc, cost, unit.currency) from exc
 
     # Mandatory boundary between order construction and paper execution.
     # Exposure is today's positions at mark plus cash already committed to
@@ -163,17 +170,22 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     trade = models.Trade(
         id=order_id,
         user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
+        currency=unit.currency, price_unit=price_unit,
         order_type=req.order_type, limit_price=req.limit_price, time_in_force=req.time_in_force,
         stop_price=req.stop_price,
         status="PENDING", pqc_signature=signature,
     )
-    # The cash reservation is an atomic compare-and-set committed together
+    # The cash is reserved under the balances' locks and committed together
     # with the order row: two concurrent orders can never both spend the
     # same available cash, and a failed insert rolls the reservation back.
-    if not paper_broker.try_reserve(db, user_id, reserve):
-        db.rollback()
-        order_security.release_idempotency(db, user_id, idempotency_key)
-        raise HTTPException(400, "insufficient available cash for this order")
+    if req.side == "buy":
+        try:
+            trade.holds = paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.try_reserve(
+                db, user_id, cost, unit.currency, sheet))
+        except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
+            db.rollback()
+            order_security.release_idempotency(db, user_id, idempotency_key)
+            raise _unfunded(exc, cost, unit.currency) from exc
     db.add(trade)
     db.add(models.OrderSecurityRecord(
         trade_id=order_id, user_id=user_id, canonical_order=canonical,
@@ -194,7 +206,7 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         raise
     db.refresh(trade)
 
-    if quote_stale:
+    if stale is not None:
         fill = {"status": "ACCEPTED", "filled_price": None}
     else:
         fill = trading_service.simulate_fill(
@@ -203,13 +215,17 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
             float(trade.stop_price) if trade.stop_price is not None else None,
             last_price=last_price,
         )
-    reason = None
+    outcome = paper_broker.FillOutcome("NOT_FILLED")
     if fill["status"] == "FILLED":
-        reason = paper_broker.fill_order(db, trade, fill["filled_price"], reserved=reserve).reason
-    elif trade.time_in_force == "ioc":
-        paper_broker.close_order(db, trade, "EXPIRED", reserve)
-    else:
-        if not quote_stale and trade.order_type == "stop_limit" and paper_broker.stop_triggered(
+        outcome = paper_broker.fill_order(db, trade, fill["filled_price"], rates.sheet)
+    if outcome.status == "WAITING" and (trade.order_type == "market" or trade.time_in_force == "ioc"):
+        # Its cash went elsewhere since it was reserved a moment ago, and the
+        # rest cannot be converted now. This order cannot rest until it can.
+        paper_broker.close_order(db, trade, "REJECTED")
+    elif outcome.status == "NOT_FILLED" and trade.time_in_force == "ioc":
+        paper_broker.close_order(db, trade, "EXPIRED")
+    elif outcome.status in ("NOT_FILLED", "WAITING"):
+        if stale is None and trade.order_type == "stop_limit" and paper_broker.stop_triggered(
                 trade.side, float(trade.stop_price), last_price):
             # Triggered on arrival but not marketable: it rests as a limit order.
             trade.order_type = "limit"
@@ -217,15 +233,49 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         paper_broker.accept_order(db, trade)
     db.refresh(trade)
 
-    record_outcome(db, trade, reason)
+    record_outcome(db, trade, outcome.reason)
     response = view(trade)
     order_security.complete_idempotency(db, user_id, idempotency_key, response)
     return response
 
 
+def _supported_unit(asset: str, spelled: str | None) -> fx_rates.Unit:
+    try:
+        return fx_rates.unit(spelled)
+    except fx_rates.UnsupportedCurrency as exc:
+        if spelled is None:
+            raise HTTPException(503, f"the currency of {asset}'s price is unknown; order not accepted") from exc
+        raise HTTPException(400, f"{asset} is priced in {spelled}: {exc}") from exc
+
+
+def _price_unit(asset: str, side: str, spelled: str | None, position: dict | None) -> str | None:
+    """What the order's prices are counted in: the unit its quote names. None
+    is a sale of shares from before units were recorded, whose price was
+    taken for dollars: they are sold the way they were bought."""
+    unrecorded = position is not None and position["price_unit"] is None and spelled != "USD"
+    if unrecorded and side == "sell":
+        return None
+    unit = _supported_unit(asset, spelled)
+    if unrecorded:
+        raise HTTPException(409, f"the {asset} shares this account holds were bought when their price was taken for "
+                                 f"dollars; sell them before buying more in {unit.currency}")
+    if position is not None and position["currency"] != unit.currency:
+        raise HTTPException(409, f"{asset} is priced in {unit.currency} now, and this account holds shares of it "
+                                 f"bought in {position['currency']}; the two are not mixed")
+    return spelled
+
+
+def _unfunded(exc: Exception, cost: int, currency: str) -> HTTPException:
+    if isinstance(exc, fx_rates.RateUnavailable):
+        return HTTPException(503, f"{exc}; order not accepted")
+    return HTTPException(400, f"insufficient available cash: order needs {paper_broker.money(cost, currency)}, "
+                              f"{paper_broker.money(exc.available, currency)} available")
+
+
 def record_outcome(db: Session, trade: models.Trade, reason: str | None = None) -> None:
     """Audit-log an order state change and notify subscribed webhooks."""
-    metadata = {"asset": trade.asset, "side": trade.side, "quantity": float(trade.quantity)}
+    metadata = {"asset": trade.asset, "side": trade.side, "quantity": float(trade.quantity),
+                "currency": trade.currency, "price_unit": trade.price_unit}
     if trade.filled_price is not None:
         metadata["filled_price"] = float(trade.filled_price)
     if reason:
@@ -242,6 +292,11 @@ def view(t: models.Trade) -> dict:
         "asset": t.asset,
         "side": t.side,
         "quantity": float(t.quantity),
+        # What the order is paid in, and what its prices are counted in: "GBp"
+        # is pence, null a trade from before units were recorded, booked in
+        # dollars at face value.
+        "currency": t.currency,
+        "price_unit": t.price_unit,
         "order_type": t.order_type,
         # FIX: time_in_force was missing from the response — frontend showed blank
         "time_in_force": t.time_in_force,

@@ -7,6 +7,7 @@
     python -m backend.manage generate-server-key
     python -m backend.manage repair-positions
     python -m backend.manage verify-audit-chain
+    python -m backend.manage verify-paper-ledger
     python -m backend.manage provision-roles
     python -m backend.manage set-holdout <FAMILY> <YYYY-MM-DD> --by <who> --reason <why>
     python -m backend.manage holdouts
@@ -36,7 +37,8 @@ rebuilds the positions of users left with duplicate position rows by the
 concurrent-fill race that earlier releases had. ``verify-audit-chain`` checks
 every link of the audit chain and exits non-zero if any fails; schedule it,
 because the API's default check covers only links added since the worker's
-previous check.
+previous check. ``verify-paper-ledger`` checks that every paper balance is the
+sum of its ledger entries and exits non-zero if one is not.
 
 ``provision-roles`` creates the least-privilege database roles
 (backend/db_roles.py) and hands the schema to them. Run it as the database
@@ -125,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="rebuild the positions of users left with duplicate position rows")
     commands.add_parser("verify-audit-chain",
                         help="verify every link of the audit chain; exit 1 if any fails")
+    commands.add_parser("verify-paper-ledger",
+                        help="compare every paper balance with its ledger entries; exit 1 if one differs")
     commands.add_parser("provision-roles",
                         help="create the least-privilege database roles and hand them the schema "
                              "(run as the database superuser)")
@@ -191,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify-audit-chain":
         init_db()
         return _verify_audit_chain(SessionLocal)
+    if args.command == "verify-paper-ledger":
+        init_db()
+        return _verify_paper_ledger(SessionLocal)
     if args.command == "migrate":
         from .database import migrate
         print(f"database schema at revision {migrate()}")
@@ -633,6 +640,19 @@ def _verify_audit_chain(session_factory) -> int:
     return 0 if status["valid"] else 1
 
 
+def _verify_paper_ledger(session_factory) -> int:
+    """Compare every paper balance with the sum of its ledger entries: exit 1
+    if one differs. Changes nothing."""
+    import json
+
+    from .services import paper_broker
+
+    with session_factory() as db:
+        wrong = paper_broker.ledger_mismatches(db)
+    print(json.dumps({"valid": not wrong, "mismatches": wrong}))
+    return 1 if wrong else 0
+
+
 def _repair_positions(session_factory) -> int:
     """Rebuild the positions of every user with more than one row for an asset.
 
@@ -660,6 +680,25 @@ def _repair_positions(session_factory) -> int:
             db.commit()
     print(f"rebuilt the positions of {len(user_ids)} user(s) with duplicate position rows")
     return 0
+
+
+def _import_paper_cash(source, src, dst) -> None:
+    """The dollars of a SQLite release's paper accounts. It kept them in
+    columns of ``paper_accounts`` that are balances now, so copying the
+    tables leaves them behind: each account gets a balance and an opening
+    entry, as migration 0033 gives one that was already in PostgreSQL."""
+    from sqlalchemy import insert, text
+
+    from .services import paper_broker
+
+    if not source.has_table("paper_accounts") or "cash_micros" not in {
+            c["name"] for c in source.get_columns("paper_accounts")}:
+        return
+    for user_id, cash, reserved in src.execute(
+            text("SELECT user_id, cash_micros, reserved_micros FROM paper_accounts ORDER BY user_id")):
+        key = {"user_id": user_id, "currency": paper_broker.CURRENCY}
+        dst.execute(insert(models.PaperBalance).values(**key, cash_micros=cash, reserved_micros=reserved))
+        dst.execute(insert(models.PaperEntry).values(**key, amount_micros=cash, reason="opening"))
 
 
 def _import_sqlite(path: Path, target_engine=None) -> int:
@@ -705,6 +744,7 @@ def _import_sqlite(path: Path, target_engine=None) -> int:
                     if stored != len(rows):
                         raise RuntimeError(f"{table.name}: copied {len(rows)} rows but {stored} are stored")
                     copied[table.name] = stored
+                _import_paper_cash(inspect(source), src, dst)
             chain = security_service.audit_chain_status(Session(bind=dst))
             if not chain["valid"]:
                 raise RuntimeError(f"audit chain does not verify after import: {chain}")

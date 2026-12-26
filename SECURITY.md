@@ -209,8 +209,9 @@
   version, and the last row of a version is its stop flag.
 - The strategy runtime, which runs the shadow sessions of started
   deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
-  `positions`, `paper_accounts` or `order_security_records`, so the
-  database refuses any order it might place; it claims and finishes only
+  `positions`, `order_security_records` or the paper account's tables
+  (`paper_accounts`, `paper_balances`, `paper_entries`), so the database
+  refuses any order it might place; it claims and finishes only
   its own tier's jobs, can neither queue nor delete one, and holds none of
   the API's secrets. Its sessions read past the dataset holdouts, but it
   holds no privilege on the holdout tables, and a session that applied or

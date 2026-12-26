@@ -88,6 +88,10 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "key_pairs": DML,
     "order_security_records": DML,
     "paper_accounts": DML,
+    # A balance only ever changes; its ledger is append-only (migration
+    # 0033's triggers).
+    "paper_balances": ("SELECT", "INSERT", "UPDATE"),
+    "paper_entries": ("SELECT", "INSERT"),
     "positions": DML,
     # A person's click on a model's proposal (services/proposal_acceptance.
     # py). Append-only (migration 0023's triggers): a refused spec counts
@@ -242,9 +246,10 @@ EVALUATOR_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
 # kinds (shadow sessions, services/shadow_runs.py) and does no housekeeping.
 # Only what that loop uses: the deployment and version a session runs, the
 # snapshot it registers, and the shadow tables it alone writes. It holds no
-# privilege on trades, positions, paper_accounts or order_security_records,
-# so the database refuses any order it might place, and none on the dataset
-# holdouts, which a shadow session does not apply.
+# privilege on trades, positions, order_security_records or the paper account
+# and its balances and ledger, so the database refuses any order it might
+# place, and none on the dataset holdouts, which a shadow session does not
+# apply.
 RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # The worker waits at startup until the schema is at its code's revision.
     "alembic_version": ("SELECT",),

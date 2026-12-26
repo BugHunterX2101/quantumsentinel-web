@@ -60,7 +60,7 @@ from backend.services import paper_exchange as _pe
 log = logging.getLogger(__name__)
 
 #: Shape of the tuples the core returns; must equal ``_qs_core.ABI``.
-ABI = 1
+ABI = 2
 MODE_ENV = "QS_L2_NATIVE"
 MODES = ("auto", "off", "require")
 #: SHA-256 of the reference code the port reproduces, as :func:`reference_hash`
@@ -425,23 +425,6 @@ def _details(det, tick) -> dict:
     raise ValueError(f"unknown event detail code {code}")
 
 
-def _signal(t) -> dict:
-    obi, microprice, spread_bps, trade_imb, timestamp, order_id, status = t
-    signal = {
-        "signal": "BUY" if obi > 0 else "SELL",
-        "strength": round(abs(obi), 4),
-        "obi": round(obi, 4),
-        "microprice": round(microprice, 4) if microprice else None,
-        "spread_bps": round(spread_bps, 2) if spread_bps else None,
-        "trade_imbalance": round(trade_imb, 4) if trade_imb is not None else None,
-        "timestamp": timestamp,
-    }
-    if order_id is not None:
-        signal["order_id"] = order_id
-        signal["order_status"] = _STATUSES[status].value
-    return signal
-
-
 def _created(level) -> int:
     return level[2]
 
@@ -523,7 +506,7 @@ def _exchange_commit(ex, state):
 
 
 def _result(out, stream):
-    total, snapshots, signals_n, trades, snaps, signals, _state = out
+    total, snapshots, signals_n, trades, snaps, signals, placed, _state = out
     result = _ler.ReplayResult(dataset_id=stream.dataset_id, dataset_hash=stream.dataset_hash,
                                data_source=stream.source)
     result.total_events = total
@@ -535,7 +518,10 @@ def _result(out, stream):
         to_dict(snapshot(ts, [level(p, s) for p, s in bids], [level(p, s) for p, s in asks], ltp, lts))
         for ts, bids, asks, ltp, lts in snaps
     ]
-    result.signal_history = [_signal(t) for t in signals]
+    for k, order_id, status in placed:
+        signals[k]["order_id"] = order_id
+        signals[k]["order_status"] = _STATUSES[status].value
+    result.signal_history = signals
     return result
 
 
@@ -582,7 +568,7 @@ def replay(stream, strategy_fn, config, exchange):
         return None
     try:
         result = _result(out, stream)
-        commit = None if exchange is None else _exchange_commit(exchange, out[6])
+        commit = None if exchange is None else _exchange_commit(exchange, out[7])
     except Exception:
         if m == "require":
             raise

@@ -41,8 +41,8 @@ pub struct Snap {
     pub lts: Option<f64>,
 }
 
-/// A signal dict's raw values; the Python side rounds them as the strategy
-/// does, adds the timestamp, and the order id and status when there is one.
+/// A signal dict's raw values, which the output rounds as the strategy does,
+/// and the order it placed.
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
     pub obi: f64,

@@ -12,12 +12,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::book::{Book, BookEv, Kind, OType, Order, Side, Tif};
 use crate::pyds::{Interner, NONE};
 use crate::pyfloat::{self as pf, Num, PySum};
-use crate::replay::{replay as run_replay, Engine, ReplayCfg, ReplayOut, Snap};
+use crate::replay::{replay as run_replay, Engine, ReplayCfg, ReplayOut, Signal, Snap};
 use crate::sim::{Det, Ev, Sim};
 
 /// Prices must stay below 2**62 ticks, where `int(round(price / tick))` and
@@ -258,29 +258,36 @@ fn snap_out<'py>(py: Python<'py>, s: &Snap) -> PyResult<Obj<'py>> {
     tup(py, vec![fl(py, s.ts), levels_out(py, &s.bids)?, levels_out(py, &s.asks)?, ofl(py, s.ltp), ofl(py, s.lts)])
 }
 
+/// `round(x, n) if x else None`
+fn rounded<'py>(py: Python<'py>, x: Option<f64>, n: u32) -> Obj<'py> {
+    ofl(py, x.filter(|&x| x != 0.0).map(|x| pf::py_round(x, n)))
+}
+
+/// The dict `obi_momentum_strategy` returns, with the timestamp `replay_session` adds.
+fn signal_out<'py>(py: Python<'py>, g: &Signal) -> PyResult<Obj<'py>> {
+    let d = PyDict::new(py);
+    d.set_item(intern!(py, "signal"), if g.obi > 0.0 { intern!(py, "BUY") } else { intern!(py, "SELL") })?;
+    d.set_item(intern!(py, "strength"), fl(py, pf::py_round(g.obi.abs(), 4)))?;
+    d.set_item(intern!(py, "obi"), fl(py, pf::py_round(g.obi, 4)))?;
+    d.set_item(intern!(py, "microprice"), rounded(py, g.microprice, 4))?;
+    d.set_item(intern!(py, "spread_bps"), rounded(py, g.spread_bps, 2))?;
+    d.set_item(intern!(py, "trade_imbalance"), ofl(py, g.trade_imbalance.map(|x| pf::py_round(x, 4))))?;
+    d.set_item(intern!(py, "timestamp"), fl(py, g.ts))?;
+    Ok(d.into_any())
+}
+
 fn replay_out<'py>(py: Python<'py>, out: &ReplayOut, ids: &Interner, strs: &mut Strs) -> PyResult<Vec<Obj<'py>>> {
     let mut snaps = Vec::with_capacity(out.snaps.len());
     for s in &out.snaps {
         snaps.push(snap_out(py, s)?);
     }
     let mut signals = Vec::with_capacity(out.signals.len());
-    for g in &out.signals {
-        let (oid, status) = match g.order {
-            Some((id, st)) => (strs.get(py, ids, id), int(py, st as i64)),
-            None => (none(py), none(py)),
-        };
-        signals.push(tup(
-            py,
-            vec![
-                fl(py, g.obi),
-                ofl(py, g.microprice),
-                ofl(py, g.spread_bps),
-                ofl(py, g.trade_imbalance),
-                fl(py, g.ts),
-                oid,
-                status,
-            ],
-        )?);
+    let mut placed = Vec::new();
+    for (k, g) in out.signals.iter().enumerate() {
+        signals.push(signal_out(py, g)?);
+        if let Some((id, status)) = g.order {
+            placed.push(tup(py, vec![int(py, k as i64), strs.get(py, ids, id), int(py, status as i64)])?);
+        }
     }
     Ok(vec![
         int(py, out.total_events as i64),
@@ -289,6 +296,7 @@ fn replay_out<'py>(py: Python<'py>, out: &ReplayOut, ids: &Interner, strs: &mut 
         int(py, out.trades_observed as i64),
         list(py, snaps)?,
         list(py, signals)?,
+        list(py, placed)?,
     ])
 }
 
@@ -731,7 +739,7 @@ fn _panic_probe(py: Python<'_>) -> PyResult<()> {
 #[pymodule]
 fn _qs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Bumped whenever the tuples above change shape.
-    m.add("ABI", 1)?;
+    m.add("ABI", 2)?;
     m.add("CorePanic", m.py().get_type::<CorePanic>())?;
     m.add_function(wrap_pyfunction!(replay, m)?)?;
     m.add_function(wrap_pyfunction!(run_script, m)?)?;

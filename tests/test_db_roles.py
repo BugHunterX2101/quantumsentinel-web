@@ -25,8 +25,8 @@ from sqlalchemy.orm import sessionmaker
 from backend import db_roles, main, manage, models, schemas, worker
 from backend.database import (Base, _alembic_config, _configure_session, current_revision,
                               head_revision, migrate)
-from backend.services import (backtest_service, event_simulator, research_jobs, security_service, strategy_registry,
-                              strategy_spec)
+from backend.services import (backtest_service, event_simulator, paper_broker, research_jobs, security_service,
+                              strategy_registry, strategy_spec)
 from conftest import _admin, _libpq, schema_url
 from model_fake import model_api  # noqa: F401 - the adversarial model
 from research_job_helpers import InlineJobProcess
@@ -241,6 +241,29 @@ def test_the_app_role_is_refused_everything_but_its_own_rows(provisioned):
     assert app.execute("SELECT version_num FROM alembic_version").fetchone() == (head_revision(),)
 
 
+def test_the_app_role_keeps_the_paper_ledger_and_cannot_rewrite_it(provisioned):
+    """An account opened, a buy filled and the ledger checked as qs_app,
+    which may add an entry but neither change nor remove one."""
+    sessions = sessionmaker(bind=provisioned.engine_as(provisioned.roles.app))
+    with sessions() as db:
+        user = models.User(email="ledger@example.com", password_hash="x", role="user")
+        db.add(user)
+        db.commit()
+        opened = paper_broker.get_or_create_balance(db, user.id).cash_micros
+        trade = models.Trade(user_id=user.id, asset="AAPL", side="buy", quantity=1, order_type="limit",
+                             limit_price=100, status="ACCEPTED")
+        db.add(trade)
+        db.commit()
+        assert paper_broker.fill_order(db, trade, 100.0, reserved=0).status == "FILLED"
+        assert paper_broker.get_or_create_balance(db, user.id).cash_micros == opened - 100_000_000
+        assert paper_broker.ledger_mismatches(db) == []
+    app = provisioned.connect(provisioned.roles.app)
+    for statement in ("UPDATE paper_entries SET amount_micros = 0", "DELETE FROM paper_entries",
+                      "DELETE FROM paper_balances", "TRUNCATE paper_entries"):
+        with pytest.raises(errors.InsufficientPrivilege):
+            app.execute(statement)
+
+
 def test_the_application_runs_as_the_app_role(provisioned, monkeypatch):
     """A user row, a signed audit event, a queued job claimed with SKIP
     LOCKED and finished with its own audit event, a full chain verification
@@ -266,7 +289,7 @@ def test_the_application_runs_as_the_app_role(provisioned, monkeypatch):
 
 
 # Tables with users' identities, money, orders and credentials.
-TRADING_AND_IDENTITY = {"users", "paper_accounts", "positions", "trades", "api_keys", "key_pairs",
+TRADING_AND_IDENTITY = {"users", "paper_accounts", "paper_balances", "paper_entries", "positions", "trades", "api_keys", "key_pairs",
                         "refresh_tokens", "webhooks", "idempotency_records", "order_security_records"}
 
 
@@ -564,7 +587,8 @@ RUNTIME_TABLES = {"alembic_version", "server_signing_keys", "research_workers", 
                   "strategy_versions", *SHADOW_TABLES}
 # The paper-trading tables a shadow run must never write: it records what a
 # strategy would have done, and never places, fills or books an order.
-PAPER_TRADING = ("trades", "positions", "paper_accounts", "order_security_records")
+PAPER_TRADING = ("trades", "positions", "paper_accounts", "paper_balances", "paper_entries",
+                 "order_security_records")
 
 
 def test_the_runtime_allow_list_is_a_subset_that_neither_trades_nor_queues_jobs():
@@ -636,7 +660,8 @@ def test_the_runtime_cannot_trade_or_reach_beyond_its_jobs(provisioned):
     trading = [statement for table in PAPER_TRADING for statement in (
         f"INSERT INTO {table} DEFAULT VALUES", f"DELETE FROM {table}", f"TRUNCATE {table}")]
     trading += ["UPDATE trades SET id = id", "UPDATE positions SET id = id",
-                "UPDATE paper_accounts SET user_id = user_id", "UPDATE order_security_records SET id = id"]
+                "UPDATE paper_accounts SET user_id = user_id", "UPDATE order_security_records SET id = id",
+                "UPDATE paper_balances SET cash_micros = 1", "UPDATE paper_entries SET amount_micros = 1"]
     for statement in (*trading,
                       "INSERT INTO research_jobs (id) VALUES ('x')", "DELETE FROM research_jobs",
                       "UPDATE audit_logs SET action = 'x'", "DELETE FROM audit_chain_links",

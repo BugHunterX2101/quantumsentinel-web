@@ -5,7 +5,7 @@ import datetime as dt
 
 from sqlalchemy import (
     Column, String, Boolean, Date, DateTime, Numeric, Integer, BigInteger, Float, ForeignKey, Text, JSON,
-    LargeBinary, UniqueConstraint, Sequence, Index, ForeignKeyConstraint, text,
+    LargeBinary, UniqueConstraint, Sequence, Identity, Index, ForeignKeyConstraint, text,
 )
 from sqlalchemy.orm import relationship
 
@@ -156,18 +156,59 @@ class Position(Base):
 
 
 class PaperAccount(Base):
-    """Server-side paper-trading cash ledger, one row per user.
-
-    Money is stored as integer micro-dollars so that the atomic
-    compare-and-swap reservations in paper_broker are exact on every backend
-    (SQLite has no decimal type and would otherwise compare binary floats).
-    """
+    """A user's paper-trading account. Its cash is in PaperBalance; its row
+    is what a fill locks, so one user's fills happen one after another
+    (paper_broker.fill_order)."""
     __tablename__ = "paper_accounts"
     user_id = Column(String, ForeignKey("users.id"), primary_key=True)
-    cash_micros = Column(BigInteger, nullable=False)
-    reserved_micros = Column(BigInteger, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PaperBalance(Base):
+    """An account's cash in one currency, and how much of it open buy orders
+    have reserved: the running total of its PaperEntry rows, written in the
+    transaction that writes the entry.
+
+    Money is stored in millionths of the currency, as integers, so that the
+    atomic compare-and-swap reservations in paper_broker are exact.
+    """
+    __tablename__ = "paper_balances"
+    __table_args__ = (ForeignKeyConstraint(["user_id"], ["paper_accounts.user_id"],
+                                           name="fk_paper_balances_account"),)
+    user_id = Column(String, primary_key=True)
+    currency = Column(String(3), primary_key=True)
+    cash_micros = Column(BigInteger, nullable=False)
+    reserved_micros = Column(BigInteger, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class PaperEntry(Base):
+    """One movement of paper cash: the opening balance, or what a filled buy
+    took (negative) or a filled sell brought in.
+
+    Append-only: migration 0033 adds triggers that refuse UPDATE, DELETE and
+    TRUNCATE, and the CHECKs on the values. A reservation is no movement and
+    leaves no row.
+    """
+    __tablename__ = "paper_entries"
+    __table_args__ = (
+        ForeignKeyConstraint(["user_id", "currency"], ["paper_balances.user_id", "paper_balances.currency"],
+                             name="fk_paper_entries_balance"),
+        ForeignKeyConstraint(["trade_id"], ["trades.id"], name="fk_paper_entries_trade"),
+        Index("ix_paper_entries_balance", "user_id", "currency", "id"),
+        Index("uq_paper_entries_opening", "user_id", "currency", unique=True,
+              postgresql_where=text("reason = 'opening'")),
+        Index("uq_paper_entries_trade", "trade_id", unique=True,
+              postgresql_where=text("reason IN ('buy', 'sell')")),
+    )
+    id = Column(BigInteger, Identity(always=True), primary_key=True)
+    user_id = Column(String, nullable=False)
+    currency = Column(String(3), nullable=False)
+    amount_micros = Column(BigInteger, nullable=False)
+    reason = Column(String(16), nullable=False)  # opening | buy | sell
+    trade_id = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class SignalRecord(Base):

@@ -70,8 +70,8 @@ Base = declarative_base()
 # COMMITTED, PostgreSQL's default, every statement takes its own snapshot
 # inside a transaction too. What autocommit loses is multi-statement
 # atomicity and row locks held to commit, so a GET handler must not write
-# more than one statement or lock rows (writing one row, as opening a paper
-# account on first view does, stays atomic), nor stream rows through a
+# more than one statement or lock rows (one statement, as opening a paper
+# account on first view is, stays atomic), nor stream rows through a
 # server-side cursor (yield_per), which PostgreSQL opens only inside a
 # transaction: such a handler takes get_transactional_db. Same pool: the
 # isolation level is set on checkout and restored on return, without a

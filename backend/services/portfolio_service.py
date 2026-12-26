@@ -104,7 +104,7 @@ def _major_price(trade) -> float:
     return float(trade.filled_price or 0) / fx_rates.booked_unit(trade.price_unit).per_major
 
 
-def _mark(asset: str, price_unit: str | None) -> tuple[float | None, bool]:
+def mark(asset: str, price_unit: str | None) -> tuple[float | None, bool]:
     """(price, is stale) to value a holding at, counted as its own prices are.
 
     A holding from before units were recorded was bought at the quote's
@@ -144,7 +144,7 @@ def get_positions_with_pnl(db: Session, user_id: str, rates: HomeRates | None = 
     out = []
     for p in positions:
         quantity, avg_entry = float(p.quantity), float(p.avg_entry_price)
-        current_price, stale = _mark(p.asset, p.price_unit)
+        current_price, stale = mark(p.asset, p.price_unit)
         if current_price is None:
             # Never observed a price: carry at cost rather than inventing one.
             current_price = avg_entry
@@ -199,8 +199,8 @@ def equity_curve_from_trades(
     last_fill = {(t.asset, t.currency): t for t in trades}
     current_prices: dict[tuple[str, str], float] = {}
     for (asset, currency), t in last_fill.items():
-        mark, _stale = _mark(asset, t.price_unit)
-        major = (mark / fx_rates.booked_unit(t.price_unit).per_major) if mark is not None else _major_price(t)
+        price, _stale = mark(asset, t.price_unit)
+        major = (price / fx_rates.booked_unit(t.price_unit).per_major) if price is not None else _major_price(t)
         current_prices[asset, currency] = major * float(rates.worth(currency))
 
     equity = starting_capital

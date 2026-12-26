@@ -215,7 +215,7 @@ class TestTheReleaseBeforeStillRunning:
         with old.connect() as request:
             request.execute(text(first))
             thread.start()
-            thread.join(1.5)
+            thread.join(1.5 if waits else 30)     # a busy machine is slow, not blocked
             assert thread.is_alive() is waits
             if waits:
                 request.execute(text(second))

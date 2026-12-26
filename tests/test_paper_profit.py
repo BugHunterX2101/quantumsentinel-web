@@ -101,12 +101,13 @@ class TestTheParts:
         order(db, user, quantity=10)
         order(db, user, side="sell", quantity=10)
         rates.set(JPY=100)
+        quote("7203.T", 9_000.0, "JPY", age=90_000)             # nothing kept: whoever wants it has to ask
         fetched = quote.fetches
         seen = profit(db, user)
         (line,) = seen["holdings"]
         assert (line["asset"], line["quantity"], parts(line)) == ("7203.T", 0, (0, 0, -0.06))
         assert parts(seen["cash"]) == (0, 100, 0)               # 30,000 yen from 200 to 300 dollars
-        assert quote.fetches == fetched
+        assert (quote.fetches, seen["prices_stale"]) == (fetched, False)
 
     def test_a_sale_converted_home_costs_the_share_twice(self, db, user, quote, rates):
         """And after it nothing is left that a yen could move."""

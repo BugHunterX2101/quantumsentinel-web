@@ -669,7 +669,7 @@ def _repair_positions(session_factory) -> int:
     with session_factory() as db:
         user_ids = sorted(set(db.execute(
             select(models.Position.user_id)
-            .group_by(models.Position.user_id, models.Position.asset)
+            .group_by(models.Position.user_id, models.Position.asset, models.Position.currency)
             .having(func.count() > 1)
         ).scalars()))
         db.rollback()
@@ -689,16 +689,32 @@ def _import_paper_cash(source, src, dst) -> None:
     entry, as migration 0033 gives one that was already in PostgreSQL."""
     from sqlalchemy import insert, text
 
-    from .services import paper_broker
+    from .services import fx_rates
 
     if not source.has_table("paper_accounts") or "cash_micros" not in {
             c["name"] for c in source.get_columns("paper_accounts")}:
         return
     for user_id, cash, reserved in src.execute(
             text("SELECT user_id, cash_micros, reserved_micros FROM paper_accounts ORDER BY user_id")):
-        key = {"user_id": user_id, "currency": paper_broker.CURRENCY}
+        key = {"user_id": user_id, "currency": fx_rates.DOLLAR}
         dst.execute(insert(models.PaperBalance).values(**key, cash_micros=cash, reserved_micros=reserved))
         dst.execute(insert(models.PaperEntry).values(**key, amount_micros=cash, reason="opening"))
+
+
+def _in_dollars(table: str, row: dict) -> dict:
+    """What migration 0034 says about a trade or a position that was already
+    in PostgreSQL: booked in dollars, its unit not recorded, and an open buy's
+    reservation derived from its prices."""
+    from .services import fx_rates, paper_broker
+
+    added = {"currency": fx_rates.DOLLAR, "price_unit": None}
+    if table == "trades":
+        added["holds"] = None
+        if row["side"] == "buy" and row["status"] in paper_broker.OPEN_STATUSES:
+            price = paper_broker.reference_price(row["order_type"], row.get("limit_price"), row.get("stop_price"))
+            held = 0 if price is None else paper_broker.cost_micros(row["quantity"], price, fx_rates.booked_unit(None))
+            added["holds"] = {fx_rates.DOLLAR: held} if held else {}
+    return added
 
 
 def _import_sqlite(path: Path, target_engine=None) -> int:
@@ -738,6 +754,9 @@ def _import_sqlite(path: Path, target_engine=None) -> int:
                     present = {c["name"] for c in inspect(source).get_columns(table.name)}
                     columns = [c for c in table.columns if c.name in present]
                     rows = [dict(r._mapping) for r in src.execute(select(*columns))]
+                    if table.name in ("trades", "positions") and "currency" not in present:
+                        for row in rows:
+                            row.update(_in_dollars(table.name, row))
                     for start in range(0, len(rows), 1000):
                         dst.execute(table.insert(), rows[start:start + 1000])
                     stored = dst.execute(select(func.count()).select_from(table)).scalar()

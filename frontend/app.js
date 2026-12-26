@@ -228,6 +228,19 @@ const escapeHtml = (value) => String(value).replace(/[&<>'"]/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;',
 }[char]));
 
+// A paper price in what it is counted in. Yahoo spells units that are not
+// currencies its own way ("GBp" is pence), and the browser would print GBp as
+// pounds, a hundred times too much. Without a unit it is a trade from before
+// units were recorded, which was booked in dollars.
+const PRICE_SUBUNITS = new Set(['GBp', 'ZAc', 'ILA', 'USX']);
+function priceText(value, unit) {
+  const price = Number(value);
+  const digits = { maximumFractionDigits: Math.abs(price) < 1 ? 6 : 2 };
+  return PRICE_SUBUNITS.has(unit)
+    ? `${price.toLocaleString('en-US', digits)} ${unit}`
+    : price.toLocaleString('en-US', { style: 'currency', currency: unit || 'USD', ...digits });
+}
+
 /**
  * safeSetHTML — Full DOM API rewrite helper.
  * Builds child elements from an array of descriptors; zero innerHTML.
@@ -1897,8 +1910,7 @@ async function updateOrderPricePreview() {
     if (!data?.price) return;
     const rawP  = Number(data.price);
     const curr  = data.currency || 'USD';
-    const price = rawP.toLocaleString('en-US', { style: 'currency', currency: 'USD',
-                    maximumFractionDigits: rawP < 1 ? 6 : 2 });
+    const price = priceText(rawP, curr);
     const chg   = data.change_pct != null ? Number(data.change_pct) : null;
     const age   = Math.round(Date.now() / 1000 - (data.fetched_at || 0));
     // DOM API rewrite — zero innerHTML for price display
@@ -1915,10 +1927,11 @@ async function updateOrderPricePreview() {
     preview.classList.remove('hidden');
     if (!state.lastSignalPrices) state.lastSignalPrices = {};
     state.lastSignalPrices[asset] = rawP;
+    state.lastPriceUnits = { ...state.lastPriceUnits, [asset]: curr };
   } catch (_) {
     const p2 = state.lastSignalPrices?.[asset];
     if (p2) {
-      valEl.textContent = Number(p2).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+      valEl.textContent = priceText(p2, state.lastPriceUnits?.[asset]);
       labelEl.textContent = 'Cached price (live fetch failed)';
       preview.classList.remove('hidden');
     }
@@ -2033,7 +2046,7 @@ document.getElementById('order-form').addEventListener('submit', async (e) => {
     await refreshOrders();
     toast(
       order.status === 'FILLED' ? 'Order filled' : 'Order submitted',
-      `${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ $' + Number(order.filled_price).toFixed(2) : ''}`,
+      `${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ ' + priceText(order.filled_price, order.price_unit) : ''}`,
       order.status === 'FILLED' ? 'success' : 'info'
     );
   } catch (err) { errEl.textContent = err.message; } finally {
@@ -2094,7 +2107,7 @@ function renderOrderList(orders) {
     const qtyStr = qty < 1 ? qty.toFixed(6) : qty % 1 === 0 ? qty.toFixed(0) : qty.toFixed(4);
     const type   = escapeHtml(String(o.order_type || 'market'));
     const fillPrice = o.filled_price != null
-      ? Number(o.filled_price).toLocaleString('en-US',{style:'currency',currency:'USD'})
+      ? escapeHtml(priceText(o.filled_price, o.price_unit))
       : '—'; // FIX F9: was `o.filled_price ?` which treats 0.0 as null (falsy)
     const cancelBtn = cancellable.has(o.status)
       ? `<button class="cancel-btn ripple-btn" data-order-id="${orderId}">Cancel</button>` : '';
@@ -2167,7 +2180,8 @@ async function loadPortfolio(isPoll) {
   if (totalEl) {
     if (account) {
       totalEl.textContent = `${usd(account.equity)} (${usd(totalPnl, { signDisplay: 'always' })})`;
-      totalEl.title = account.prices_stale ? 'Some positions are marked at a stale price' : '';
+      totalEl.title = [account.prices_stale && 'Some positions are marked at a stale price',
+        account.rates_stale && 'Some currencies are valued at the last saved exchange rate'].filter(Boolean).join('. ');
     } else {
       totalEl.textContent = '—';
     }
@@ -2186,7 +2200,7 @@ async function loadPortfolio(isPoll) {
     const asset    = escapeHtml(String(p.asset));
     const qty      = Number(p.quantity);
     const qtyFmt   = qty < 1 ? qty.toFixed(6) : qty % 1 === 0 ? qty.toFixed(0) : qty.toFixed(4);
-    const entry    = Number(p.avg_entry_price).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+    const entry    = escapeHtml(priceText(p.avg_entry_price, p.price_unit));
     const uPnl     = Number(p.unrealized_pnl);
     const rPnl     = Number(p.realized_pnl || 0);
     const uPnlFmt  = uPnl.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'always' });

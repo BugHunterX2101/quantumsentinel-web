@@ -225,7 +225,7 @@ def test_tr1_fast_info_no_dict_get(monkeypatch):
     trading_service._price_cache.clear()
     # fast_info carries no trade time, so its price values positions but is
     # never executable.
-    assert trading_service.get_mark_price("FAKE_TR1") == (142.5, True)
+    assert trading_service.get_mark("FAKE_TR1")[:2] == (142.5, True)
     with pytest.raises(trading_service.StaleMarketData) as exc:
         trading_service.get_last_price("FAKE_TR1")
     assert exc.value.price == 142.5 and exc.value.market_time is None

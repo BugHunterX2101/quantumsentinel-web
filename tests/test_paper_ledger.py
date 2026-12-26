@@ -47,9 +47,12 @@ def user_id(db):
 def resting(db, user_id, side="buy", quantity=1, price=100, **fields):
     """An accepted limit order, its cash reserved as order_entry does."""
     trade = models.Trade(**{"user_id": user_id, "asset": "AAPL", "side": side, "quantity": quantity,
+                            "currency": "USD", "price_unit": "USD",
                             "order_type": "limit", "limit_price": price, "status": "ACCEPTED", **fields})
     paper_broker.get_or_create_balance(db, user_id)
-    assert paper_broker.try_reserve(db, user_id, paper_broker.trade_reservation_micros(trade))
+    if side == "buy":
+        trade.holds = paper_broker.try_reserve(
+            db, user_id, paper_broker.cost_micros(quantity, price, fx_rates.unit("USD")), "USD")
     db.add(trade)
     db.commit()
     return trade
@@ -94,7 +97,7 @@ class TestOpening:
         assert entries(db, user_id) == [OPENING]
 
     def test_a_failed_opening_leaves_no_account_even_in_a_read(self, engine, db, user_id, monkeypatch):
-        monkeypatch.setattr(paper_broker, "CURRENCY", "usd")          # the CHECK on balances refuses it
+        monkeypatch.setattr(paper_broker, "HOME", "usd")          # the CHECK on balances refuses it
         with sessionmaker(bind=engine.execution_options(isolation_level="AUTOCOMMIT"))() as read:
             with pytest.raises(IntegrityError, match="ck_paper_balances_currency"):
                 paper_broker.get_or_create_balance(read, user_id)
@@ -104,10 +107,11 @@ class TestOpening:
     def test_an_order_from_before_accounts_opens_one_when_it_fills(self, db, user_id, side, held, moved):
         """Its user has not looked at the account since, so none is stored."""
         if held:
-            db.add(models.Trade(user_id=user_id, asset="AAPL", side="buy", quantity=held, status="FILLED",
+            db.add(models.Trade(user_id=user_id, asset="AAPL", side="buy", quantity=held, status="FILLED", currency="USD",
                                 filled_price=10, filled_at=models.utcnow()))
         trade = models.Trade(user_id=user_id, asset="AAPL", side=side, quantity=1, order_type="limit",
-                             limit_price=90, status="ACCEPTED")
+                             limit_price=90, status="ACCEPTED", currency="USD",
+                             holds={} if side == "buy" else None)
         db.add(trade)
         db.commit()
         assert paper_broker.fill_order(db, trade, 90.0).status == "FILLED"
@@ -217,10 +221,7 @@ class TestMovements:
         assert len(entries(db, user_id)) == 1 + 8
 
     def test_dollar_orders_ask_for_no_exchange_rate(self, db, user_id, monkeypatch):
-        def asked(*_):
-            raise AssertionError("a dollar order took a rate sheet")
-        monkeypatch.setattr(fx_rates, "current_sheet", asked)
-        monkeypatch.setattr(trading_service, "quote_currency", lambda asset: "USD")
+        """conftest.py makes asking for a sheet an error."""
         monkeypatch.setattr(trading_service, "get_last_price", lambda asset: 90.0)
         trade = resting(db, user_id)
         assert [(t.id, o.status) for t, o in paper_broker.process_open_orders(db)] == [(trade.id, "FILLED")]
@@ -325,6 +326,12 @@ class TestMigration:
         return engine
 
     @staticmethod
+    def _upgrade(engine):
+        """To 0033 only: what comes after it changes other tables."""
+        with engine.begin() as conn:
+            command.upgrade(database._alembic_config(conn), "0033")
+
+    @staticmethod
     def _accounts(engine):
         with engine.connect() as conn:
             return {u: (c, r) for u, c, r in conn.execute(text(
@@ -370,7 +377,7 @@ class TestMigration:
             conn.execute(text("INSERT INTO trades (id, user_id, asset, side, quantity, status)"
                               " VALUES ('t2', 'rich', 'AAPL', 'buy', 1, 'ACCEPTED')"))
         if change == "downgrade":
-            database.migrate(old)
+            self._upgrade(old)
         first, second = (step.format(cash="paper_accounts" if change == "upgrade" else "paper_balances")
                          for step in self.BUSY[request_])
         failed = []
@@ -378,7 +385,7 @@ class TestMigration:
         def migrate():
             try:
                 if change == "upgrade":
-                    database.migrate(old)
+                    self._upgrade(old)
                 else:
                     with old.begin() as conn:
                         command.downgrade(database._alembic_config(conn), "0032")

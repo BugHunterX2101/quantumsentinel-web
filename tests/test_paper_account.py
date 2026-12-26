@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
-from backend.services import order_entry, order_security, paper_broker, portfolio_service, trading_service
+from backend.services import order_entry, order_security, paper_broker, paper_funding, portfolio_service, trading_service
 
 
 @pytest.fixture
@@ -152,10 +152,10 @@ class TestQuoteFetching:
 
     def test_a_failed_fetch_is_not_repeated_until_its_ttl_passes(self, provider):
         provider["price"] = None
-        assert trading_service.get_mark_price("GONE") == (None, True)
+        assert trading_service.get_mark("GONE") == (None, True, None)
         calls = provider["tickers"]
         assert calls == 3  # live quote, fast_info, last close
-        assert trading_service.get_mark_price("GONE") == (None, True)
+        assert trading_service.get_mark("GONE") == (None, True, None)
         with pytest.raises(trading_service.MarketDataUnavailable):
             trading_service.get_last_price("GONE")
         assert provider["tickers"] == calls
@@ -172,7 +172,7 @@ class TestQuoteFetching:
         provider["price"] = None
         with pytest.raises(trading_service.MarketDataUnavailable):
             trading_service.get_last_price("HELD")
-        assert trading_service.get_mark_price("HELD") == (250.0, True)
+        assert trading_service.get_mark("HELD")[:2] == (250.0, True)
 
     def test_expired_failures_are_pruned(self, provider, monkeypatch):
         import time
@@ -183,7 +183,7 @@ class TestQuoteFetching:
             trading_service._quote_failures[f"OLD{i}"] = expired
         trading_service._quote_failures["RECENT"] = time.time()
         provider["price"] = None
-        assert trading_service.get_mark_price("NEW") == (None, True)
+        assert trading_service.get_mark("NEW") == (None, True, None)
         assert set(trading_service._quote_failures) == {"RECENT", "NEW"}
 
 
@@ -224,7 +224,7 @@ class TestLedger:
         assert acct["net_exposure"] == 0.0
 
     def test_legacy_trades_are_migrated_into_the_ledger(self, db, user, market):
-        db.add(models.Trade(user_id=user.id, asset="AAPL", side="buy", quantity=10,
+        db.add(models.Trade(user_id=user.id, asset="AAPL", side="buy", quantity=10, currency="USD",
                             order_type="market", status="FILLED", filled_price=50))
         db.commit()
         portfolio_service.recompute_positions(db, user.id)
@@ -289,9 +289,12 @@ class TestReservations:
             s = Session()
             try:
                 barrier.wait()
-                ok = paper_broker.try_reserve(s, user_id, paper_broker.to_micros(15_000))
+                try:
+                    paper_broker.try_reserve(s, user_id, paper_broker.to_micros(15_000), "USD")
+                    wins.append(True)
+                except paper_funding.InsufficientCash:
+                    wins.append(False)
                 s.commit()
-                wins.append(ok)
             finally:
                 s.close()
 
@@ -342,7 +345,7 @@ class TestSells:
             setup.add(u)
             setup.commit()
             order(setup, u, quantity=5)                                    # holds 5 AAPL
-            sells = [models.Trade(user_id=u.id, asset="AAPL", side="sell", quantity=5,
+            sells = [models.Trade(user_id=u.id, asset="AAPL", side="sell", quantity=5, currency="USD",
                                   order_type="limit", limit_price=100, status="ACCEPTED") for _ in range(6)]
             setup.add_all(sells)
             setup.commit()
@@ -365,7 +368,7 @@ class TestSells:
         with Session() as check:
             cash_after = check.get(models.PaperBalance, (user_id, "USD")).cash_micros
             assert cash_after - cash_before == paper_broker.to_micros(500)   # one sale of 5 x $100
-            assert paper_broker.held_quantity(check, user_id, "AAPL") == 0
+            assert paper_broker.held_quantity(check, user_id, "AAPL", "USD") == 0
 
     def test_concurrent_fills_of_one_user_leave_one_position_row_per_asset(self, make_engine):
         """Each fill used to rebuild positions after committing, unlocked: two
@@ -381,7 +384,8 @@ class TestSells:
         for round_number in range(1, 4):
             with Session() as setup:
                 buys = [models.Trade(user_id=user_id, asset=asset, side="buy", quantity=1, order_type="limit",
-                                     limit_price=100, status="ACCEPTED") for asset in ["AAPL", "MSFT"] * 4]
+                                     limit_price=100, status="ACCEPTED", currency="USD", holds={})
+                        for asset in ["AAPL", "MSFT"] * 4]
                 setup.add_all(buys)
                 setup.commit()
                 buy_ids = [t.id for t in buys]
@@ -407,7 +411,7 @@ class TestSells:
     def test_a_fill_whose_positions_rebuild_fails_is_rolled_back(self, db, user, monkeypatch):
         """The fill and its positions commit together or not at all."""
         trade = models.Trade(user_id=user.id, asset="AAPL", side="buy", quantity=1, order_type="limit",
-                             limit_price=100, status="ACCEPTED")
+                             limit_price=100, status="ACCEPTED", currency="USD", holds={})
         db.add(trade)
         db.commit()
         cash_before = paper_broker.get_or_create_balance(db, user.id).cash_micros
@@ -430,14 +434,14 @@ class TestSells:
         db.add(other)
         db.commit()
         for owner, quantity in ((user, 1), (user, 3), (other, 2)):
-            db.add(models.Trade(user_id=owner.id, asset="AAPL", side="buy", quantity=quantity,
+            db.add(models.Trade(user_id=owner.id, asset="AAPL", side="buy", quantity=quantity, currency="USD",
                                 order_type="market", status="FILLED", filled_price=100))
         db.commit()
         portfolio_service.recompute_positions(db, other.id)
         clean_row_id = db.query(models.Position).filter_by(user_id=other.id).one().id
         # What the old race left behind: one row per overlapping rebuild.
         db.add_all([models.Position(user_id=user.id, asset="AAPL", quantity=q, avg_entry_price=100,
-                                    realized_pnl=0) for q in (1, 4)])
+                                    currency="USD", realized_pnl=0) for q in (1, 4)])
         db.commit()
 
         assert manage._repair_positions(sessionmaker(bind=db.get_bind())) == 0
@@ -455,17 +459,17 @@ class TestSells:
 
         start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
         for minutes, side in enumerate(["buy", "sell", "sell", "buy"]):
-            db.add(models.Trade(user_id=user.id, asset="AAPL", side=side, quantity=5, order_type="market",
+            db.add(models.Trade(user_id=user.id, asset="AAPL", side=side, quantity=5, order_type="market", currency="USD",
                                 status="FILLED", filled_price=100, filled_at=start + dt.timedelta(minutes=minutes)))
         db.commit()
         portfolio_service.recompute_positions(db, user.id)
         shown = db.query(models.Position).filter_by(user_id=user.id, asset="AAPL").one().quantity
-        assert paper_broker.held_quantity(db, user.id, "AAPL") == shown == 5
+        assert paper_broker.held_quantity(db, user.id, "AAPL", "USD") == shown == 5
 
     def test_sell_fill_larger_than_holding_is_rejected_not_credited(self, db, user, market):
         market["AAPL"] = 100.0
         order(db, user, quantity=5)
-        trade = models.Trade(user_id=user.id, asset="AAPL", side="sell", quantity=50,
+        trade = models.Trade(user_id=user.id, asset="AAPL", side="sell", quantity=50, currency="USD",
                              order_type="limit", limit_price=100, status="ACCEPTED")
         db.add(trade)
         db.commit()
@@ -536,7 +540,7 @@ class TestLifecycle:
         last = 100.0
         prices = [None, 99.99, 100.0, 100.01, 50.0, 150.0]
         for _ in range(400):
-            db.add(models.Trade(user_id=user.id, asset="AAPL", status="ACCEPTED", quantity=1,
+            db.add(models.Trade(user_id=user.id, asset="AAPL", status="ACCEPTED", quantity=1, currency="USD",
                                 side=rng.choice(["buy", "sell"]),
                                 order_type=rng.choice(["limit", "stop", "stop_limit", "market"]),
                                 limit_price=rng.choice(prices), stop_price=rng.choice(prices)))

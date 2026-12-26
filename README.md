@@ -282,7 +282,7 @@ flowchart LR
 
 ### Data model
 
-Schema `public` has 43 tables, defined in [`backend/models.py`](backend/models.py). The two diagrams below show every foreign key in it.
+Schema `public` has 44 tables, defined in [`backend/models.py`](backend/models.py). The two diagrams below show every foreign key in it.
 
 **Accounts, trading and audit.**
 
@@ -293,7 +293,8 @@ erDiagram
     users ||--o| paper_accounts : "user_id"
     paper_accounts ||--|{ paper_balances : "user_id"
     paper_balances ||--|{ paper_entries : "user_id, currency"
-    trades ||--o| paper_entries : "trade_id"
+    trades ||--o{ paper_entries : "trade_id"
+    fx_sheets |o--o{ paper_entries : "sheet_id"
     users ||--o{ order_security_records : "user_id"
     trades ||--o| order_security_records : "trade_id"
     users ||--o{ idempotency_records : "user_id"
@@ -414,7 +415,8 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
 - **Paper broker.**
   - Server-side cash with atomic reservations, starting at `PAPER_INITIAL_CASH` (default 100,000), and an append-only ledger of every movement.
   - Fills at the live Yahoo Finance price. An order with no current price is rejected.
-  - Accounts hold US dollars and prices are not converted yet, so an account buys only what is priced in dollars.
+  - An account starts with US dollars and holds cash in up to 26 currencies. An order is paid in the currency its price is in; a buy converts only what that balance is missing, at a checked Yahoo Finance rate plus `PAPER_FX_SPREAD` (default 0.03%). What a sale brings in stays in its currency.
+  - Totals, profits and limits are in US dollars at the current rates.
   - Resting orders are swept every `ORDER_SWEEP_INTERVAL_SECONDS` (default 5).
 - **Orders:**
   - market, limit, stop and stop-limit;

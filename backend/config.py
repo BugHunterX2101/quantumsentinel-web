@@ -1,6 +1,7 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 import os
 import secrets
+from decimal import Decimal
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
@@ -85,6 +86,11 @@ OPERATOR_ROLES = frozenset({"admin", "risk_admin"})
 PAPER_INITIAL_CASH = float(os.getenv("PAPER_INITIAL_CASH", "100000"))
 # Per-asset concentration cap as a fraction of account equity.
 PAPER_MAX_POSITION_FRACTION = float(os.getenv("PAPER_MAX_POSITION_FRACTION", "0.05"))
+# What a conversion between two paper balances costs, as a fraction of it. The
+# default is what Interactive Brokers publishes for automatic conversions.
+PAPER_FX_SPREAD = Decimal(os.getenv("PAPER_FX_SPREAD", "0.0003"))
+if not 0 <= PAPER_FX_SPREAD < 1:
+    raise RuntimeError("PAPER_FX_SPREAD must be a fraction from 0 to below 1 (0.0003 is 0.03%)")
 # Resting conditional orders are filled by a background sweeper, never by reads.
 ORDER_SWEEPER_ENABLED = os.getenv("ORDER_SWEEPER_ENABLED", "true").lower() == "true"
 ORDER_SWEEP_INTERVAL_SECONDS = float(os.getenv("ORDER_SWEEP_INTERVAL_SECONDS", "5"))

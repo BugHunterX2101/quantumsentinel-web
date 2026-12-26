@@ -135,7 +135,7 @@ def test_everything_the_pinned_code_uses_is_pinned_or_left_out_on_purpose():
     # The stream's constructors make the list of events that both read, and
     # snapshot_to_dict, with what it calls, runs in Python for both.
     assert {name for _module, name in reached - roots} == {
-        "L2DataError", "generate_synthetic_l2", "validate_events", "compute_microprice_deviation"}
+        "L2DataError", "generate_synthetic_l2", "_keep_side_alive", "validate_events", "compute_microprice_deviation"}
 
 
 @needs_core
@@ -225,7 +225,7 @@ def test_an_edited_reference_turns_the_core_off(fallback, monkeypatch):
 
 
 @needs_core
-@pytest.mark.parametrize("where,name", [(l2_event_replay, "compute_order_book_imbalance"), (PaperExchange, "submit_order")])
+@pytest.mark.parametrize("where,name", [(mm, "compute_order_book_imbalance"), (PaperExchange, "on_market_event")])
 def test_a_replaced_function_turns_the_core_off(fallback, monkeypatch, where, name):
     real, calls = getattr(where, name), []
 

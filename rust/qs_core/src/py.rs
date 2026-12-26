@@ -149,24 +149,14 @@ impl<'py> Classes<'py> {
     }
 }
 
-/// The text of interned ids, as str objects: the feed's own where it gave
-/// one, otherwise made once on demand.
+/// The text of interned ids as str objects, each made once, when the output
+/// first needs it (few of a feed's ids are ever in it).
 #[derive(Default)]
 struct Strs {
     objs: Vec<Option<Py<PyString>>>,
 }
 
 impl Strs {
-    fn keep(&mut self, id: u32, s: &Bound<'_, PyString>) {
-        let i = id as usize;
-        if self.objs.len() <= i {
-            self.objs.resize_with(i + 1, || None);
-        }
-        if self.objs[i].is_none() {
-            self.objs[i] = Some(s.clone().unbind());
-        }
-    }
-
     fn get<'py>(&mut self, py: Python<'py>, ids: &Interner, id: u32) -> Obj<'py> {
         let i = id as usize;
         if self.objs.len() <= i {
@@ -198,7 +188,6 @@ fn marshal_event<'py>(
     c: &Classes<'py>,
     tick: f64,
     ids: &mut Interner,
-    strs: &mut Strs,
     item: &Obj<'py>,
 ) -> PyResult<Option<BookEv>> {
     if item.get_type().as_ptr() != c.event.as_ptr() {
@@ -249,9 +238,7 @@ fn marshal_event<'py>(
         if text.is_empty() {
             None // `event.order_id or ...` treats "" as missing
         } else {
-            let id = ids.intern(text);
-            strs.keep(id, s);
-            Some(id)
+            Some(ids.intern(text))
         }
     };
     Ok(Some(BookEv { ts, kind, side, price, size, id }))
@@ -536,7 +523,7 @@ fn replay<'py>(
     let mut evs = Vec::with_capacity(n);
     for k in 0..n {
         let item = events.get_item(k)?;
-        match marshal_event(py, &c, tick, &mut ids, &mut strs, &item)? {
+        match marshal_event(py, &c, tick, &mut ids, &item)? {
             Some(e) => evs.push(e),
             None => return Ok(None),
         }
@@ -635,7 +622,7 @@ fn run_script<'py>(
         let t = item.cast::<PyTuple>()?;
         let code: u8 = t.get_item(0)?.extract()?;
         let op = match code {
-            0 => match marshal_event(py, &c, tick, &mut ids, &mut strs, &t.get_item(1)?)? {
+            0 => match marshal_event(py, &c, tick, &mut ids, &t.get_item(1)?)? {
                 Some(e) => Op::Event(e),
                 None => return Ok(None),
             },
@@ -662,9 +649,7 @@ fn run_script<'py>(
                 let Ok(s) = s.cast_exact::<PyString>() else {
                     return Ok(None);
                 };
-                let id = ids.intern(s.to_str()?);
-                strs.keep(id, s);
-                Op::Cancel(id)
+                Op::Cancel(ids.intern(s.to_str()?))
             }
             3 => match exact_float(&t.get_item(1)?) {
                 Some(ts) if ts.is_finite() => Op::Advance(ts),

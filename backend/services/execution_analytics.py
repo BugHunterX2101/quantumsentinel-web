@@ -95,9 +95,14 @@ def compute_adverse_selection_summary(
     for r in per_fill_results:
         all_horizons.update(r.get("horizons", {}).keys())
 
+    return _summarise_horizons({
+        h: [r["horizons"][h] for r in per_fill_results if h in r.get("horizons", {})] for h in all_horizons})
+
+
+def _summarise_horizons(selection: dict[str, list[float]]) -> dict:
+    """The summary of each horizon's per-fill adverse selections."""
     summary: dict[str, dict] = {}
-    for h in sorted(all_horizons):
-        vals = [r["horizons"][h] for r in per_fill_results if h in r.get("horizons", {})]
+    for h, vals in sorted(selection.items()):
         if vals:
             mean_as = sum(vals) / len(vals)
             adverse_count = sum(1 for v in vals if v < 0)
@@ -336,20 +341,18 @@ def build_execution_report(exchange, adverse_selection_horizons_s: Sequence[floa
         notional += decision * qty
 
     last_seen = exchange.mid_history[-1][0] if exchange.mid_history else None
-    fill_rows, mids_after = [], {}
-    for i, f in enumerate(fills):
-        key = f"{f.order_id}#{i}"
-        fill_rows.append({"order_id": key, "fill_price": f.fill_price,
-                          "side": f.side.value if f.side else "BUY"})
-        horizon_mids = []
-        for h in adverse_selection_horizons_s:
-            if last_seen is not None and f.timestamp + h <= last_seen:
-                mid = exchange.mid_at(f.timestamp + h)
-                if mid is not None:
-                    label = int(h * 1000) if float(h * 1000).is_integer() else h * 1000
-                    horizon_mids.append((label, mid))
-        mids_after[key] = horizon_mids
-    per_fill = compute_adverse_selection(fill_rows, mids_after)
+    horizons = {f"{int(h * 1000) if float(h * 1000).is_integer() else h * 1000}ms": h
+                for h in adverse_selection_horizons_s}
+    selection: dict[str, list[float]] = {label: [] for label in horizons}
+    seen_at, mids = object(), []
+    for f in fills:
+        if f.timestamp != seen_at:   # the fills of one execution share their time
+            seen_at = f.timestamp
+            mids = [(selection[label], exchange.mid_at(seen_at + h)) for label, h in horizons.items()
+                    if last_seen is not None and seen_at + h <= last_seen]
+        for values, mid in mids:
+            if mid is not None:
+                values.append(round(f.fill_price - mid if f.side == TradeSide.SELL else mid - f.fill_price, 6))
 
     return {
         "execution_metrics": compute_execution_metrics(orders, fills),
@@ -361,7 +364,7 @@ def build_execution_report(exchange, adverse_selection_horizons_s: Sequence[floa
         },
         "adverse_selection": {
             "horizons_seconds": list(adverse_selection_horizons_s),
-            "summary": compute_adverse_selection_summary(per_fill),
+            "summary": _summarise_horizons(selection),
         },
     }
 

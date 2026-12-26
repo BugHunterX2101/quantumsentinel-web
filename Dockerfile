@@ -6,8 +6,9 @@ COPY requirements.txt ./
 COPY cpp ./cpp
 RUN pip install --no-cache-dir "pybind11>=2.12" setuptools wheel \
     && pip wheel --no-build-isolation --no-cache-dir --no-deps --wheel-dir /wheels ./cpp
-COPY rust ./rust
-RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels ./rust/qs_core
+COPY rust/qs_core/Cargo.toml rust/qs_core/Cargo.lock rust/qs_core/pyproject.toml ./qs_core/
+COPY rust/qs_core/src ./qs_core/src
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels ./qs_core
 
 FROM python:3.12-slim
 # Security: install the Debian security updates published since the base

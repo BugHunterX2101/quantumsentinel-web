@@ -10,6 +10,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -129,9 +130,47 @@ fn number(o: &Obj<'_>) -> Option<Num> {
     Some(Num { v: v as f64, int: true })
 }
 
+/// Reads one `__slots__` field of an exact `BookEvent`, as `event.name` would,
+/// without looking the name up again for every event.
+struct Slot<'py> {
+    descr: Obj<'py>,
+    get: ffi::descrgetfunc,
+}
+
+impl<'py> Slot<'py> {
+    fn new(class: &Obj<'py>, name: &str) -> PyResult<Self> {
+        let py = class.py();
+        let descr = class.getattr("__dict__")?.get_item(name)?;
+        let member = py.import("types")?.getattr("MemberDescriptorType")?;
+        if !descr.get_type().is(&member) {
+            return Err(PyValueError::new_err(format!("BookEvent.{name} is not a slot")));
+        }
+        // SAFETY: a type's tp_descr_get slot holds a descrgetfunc or NULL.
+        let get = unsafe {
+            let slot = ffi::PyType_GetSlot(ffi::Py_TYPE(descr.as_ptr()), ffi::Py_tp_descr_get);
+            std::mem::transmute::<*mut std::ffi::c_void, Option<ffi::descrgetfunc>>(slot)
+        };
+        let get = get.ok_or_else(|| PyValueError::new_err("member descriptors have no __get__"))?;
+        Ok(Slot { descr, get })
+    }
+
+    #[inline]
+    fn read(&self, event: &Obj<'py>) -> PyResult<Obj<'py>> {
+        // SAFETY: the interpreter is attached, and `get` is the descriptor's own
+        // __get__, which checks the object's type and returns a new reference or
+        // NULL with an exception set.
+        unsafe {
+            let value = (self.get)(self.descr.as_ptr(), event.as_ptr(), ffi::Py_TYPE(event.as_ptr()).cast());
+            Bound::from_owned_ptr_or_err(event.py(), value)
+        }
+    }
+}
+
 /// The feed's classes and enum members, compared by identity.
 struct Classes<'py> {
     event: Obj<'py>,
+    /// timestamp, event_type, side, price, size, order_id
+    fields: [Slot<'py>; 6],
     kinds: [Obj<'py>; 4],
     sides: [Obj<'py>; 2],
 }
@@ -141,8 +180,11 @@ impl<'py> Classes<'py> {
         if t.len() != 7 {
             return Err(PyValueError::new_err("classes: (BookEvent, ADD, CANCEL, MODIFY, TRADE, BUY, SELL)"));
         }
+        let event = t.get_item(0)?;
+        let field = |name| Slot::new(&event, name);
         Ok(Classes {
-            event: t.get_item(0)?,
+            fields: [field("timestamp")?, field("event_type")?, field("side")?, field("price")?, field("size")?, field("order_id")?],
+            event,
             kinds: [t.get_item(1)?, t.get_item(2)?, t.get_item(3)?, t.get_item(4)?],
             sides: [t.get_item(5)?, t.get_item(6)?],
         })
@@ -184,7 +226,6 @@ fn check_grid(tick: f64, decimals: u32) -> PyResult<()> {
 /// One `BookEvent`, or None when its fields are not exactly what the port
 /// reproduces (the caller then runs the Python reference instead).
 fn marshal_event<'py>(
-    py: Python<'py>,
     c: &Classes<'py>,
     tick: f64,
     ids: &mut Interner,
@@ -193,11 +234,11 @@ fn marshal_event<'py>(
     if item.get_type().as_ptr() != c.event.as_ptr() {
         return Ok(None);
     }
-    let ts = match exact_float(&item.getattr(intern!(py, "timestamp"))?) {
+    let ts = match exact_float(&c.fields[0].read(item)?) {
         Some(v) if v.is_finite() => v,
         _ => return Ok(None),
     };
-    let et = item.getattr(intern!(py, "event_type"))?;
+    let et = c.fields[1].read(item)?;
     let kind = if same(&et, &c.kinds[0]) {
         Kind::Add
     } else if same(&et, &c.kinds[1]) {
@@ -209,7 +250,7 @@ fn marshal_event<'py>(
     } else {
         return Ok(None);
     };
-    let sd = item.getattr(intern!(py, "side"))?;
+    let sd = c.fields[2].read(item)?;
     let side = if same(&sd, &c.sides[0]) {
         Side::Buy
     } else if same(&sd, &c.sides[1]) {
@@ -217,15 +258,15 @@ fn marshal_event<'py>(
     } else {
         return Ok(None);
     };
-    let price = match exact_float(&item.getattr(intern!(py, "price"))?) {
+    let price = match exact_float(&c.fields[3].read(item)?) {
         Some(v) if v.is_finite() && (v / tick).abs() < TICKS_LIMIT => v,
         _ => return Ok(None),
     };
-    let size = match exact_float(&item.getattr(intern!(py, "size"))?) {
+    let size = match exact_float(&c.fields[4].read(item)?) {
         Some(v) if v.is_finite() => v,
         _ => return Ok(None),
     };
-    let oid = item.getattr(intern!(py, "order_id"))?;
+    let oid = c.fields[5].read(item)?;
     let id = if oid.is_none() {
         None
     } else {
@@ -531,7 +572,7 @@ fn replay<'py>(
     let mut evs = Vec::with_capacity(n);
     for k in 0..n {
         let item = events.get_item(k)?;
-        match marshal_event(py, &c, tick, &mut ids, &item)? {
+        match marshal_event(&c, tick, &mut ids, &item)? {
             Some(e) => evs.push(e),
             None => return Ok(None),
         }
@@ -630,7 +671,7 @@ fn run_script<'py>(
         let t = item.cast::<PyTuple>()?;
         let code: u8 = t.get_item(0)?.extract()?;
         let op = match code {
-            0 => match marshal_event(py, &c, tick, &mut ids, &t.get_item(1)?)? {
+            0 => match marshal_event(&c, tick, &mut ids, &t.get_item(1)?)? {
                 Some(e) => Op::Event(e),
                 None => return Ok(None),
             },

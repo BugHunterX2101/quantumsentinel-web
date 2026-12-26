@@ -8,6 +8,7 @@ euros to the dollar. A conversion costs 0.03% on top unless a test says so.
 import csv
 import io
 import threading
+import time
 
 import pytest
 from alembic import command
@@ -126,6 +127,16 @@ class TestTheHomeCurrency:
         entry = db.execute(select(models.PaperEntry).where(models.PaperEntry.reason == "buy")).scalar_one()
         assert "EUR" in db.get(models.FxSheet, entry.sheet_id).rates
 
+    def test_a_resting_dollar_order_saves_it_too(self, db, user, quote, rates):
+        """The sweeper fills it, with no sheet from a request."""
+        change(db, user, home_currency="EUR")
+        quote("AAPL", 100.0)
+        order(db, user, asset="AAPL", order_type="limit", limit_price=90.0)
+        quote("AAPL", 89.0)
+        assert [outcome.status for _, outcome in paper_broker.process_open_orders(db)] == ["FILLED"]
+        entry = db.execute(select(models.PaperEntry).where(models.PaperEntry.reason == "buy")).scalar_one()
+        assert "EUR" in db.get(models.FxSheet, entry.sheet_id).rates
+
 
 class TestSettings:
     def test_only_what_is_given_changes(self, db, user, rates):
@@ -142,6 +153,12 @@ class TestSettings:
     def test_nothing_given_changes_nothing(self, db, user, rates):
         assert change(db, user) == {"home_currency": "USD", "after_sale": "keep", "fx_spread": 0.0003}
         assert audited(db, user, "PAPER_SETTINGS_CHANGED") == [] and rates.taken == 0
+
+    def test_the_same_home_again_needs_no_rate(self, db, user, rates):
+        """A form that sends every setting must not fail while its rate is out."""
+        change(db, user, home_currency="EUR")
+        rates.set(EUR=None)
+        assert change(db, user, home_currency="EUR", after_sale="convert")["after_sale"] == "convert"
 
     def test_the_spread_is_what_a_conversion_costs(self, db, user, quote, rates):
         change(db, user, fx_spread=0)
@@ -291,14 +308,19 @@ class TestConversions:
             assert answer.value.status_code == code and why in answer.value.detail
             assert held(db, user) == {"USD": (START, 0)} and entries(db, user) == [OPENING]
 
-    def test_the_same_request_twice_at_once_converts_once(self, engine, db, user, rates):
+    def test_the_same_request_twice_at_once_converts_once(self, engine, db, user, rates, monkeypatch):
+        """All six find that it was not made yet, and then wait for the rates."""
         paper_broker.get_or_create_balance(db, user.id)
         user_id, sessions, together, answers = user.id, sessionmaker(bind=engine), threading.Barrier(6), []
         db.rollback()
 
+        def fetch():
+            together.wait(30)
+            return rates.now
+        monkeypatch.setattr(fx_rates, "current_sheet", fetch)
+
         def ask():
             with sessions() as s:
-                together.wait(30)
                 answers.append(paper_broker.convert(s, user_id, "convert-0001", "USD", "EUR", 1_000 * MILLION))
         threads = [threading.Thread(target=ask) for _ in range(6)]
         [t.start() for t in threads]
@@ -347,6 +369,37 @@ class TestConversions:
         [t.join() for t in threads]
         assert failed == []
         assert all(reserved == 0 <= cash for cash, reserved in held(db, user).values())
+
+    def test_a_new_home_and_a_fill_at_the_same_new_rates_do_not_deadlock(self, engine, db, user, rates):
+        """Both save the sheet, and one that is being saved elsewhere is
+        waited for: so whoever does it holds the account first, as a fill
+        does."""
+        paper_broker.get_or_create_balance(db, user.id)
+        user_id, sessions, failed = user.id, sessionmaker(bind=engine), []
+        db.rollback()
+
+        def move_home():
+            try:
+                with sessions() as s:
+                    paper_broker.change_terms(s, user_id, {"home_currency": "EUR"})
+            except Exception as exc:
+                failed.append(repr(exc))
+        thread = threading.Thread(target=move_home)
+        with sessions() as fill, engine.connect() as watch:
+            fx_sheets.terms(fill, user_id, lock=True)
+            thread.start()
+            deadline = time.monotonic() + 20
+            while not watch.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                                         " AND application_name = current_setting('application_name')"
+                                         " AND wait_event_type = 'Lock'")).scalar():
+                watch.rollback()
+                assert time.monotonic() < deadline and thread.is_alive()
+                time.sleep(0.02)
+            fx_sheets.record(fill, rates.now)
+            fill.commit()
+        thread.join(30)
+        assert not thread.is_alive() and failed == []
+        assert fx_sheets.terms(db, user_id).home == "EUR"
 
     def test_rates_are_fetched_with_nothing_locked(self, engine, db, user, rates, monkeypatch):
         free = []
@@ -405,7 +458,7 @@ class TestTheRoutes:
             answer = client.post("/api/portfolio/conversions", headers=session(client, user),
                                  json={"from_currency": "USD", "to_currency": "EUR", "amount": 1, **wrong})
             assert (answer.status_code, rates.taken) == (422, 0), wrong
-        for query in ("currency=BRL", "currency=usd", "before=0", "limit=0", "limit=201"):
+        for query in ("currency=BRL", "currency=usd", "before=0", f"before={2**63}", "limit=0", "limit=201"):
             answer = client.get(f"/api/portfolio/statement?{query}", headers=bearer(user))
             assert answer.status_code == 422, query
 
@@ -426,8 +479,11 @@ class TestTheStatement:
         while True:
             page = main.paper_statement_page(currency, before, limit, user, db)
             seen.append(page["entries"])
-            if (before := page["next_before"]) is None:
+            if page["next_before"] is None:
                 return seen
+            # Each page starts further back, or this would never end.
+            assert before is None or page["next_before"] < before
+            before = page["next_before"]
 
     def test_every_movement_with_what_it_left(self, db, user, quote, rates):
         quote("7203.T", 3_000.0, "JPY")

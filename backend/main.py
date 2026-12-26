@@ -1619,7 +1619,8 @@ def convert_paper_cash(req: schemas.ConversionRequest, user: models.User = Depen
 
 
 @app.get("/api/portfolio/statement")
-def paper_statement_page(currency: schemas.CurrencyCode | None = None, before: int | None = Query(None, ge=1),
+def paper_statement_page(currency: schemas.CurrencyCode | None = None,
+                         before: int | None = Query(None, ge=1, le=2**63 - 1),
                          limit: int = Query(50, ge=1, le=200), user: models.User = Depends(get_current_user),
                          db: Session = Depends(get_db)):
     """Every movement of the account's paper cash, newest first. Pass

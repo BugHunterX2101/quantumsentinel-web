@@ -145,10 +145,13 @@ def change_terms(db: Session, user_id: str, changes: Mapping[str, object]) -> Te
     it: from here on the account can always be valued in it (HomeRates)."""
     get_or_create_balance(db, user_id)
     home = changes.get("home_currency", fx_rates.DOLLAR)
-    if home != fx_rates.DOLLAR:
+    if home not in (fx_rates.DOLLAR, fx_sheets.terms(db, user_id).home):
         db.rollback()
         sheet = fx_rates.current_sheet()
         sheet.rate(home)
+        # The account before the sheet, as in a fill: saving a sheet waits
+        # for whoever else is saving the same one.
+        fx_sheets.terms(db, user_id, lock=True)
         fx_sheets.record(db, sheet)
     if changes:
         db.execute(update(_Account).where(_Account.user_id == user_id).values(updated_at=_now(), **changes)

@@ -2158,7 +2158,7 @@ async function loadPortfolio(isPoll) {
   `;
   // The server counts them all in the account's home currency.
   const home = account?.currency || positions[0]?.home_currency || 'USD';
-  const homeText = (v, opts = {}) => Number(v).toLocaleString('en-US', { style: 'currency', currency: home, ...opts });
+  const homeText = (v, opts = {}, currency = home) => Number(v).toLocaleString('en-US', { style: 'currency', currency, ...opts });
   if (account) {
     document.getElementById('m-cash').textContent = homeText(account.cash);
     const bp = document.getElementById('m-buying-power');
@@ -2205,8 +2205,8 @@ async function loadPortfolio(isPoll) {
     const entry    = escapeHtml(priceText(p.avg_entry_price, p.price_unit));
     const uPnl     = Number(p.unrealized_pnl);
     const rPnl     = Number(p.realized_pnl || 0);
-    const uPnlFmt  = homeText(uPnl, { signDisplay: 'always' });
-    const rPnlFmt  = homeText(rPnl, { signDisplay: 'always' });
+    const uPnlFmt  = homeText(uPnl, { signDisplay: 'always' }, p.home_currency);
+    const rPnlFmt  = homeText(rPnl, { signDisplay: 'always' }, p.home_currency);
     const uClass   = uPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
     const rClass   = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
     return `

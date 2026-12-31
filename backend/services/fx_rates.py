@@ -152,6 +152,14 @@ def unit(spelled: str | None) -> Unit:
     return found
 
 
+def currency(code: str) -> str:
+    """``code`` itself, if the paper account can hold it. Raises
+    UnsupportedCurrency for anything else, units such as "ILA" included."""
+    if code not in CURRENCIES:
+        raise UnsupportedCurrency(code)
+    return code
+
+
 def booked_unit(spelled: str | None) -> Unit:
     """The unit an order's or a position's prices are counted in. None is one
     from before units were recorded: booked in dollars at face value,

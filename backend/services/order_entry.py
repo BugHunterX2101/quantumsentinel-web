@@ -76,7 +76,8 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         raise HTTPException(409, f"{stale}. Market orders need a live market; "
                                  "a limit or stop order can rest until it opens.") from stale
 
-    rates = fx_sheets.HomeRates(db)
+    terms = fx_sheets.terms(db, user_id) or fx_sheets.Terms()
+    rates = fx_sheets.HomeRates(db, terms.home)
     positions = portfolio_service.get_positions_with_pnl(db, user_id, rates)
     position = next((p for p in positions if p["asset"] == req.asset), None)
     held = position["quantity"] if position else 0.0
@@ -115,14 +116,16 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         if projected > cap + 1e-6:
             raise HTTPException(
                 400,
-                f"order would take the {req.asset} position to ${projected:,.2f}, above the "
-                f"{PAPER_MAX_POSITION_FRACTION:.0%} per-asset limit (${cap:,.2f} of account equity)",
+                f"order would take the {req.asset} position to "
+                f"{paper_broker.money(paper_broker.to_micros(projected), rates.home)}, above the "
+                f"{PAPER_MAX_POSITION_FRACTION:.0%} per-asset limit "
+                f"({paper_broker.money(paper_broker.to_micros(cap), rates.home)} of account equity)",
             )
         cost = paper_broker.cost_micros(req.quantity, paper_broker.reference_price(
             req.order_type, req.limit_price, req.stop_price, last_price), unit)
         try:
             paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.fund(
-                cost, unit.currency, paper_broker.balances(db, user_id), sheet))
+                cost, unit.currency, paper_broker.balances(db, user_id), sheet, terms))
         except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
             raise _unfunded(exc, cost, unit.currency) from exc
 
@@ -181,7 +184,7 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     if req.side == "buy":
         try:
             trade.holds = paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.try_reserve(
-                db, user_id, cost, unit.currency, sheet))
+                db, user_id, cost, unit.currency, sheet, terms))
         except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
             db.rollback()
             order_security.release_idempotency(db, user_id, idempotency_key)

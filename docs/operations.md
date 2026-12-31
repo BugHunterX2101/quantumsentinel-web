@@ -41,7 +41,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 |---|---|---|
 | `PAPER_INITIAL_CASH` | `100000` | Starting cash of every paper account, in US dollars; clients cannot choose it |
 | `PAPER_MAX_POSITION_FRACTION` | `0.05` | Per-asset cap as a fraction of equity |
-| `PAPER_FX_SPREAD` | `0.0003` | What converting paper cash costs on top of the exchange rate, as a fraction (0.03%) |
+| `PAPER_FX_SPREAD` | `0.0003` | What converting paper cash costs on top of the exchange rate, as a fraction (0.03%), for every account that has not set its own |
 | `ORDER_SWEEPER_ENABLED`, `ORDER_SWEEP_INTERVAL_SECONDS` | `true`, `5` | Background fills of resting orders; reads never fill |
 | `MAX_QUOTE_AGE_SECONDS` | `1200` | An order executes only against a quote whose last trade (exchange timestamp) is at most this old: admits ~15-minute-delayed feeds, excludes a closed market's last close |
 
@@ -87,6 +87,7 @@ PostgreSQL 16+ is the only supported database.
   - `python -m backend.manage verify-paper-ledger` compares the two and exits 1 if a balance differs.
   - Migration `0033` moves the cash out of `paper_accounts`. An API process of an earlier release that is still running then answers trading and account requests with an error until it is replaced; no cash is lost.
   - Migration `0034` records the currency of every trade. Trades from before it were booked in US dollars whatever their price was counted in, and stay so: those shares are valued and sold at that number. A resting buy among them is turned down once its asset is quoted in another currency. An API process of an earlier release that is still running can then place no order, fill none and cancel no resting buy until it is replaced; no cash moves. The migration can be undone until an account has used another currency.
+  - Migration `0035` adds each account's settings and conversions made by hand. An API process of an earlier release that is still running goes on working, but values accounts and converts as if nothing had been set. The migration can be undone until an account has settings of its own or has made a conversion.
 - **Audit chain.**
   - `GET /api/security/audit-chain` checks only links added since that process last verified: under 1 s at 1M links on the laptop below.
   - A process's first check, and any check after a failure, verifies every link.

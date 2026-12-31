@@ -89,6 +89,9 @@ class TestMigrations:
             for table, columns in (("trades", ("currency", "price_unit", "holds")), ("positions", ("currency", "price_unit"))):
                 for column in columns:
                     conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+            # Revision 0035 gave accounts settings.
+            conn.execute(text("ALTER TABLE paper_accounts DROP COLUMN home_currency, DROP COLUMN after_sale,"
+                              " DROP COLUMN fx_spread"))
             conn.execute(text("ALTER TABLE paper_accounts ADD COLUMN cash_micros BIGINT NOT NULL,"
                               " ADD COLUMN reserved_micros BIGINT NOT NULL"))
             conn.execute(text("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'old@example.com', 'h')"))
@@ -201,7 +204,9 @@ def _legacy_sqlite_database(path, orphan_trade=False):
             for name, side, kind in (("t2", "buy", "limit"), ("t3", "buy", "market"), ("t4", "sell", "limit"))])
         conn.execute(models.Position.__table__.insert(), [{
             "id": "p1", "user_id": "u1", "asset": "7203.T", "quantity": 2, "avg_entry_price": 3000}])
-        # Those releases kept the paper cash in the account's own row.
+        # Those releases kept the paper cash in the account's own row, and had no settings.
+        for column in ("home_currency", "after_sale", "fx_spread"):
+            conn.execute(text(f"ALTER TABLE paper_accounts DROP COLUMN {column}"))
         for column, amount in (("cash_micros", 99_848_125_000), ("reserved_micros", 250_000)):
             conn.execute(text(f"ALTER TABLE paper_accounts ADD COLUMN {column} BIGINT NOT NULL DEFAULT {amount}"))
         conn.execute(text("INSERT INTO paper_accounts (user_id) VALUES ('u1')"))

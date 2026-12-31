@@ -8,7 +8,7 @@ from sqlalchemy import select
 from .. import models
 from ..config import PAPER_INITIAL_CASH
 from . import fx_rates, trading_service
-from .fx_sheets import HomeRates
+from .fx_sheets import HomeRates, home_rates
 
 # ---------------------------------------------------------------------------
 # SPY benchmark history cache
@@ -131,7 +131,7 @@ def get_positions_with_pnl(db: Session, user_id: str, rates: HomeRates | None = 
     currency itself gained or lost is not in them. ``home_per_price`` is what
     one unit of the price is worth there.
     """
-    rates = rates or HomeRates(db)
+    rates = rates or home_rates(db, user_id)
     # Columns, not Position objects: taking an exchange rate ends the
     # transaction, and each object would then be read again on its own.
     positions = db.execute(
@@ -156,6 +156,7 @@ def get_positions_with_pnl(db: Session, user_id: str, rates: HomeRates | None = 
             "quantity": quantity,
             "currency": p.currency,
             "price_unit": p.price_unit,
+            "home_currency": rates.home,
             "home_per_price": home_per_price,
             "avg_entry_price": avg_entry,
             "current_price": current_price,
@@ -176,14 +177,16 @@ def equity_curve_from_trades(
     Every amount is converted at today's exchange rate, so the curve shows
     what the trades gained, not what the currencies did or what conversions
     cost: once an account has converted money, its last point is not the
-    account's equity.
+    account's equity. ``starting_capital`` is in dollars, which is what an
+    account opens with.
 
     FIX: Batch-fetches live prices for each unique asset ONCE before the
     trade loop instead of calling get_last_price() inside the loop.
     The old approach caused O(N_trades × N_assets) yfinance calls per
     risk_metrics request.
     """
-    rates = rates or HomeRates(db)
+    rates = rates or home_rates(db, user_id)
+    starting_capital *= float(rates.worth(fx_rates.DOLLAR))
     trades = db.execute(
         select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price,
                models.Trade.currency, models.Trade.price_unit).where(
@@ -252,7 +255,7 @@ def risk_metrics(db: Session, user_id: str, rates: HomeRates | None = None) -> d
     """
     import numpy as np
 
-    rates = rates or HomeRates(db)
+    rates = rates or home_rates(db, user_id)
     trades = db.execute(
         select(models.Trade.asset, models.Trade.side, models.Trade.quantity, models.Trade.filled_price,
                models.Trade.currency, models.Trade.price_unit).where(
@@ -280,6 +283,7 @@ def risk_metrics(db: Session, user_id: str, rates: HomeRates | None = None) -> d
 
     wins, closed = closed_trade_results()
     empty_metrics = {
+        "home_currency": rates.home,
         "sharpe_ratio": 0.0, "sortino_ratio": 0.0, "calmar_ratio": 0.0,
         "omega_ratio": 0.0, "max_drawdown": 0.0,
         "win_rate": round(wins / closed, 3) if closed else 0.0,
@@ -384,6 +388,7 @@ def risk_metrics(db: Session, user_id: str, rates: HomeRates | None = None) -> d
         pass  # Benchmark data unavailable — metrics default to 0
 
     return {
+        "home_currency": rates.home,
         "sharpe_ratio": round(sharpe, 3),
         "sortino_ratio": round(sortino, 3),
         "calmar_ratio": round(calmar, 3),

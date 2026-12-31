@@ -1,13 +1,14 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
-"""QuantumSentinel — which paper balances pay for a buy (R7-B2-4).
+"""QuantumSentinel — which paper balances pay for a buy, and what a
+conversion between two of them brings in (R7-B2-4, R7-B2-5).
 
 A buy is paid in the currency its price is in. It takes that balance first
 and converts only what is missing: from the home currency, then from the
 other balances, the most valuable first (design review, section 3.6.1).
 
-``plan`` is arithmetic alone: whole millionths in and out, and nothing read
-or written. Its rounding never favours the account: a conversion gives no
-more than the rate pays for, and takes at least that.
+``plan`` and ``proceeds`` are arithmetic alone: whole millionths in and out,
+and nothing read or written. Their rounding never favours the account: a
+conversion gives no more than the rate pays for, and takes at least that.
 """
 from __future__ import annotations
 
@@ -42,6 +43,17 @@ class Funding:
     converted: int
 
 
+def proceeds(amount: int, source: str, target: str, sheet: Sheet, spread: Decimal) -> int:
+    """What ``amount`` millionths of ``source`` buy in millionths of
+    ``target``, at ``plan``'s price. Raises RateUnavailable."""
+    return math.floor(amount / _price(source, target, sheet, spread))
+
+
+def _price(source: str, target: str, sheet: Sheet, spread: Decimal) -> Fraction:
+    """What one unit of ``target`` costs in ``source``, spread included."""
+    return Fraction(sheet.rate(source).per_dollar) / Fraction(sheet.rate(target).per_dollar) * (1 + Fraction(spread))
+
+
 def plan(cost: int, currency: str, free: Mapping[str, int], sheet: Sheet | None,
          spread: Decimal, home: str) -> Funding:
     """How ``free`` (spendable millionths by currency) pays ``cost``
@@ -60,12 +72,12 @@ def plan(cost: int, currency: str, free: Mapping[str, int], sheet: Sheet | None,
         raise InsufficientCash(own)
     if sheet is None:
         raise SheetNeeded
-    into = Fraction(sheet.rate(currency).per_dollar)
+    sheet.rate(currency)      # without one, nothing can be converted into it
     price: dict[str, Fraction] = {}      # of one unit of ``currency``, spread included
     unpriced = None
     for c in others:
         try:
-            price[c] = Fraction(sheet.rate(c).per_dollar) / into * (1 + Fraction(spread))
+            price[c] = _price(c, currency, sheet, spread)
         except RateUnavailable as exc:
             unpriced = exc
     missing = cost - own

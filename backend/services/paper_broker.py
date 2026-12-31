@@ -13,13 +13,15 @@ While it is open it holds an amount in each balance that would pay, at the
 rates of its placement (``trades.holds``); the conversion itself happens at
 the fill, at the rates of that moment.
 
-Cash moves only in fill_order, which writes the movement to the append-only
-ledger (models.PaperEntry) in the same transaction, so the entries of a
-balance always add up to its cash (ledger_mismatches). A fill locks the
-trade, then the account row, then the balances. The account row serialises
-one user's fills, so concurrent sells can never be credited for the same
-shares. Whoever locks balances takes them in the order of their currencies.
-Exchange rates are read before a transaction, never while it holds a lock.
+Cash moves only in fill_order and convert, which write the movement to the
+append-only ledger (models.PaperEntry) in the same transaction, so the
+entries of a balance always add up to its cash (ledger_mismatches). A fill
+locks the trade, then the account row, then the balances; a conversion the
+last two. The account row serialises one user's fills, so concurrent sells
+can never be credited for the same shares, and holds the settings they go by
+(fx_sheets.Terms). Whoever locks balances takes them in the order of their
+currencies. Exchange rates are read before a transaction, never while it
+holds a lock.
 
 Order lifecycle (all transitions are compare-and-set on ``trades.status``)::
 
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable, TypeVar
@@ -39,14 +42,16 @@ from sqlalchemy import Float, and_, case, func, insert, literal, not_, null, or_
 from sqlalchemy.orm import Session
 
 from .. import models
-from ..config import PAPER_FX_SPREAD, PAPER_INITIAL_CASH
+from ..config import PAPER_INITIAL_CASH
 from . import fx_rates, fx_sheets, paper_funding, portfolio_service, trading_service
-from .fx_sheets import HOME
+from .fx_sheets import Terms
 
 log = logging.getLogger(__name__)
 
 MICROS = Decimal(1_000_000)
 OPEN_STATUSES = ("PENDING", "ACCEPTED")
+# What every account opens with, whatever its home currency becomes.
+OPENING_CURRENCY = fx_rates.DOLLAR
 _Account = models.PaperAccount
 _Balance = models.PaperBalance
 _Entry = models.PaperEntry
@@ -106,13 +111,13 @@ _OPEN_ACCOUNT = text("""
 
 
 def get_or_create_balance(db: Session, user_id: str) -> models.PaperBalance:
-    """Return the user's HOME balance, opening the account on first use.
+    """Return the user's dollar balance, opening the account on first use.
 
     Users who traded before accounts were stored get what their filled
     trades left of the starting cash, so their balance is continuous with
     history. Those trades were all booked in dollars.
     """
-    balance = db.get(_Balance, (user_id, HOME))
+    balance = db.get(_Balance, (user_id, OPENING_CURRENCY))
     if balance is not None:
         return balance
     trades = db.execute(select(_Trade).where(_Trade.user_id == user_id)).scalars().all()
@@ -123,12 +128,36 @@ def get_or_create_balance(db: Session, user_id: str) -> models.PaperBalance:
             amount = cost_micros(t.quantity, t.filled_price, fx_rates.booked_unit(t.price_unit))
             cash += amount if t.side == "sell" else -amount
         elif t.status in OPEN_STATUSES:
-            reserved += (t.holds or {}).get(HOME, 0)
+            reserved += (t.holds or {}).get(OPENING_CURRENCY, 0)
     cash = max(0, cash)
-    db.execute(_OPEN_ACCOUNT, {"user_id": user_id, "currency": HOME, "cash": cash,
+    db.execute(_OPEN_ACCOUNT, {"user_id": user_id, "currency": OPENING_CURRENCY, "cash": cash,
                                "reserved": min(reserved, cash), "now": _now()})
     db.commit()
-    return db.get(_Balance, (user_id, HOME))
+    return db.get(_Balance, (user_id, OPENING_CURRENCY))
+
+
+def change_terms(db: Session, user_id: str, changes: Mapping[str, object]) -> Terms:
+    """Change the account's settings (columns of models.PaperAccount) that
+    ``changes`` names and return all of them. No money moves: a balance, and
+    what an open order holds, stay what they are.
+
+    A new home currency needs a usable rate now (RateUnavailable), and saves
+    it: from here on the account can always be valued in it (HomeRates)."""
+    get_or_create_balance(db, user_id)
+    home = changes.get("home_currency", fx_rates.DOLLAR)
+    if home not in (fx_rates.DOLLAR, fx_sheets.terms(db, user_id).home):
+        db.rollback()
+        sheet = fx_rates.current_sheet()
+        sheet.rate(home)
+        # The account before the sheet, as in a fill: saving a sheet waits
+        # for whoever else is saving the same one.
+        fx_sheets.terms(db, user_id, lock=True)
+        fx_sheets.record(db, sheet)
+    if changes:
+        db.execute(update(_Account).where(_Account.user_id == user_id).values(updated_at=_now(), **changes)
+                   .execution_options(synchronize_session=False))
+    db.commit()
+    return fx_sheets.terms(db, user_id)
 
 
 def balances(db: Session, user_id: str) -> dict[str, tuple[int, int]]:
@@ -149,12 +178,12 @@ def _balances(db: Session, query) -> dict[str, tuple[int, int]]:
     return {currency: (int(cash), int(reserved)) for currency, cash, reserved in db.execute(query)}
 
 
-def fund(cost: int, currency: str, held: dict[str, tuple[int, int]],
-         sheet: fx_rates.Sheet | None) -> paper_funding.Funding:
+def fund(cost: int, currency: str, held: dict[str, tuple[int, int]], sheet: fx_rates.Sheet | None,
+         terms: Terms) -> paper_funding.Funding:
     """How the unreserved part of ``held`` pays ``cost``. Raises as
     paper_funding.plan does."""
     free = {c: cash - reserved for c, (cash, reserved) in held.items()}
-    return paper_funding.plan(cost, currency, free, sheet, PAPER_FX_SPREAD, HOME)
+    return paper_funding.plan(cost, currency, free, sheet, terms.spread, terms.home)
 
 
 _T = TypeVar("_T")
@@ -172,7 +201,7 @@ def with_rates(db: Session, sheet: fx_rates.Sheet | None, attempt: Callable[[fx_
 
 
 def try_reserve(db: Session, user_id: str, cost: int, currency: str,
-                sheet: fx_rates.Sheet | None = None) -> dict[str, int]:
+                sheet: fx_rates.Sheet | None = None, terms: Terms = Terms()) -> dict[str, int]:
     """Move what pays for a new buy from available to reserved cash and
     return it, per balance: the order's ``holds``.
 
@@ -180,7 +209,7 @@ def try_reserve(db: Session, user_id: str, cost: int, currency: str,
     a failed insert rolls the reservation back with it. Raises as
     paper_funding.plan does, with nothing reserved.
     """
-    holds = dict(fund(cost, currency, _locked_balances(db, user_id), sheet).takes)
+    holds = dict(fund(cost, currency, _locked_balances(db, user_id), sheet, terms).takes)
     for c, amount in holds.items():
         db.execute(_update_balance(user_id, c).values(reserved_micros=_Balance.reserved_micros + amount))
     return holds
@@ -276,13 +305,16 @@ def fill_order(db: Session, trade: models.Trade, fill_price: float,
     proceeds would mint cash from a phantom position.
 
     A buy that needs a conversion no usable rate exists for is WAITING:
-    nothing changed, and the order is still open.
+    nothing changed, and the order is still open. A sale never waits for one:
+    if what it brings in was to be converted, it is kept, and ``reason`` says
+    so.
 
-    ``sheet`` is the rates to convert at. Without one, a sheet is taken for
-    an order in another currency than HOME, and for one in HOME only if it
-    needs a conversion.
+    ``sheet`` is the rates to convert at. Without one, a sheet is taken when
+    the order or the account's home is in another currency than dollars, and
+    otherwise only if the order needs a conversion.
     """
-    if sheet is None and trade.currency != HOME:
+    if sheet is None and (trade.currency != fx_rates.DOLLAR
+                          or (fx_sheets.terms(db, trade.user_id) or Terms()).home != fx_rates.DOLLAR):
         db.rollback()
         sheet = fx_rates.current_sheet()
     try:
@@ -310,21 +342,18 @@ def _fill(db: Session, trade: models.Trade, fill_price: float, sheet: fx_rates.S
         return FillOutcome("NOT_OPEN")
     # Serialises this user's fills across every process: the holding check and
     # the positions rebuild below each see every fill before this one.
-    if db.execute(select(_Account.user_id).where(_Account.user_id == user_id)
-                  .with_for_update()).first() is None:
+    terms = fx_sheets.terms(db, user_id, lock=True)
+    if terms is None:
         raise _NoAccount
     held = _locked_balances(db, user_id)
-    if currency not in held:
-        db.execute(insert(_Balance).values(user_id=user_id, currency=currency, cash_micros=0, reserved_micros=0,
-                                           updated_at=_now()))
-        held[currency] = (0, 0)
+    reason = None
 
     # (currency, amount, reason) of every ledger entry.
     entries: list[tuple[str, int, str]] = []
     if trade.side == "buy":
         # Every balance less what other orders hold in it.
         funding = fund(cost, currency, {c: (cash, max(0, reserved - holds.get(c, 0)))
-                                        for c, (cash, reserved) in held.items()}, sheet)
+                                        for c, (cash, reserved) in held.items()}, sheet, terms)
         if funding.converted:
             entries = [(c, -amount, "convert") for c, amount in funding.takes.items() if c != currency]
             entries.append((currency, funding.converted, "convert"))
@@ -338,22 +367,127 @@ def _fill(db: Session, trade: models.Trade, fill_price: float, sheet: fx_rates.S
             close_order(db, trade, "REJECTED")
             return FillOutcome("REJECTED", "sell quantity exceeds the current position")
         entries.append((currency, cost, "sell"))
-    moved: dict[str, int] = {}
-    for c, amount, _reason in entries:
-        moved[c] = moved.get(c, 0) + amount
-    _settle(db, user_id, moved, holds)
-    # The rates behind a conversion, and behind any trade in another currency,
-    # whose profit is later split into price and currency.
-    sheet_id = None
-    if len(entries) > 1 or (currency != HOME and sheet is not None and currency in sheet.rates):
-        sheet_id = fx_sheets.record(db, sheet)
-    db.execute(insert(_Entry.__table__), [
-        {"user_id": user_id, "currency": c, "amount_micros": amount, "reason": reason, "trade_id": trade.id,
-         "sheet_id": sheet_id, "created_at": _now()} for c, amount, reason in entries])
+        if terms.after_sale == "convert" and currency != terms.home:
+            if sheet is None:
+                raise paper_funding.SheetNeeded
+            try:
+                bought = paper_funding.proceeds(cost, currency, terms.home, sheet, terms.spread)
+            except fx_rates.RateUnavailable as exc:
+                bought, reason = 0, f"{exc}; the {currency} from this sale was not converted"
+            if bought:          # a sale of next to nothing brings in less than a conversion can
+                entries += [(currency, -cost, "convert"), (terms.home, bought, "convert")]
+    # The rates behind a conversion, and behind any trade that is not in
+    # dollars or whose account does not count in them: its profit is later
+    # split into price and currency.
+    foreign = {currency, terms.home} - {fx_rates.DOLLAR}
+    book_sheet = len(entries) > 1 or (sheet is not None and not foreign.isdisjoint(sheet.rates))
+    _book(db, user_id, held, entries, holds, sheet if book_sheet else None, trade_id=trade.id)
     portfolio_service.rebuild_positions(db, user_id)
     db.commit()
     db.refresh(trade)
-    return FillOutcome("FILLED")
+    return FillOutcome("FILLED", reason)
+
+
+def _book(db: Session, user_id: str, held: Mapping[str, object], entries: list[tuple[str, int, str]],
+          holds: dict[str, int], sheet: fx_rates.Sheet | None, **of) -> None:
+    """Write ledger ``entries`` (currency, amount, reason), move the balances
+    by them and release ``holds``. ``held`` is the balances there are, locked;
+    ``of`` the trade or the conversion the entries belong to."""
+    moved: dict[str, int] = {}
+    for c, amount, _reason in entries:
+        moved[c] = moved.get(c, 0) + amount
+    for c in sorted(moved.keys() - held.keys()):
+        db.execute(insert(_Balance).values(user_id=user_id, currency=c, cash_micros=0, reserved_micros=0,
+                                           updated_at=_now()))
+    _settle(db, user_id, moved, holds)
+    sheet_id = None if sheet is None else fx_sheets.record(db, sheet)
+    db.execute(insert(_Entry.__table__), [
+        {"user_id": user_id, "currency": c, "amount_micros": amount, "reason": reason, "sheet_id": sheet_id,
+         "created_at": _now(), **of} for c, amount, reason in entries])
+
+
+# ---------------------------------------------------------------------------
+# Conversions by hand
+# ---------------------------------------------------------------------------
+
+class ConversionRefused(Exception):
+    """Nothing moved. ``conflict``: the conversion id was used for another
+    conversion."""
+
+    def __init__(self, message: str, conflict: bool = False):
+        self.conflict = conflict
+        super().__init__(message)
+
+
+def convert(db: Session, user_id: str, conversion_id: str, source: str, target: str, amount: int) -> tuple[dict, bool]:
+    """Convert ``amount`` millionths of ``source`` that no open order holds
+    into ``target``, at the current rates and the account's spread. Returns
+    the conversion, and whether this call made it: a request repeated under
+    the same ``conversion_id`` gets the one that was made.
+
+    Raises ConversionRefused or fx_rates.RateUnavailable, with nothing moved.
+    """
+    asked = (source, target, amount)
+    made = _conversion(db, user_id, conversion_id, asked)
+    if made is not None:
+        return made, False
+    get_or_create_balance(db, user_id)
+    db.rollback()
+    sheet = fx_rates.current_sheet()
+    terms = fx_sheets.terms(db, user_id, lock=True)
+    # The same request may have come twice at once: the account's lock lets
+    # one of them through at a time.
+    made = _conversion(db, user_id, conversion_id, asked)
+    if made is not None:
+        db.rollback()
+        return made, False
+    try:
+        held = _locked_balances(db, user_id)
+        cash, reserved = held.get(source, (0, 0))
+        if amount > cash - reserved:
+            raise ConversionRefused(f"insufficient available cash: {money(amount, source)} asked for, "
+                                    f"{money(cash - reserved, source)} available")
+        bought = paper_funding.proceeds(amount, source, target, sheet, terms.spread)
+        if not bought:
+            raise ConversionRefused(f"{source} {from_micros(amount):f} is too little to convert into {target}")
+        _book(db, user_id, held, [(source, -amount, "convert"), (target, bought, "convert")], {}, sheet,
+              conversion_id=conversion_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return _conversion(db, user_id, conversion_id, asked), True
+
+
+def _conversion(db: Session, user_id: str, conversion_id: str, asked: tuple[str, str, int]) -> dict | None:
+    """The conversion made under ``conversion_id``, from its two entries.
+    Raises ConversionRefused if it is not the one ``asked`` for."""
+    sides = db.execute(
+        select(_Entry.currency, _Entry.amount_micros, _Entry.created_at, models.FxSheet.rates)
+        .join(models.FxSheet, models.FxSheet.id == _Entry.sheet_id)
+        .where(_Entry.user_id == user_id, _Entry.conversion_id == conversion_id).order_by(_Entry.amount_micros)
+    ).all()
+    if not sides:
+        return None
+    gave, got = sides
+    if asked != (gave.currency, got.currency, -gave.amount_micros):
+        raise ConversionRefused("Idempotency-Key was already used with different payload", conflict=True)
+    rates = {c: gave.rates[c] for c in (gave.currency, got.currency)}
+    rate = Decimal(rates[got.currency]["per_dollar"]) / Decimal(rates[gave.currency]["per_dollar"])
+    return {
+        "conversion_id": conversion_id,
+        "from_currency": gave.currency, "amount": from_micros(-gave.amount_micros),
+        "to_currency": got.currency, "received": from_micros(got.amount_micros),
+        # What one unit of from_currency was worth before the spread, and when
+        # the older of the two rates behind it was quoted.
+        "rate": float(rate),
+        "rate_at": epoch(min(r["at"] for r in rates.values())),
+        "converted_at": gave.created_at.isoformat(),
+    }
+
+
+def epoch(seconds: float) -> str:
+    return dt.datetime.fromtimestamp(seconds, dt.timezone.utc).isoformat()
 
 
 def held_quantity(db: Session, user_id: str, asset: str, currency: str,
@@ -377,7 +511,7 @@ def held_quantity(db: Session, user_id: str, asset: str, currency: str,
 # ---------------------------------------------------------------------------
 
 def open_order_exposure(db: Session, user_id: str, rates: fx_sheets.HomeRates) -> tuple[dict[str, float], dict[str, float]]:
-    """Per-asset (cash held for buys, in HOME; pending sell quantity)."""
+    """Per-asset (cash held for buys, in the home currency; pending sell quantity)."""
     rows = db.execute(
         select(_Trade.asset, _Trade.side, _Trade.quantity, _Trade.holds)
         .where(_Trade.user_id == user_id, _Trade.status.in_(OPEN_STATUSES))
@@ -395,22 +529,26 @@ def open_order_exposure(db: Session, user_id: str, rates: fx_sheets.HomeRates) -
 
 
 def _in_home(amounts: dict[str, int], rates: fx_sheets.HomeRates) -> int:
-    """Millionths per currency, together, in millionths of HOME."""
-    return sum(amount if c == HOME else to_micros(Decimal(amount) / MICROS * rates.worth(c))
+    """Millionths per currency, together, in millionths of the home currency."""
+    return sum(amount if c == rates.home else to_micros(Decimal(amount) / MICROS * rates.worth(c))
                for c, amount in amounts.items() if amount)
 
 
 def account_snapshot(db: Session, user_id: str, positions: list[dict],
                      rates: fx_sheets.HomeRates | None = None) -> dict:
-    """Cash, buying power and exposure computed from current positions, in
-    HOME, and the cash in each currency.
+    """Cash, buying power and exposure computed from current positions, in the
+    account's home currency, the cash in each currency, and the settings.
 
     Exposure is measured on what is held now (quantity x mark), so a closed
     round trip contributes nothing — unlike summing historical trade notional.
     ``positions`` come from get_positions_with_pnl, given the same ``rates``.
+    ``initial_cash`` is the dollars the account opened with at today's rate,
+    so ``total_pnl`` counts what they gained or lost in the home currency
+    since as neither.
     """
-    rates = rates or fx_sheets.HomeRates(db)
+    rates = rates or fx_sheets.home_rates(db, user_id)
     get_or_create_balance(db, user_id)
+    initial_cash = PAPER_INITIAL_CASH * float(rates.worth(OPENING_CURRENCY))
     held = balances(db, user_id)
     cash = _in_home({c: total for c, (total, _) in held.items()}, rates)
     reserved = _in_home({c: part for c, (_, part) in held.items()}, rates)
@@ -419,18 +557,21 @@ def account_snapshot(db: Session, user_id: str, positions: list[dict],
     long_exposure = sum(v for v in values if v > 0)
     short_exposure = -sum(v for v in values if v < 0)
     equity = from_micros(cash) + sum(values)
+    terms = fx_sheets.terms(db, user_id)
     return {
-        "currency": HOME,
-        "initial_cash": PAPER_INITIAL_CASH,
+        "currency": rates.home,
+        "after_sale": terms.after_sale,
+        "fx_spread": float(terms.spread),
+        "initial_cash": initial_cash,
         "cash": from_micros(cash),
         "reserved_cash": from_micros(reserved),
         "available_cash": from_micros(cash - reserved),
         "balances": [{"currency": c, "cash": from_micros(total), "reserved_cash": from_micros(part),
                       "available_cash": from_micros(total - part), "value": from_micros(_in_home({c: total}, rates))}
-                     for c, (total, part) in sorted(held.items(), key=lambda b: (b[0] != HOME, b[0]))],
+                     for c, (total, part) in sorted(held.items(), key=lambda b: (b[0] != rates.home, b[0]))],
         "positions_value": round(sum(values), 6),
         "equity": round(equity, 6),
-        "total_pnl": round(equity - PAPER_INITIAL_CASH, 6),
+        "total_pnl": round(equity - initial_cash, 6),
         "gross_exposure": round(long_exposure + short_exposure, 6),
         "net_exposure": round(long_exposure - short_exposure, 6),
         "long_exposure": round(long_exposure, 6),

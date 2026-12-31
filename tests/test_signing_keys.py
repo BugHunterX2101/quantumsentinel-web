@@ -9,6 +9,7 @@ import json
 import pathlib
 import secrets
 import threading
+import time
 import uuid
 
 import pytest
@@ -255,17 +256,28 @@ def test_two_devices_sign_and_ten_is_the_most(sessions, production):
     assert first.enroll().status_code == second.enroll(label="Laptop").status_code == 201
     assert first.place().status_code == second.place().status_code == 201
     with sessions() as db:
-        for _ in range(7):
-            db.add(models.KeyPair(user_id=first.user_id, algorithm="ML-DSA-65", public_key="x", label="x",
-                                  fingerprint=secrets.token_hex(32)))
+        add = lambda: db.add(models.KeyPair(user_id=first.user_id, algorithm="ML-DSA-65", public_key="x", label="x",
+                                            fingerprint=secrets.token_hex(32)))
+        [add() for _ in range(7)]
         db.commit()
-    # Two at once for the one place left.
-    third, fourth = Device(register=False), Device(register=False)
-    answers = []
-    threads = [threading.Thread(target=lambda d=d: answers.append(d.enroll().status_code)) for d in (third, fourth)]
-    [t.start() for t in threads]
-    [t.join() for t in threads]
-    assert sorted(answers) == [201, 409]
+        late, answers = Device(register=False), []
+        # Another enrolment, not finished yet, takes the one place left.
+        db.execute(sa.select(models.User.id).where(models.User.id == first.user_id).with_for_update())
+        add()
+        db.flush()
+        thread = threading.Thread(target=lambda: answers.append(late.enroll().status_code))
+        thread.start()
+        waiting = sa.text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                          " AND wait_event_type = 'Lock'")
+        with sessions() as other:
+            for _ in range(200):
+                if other.execute(waiting).scalar_one() or answers:
+                    break
+                other.rollback()
+                time.sleep(0.05)
+        db.commit()
+        thread.join()
+    assert answers == [409]
     refused = Device(register=False).enroll()
     assert (refused.status_code, refused.json()["detail"]) == (409, "10 signing keys are active; revoke one first")
     first.http.delete(f"/api/security/signing-keys/{second.key_id}")

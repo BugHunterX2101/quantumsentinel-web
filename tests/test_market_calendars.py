@@ -117,9 +117,23 @@ def test_india_2026_holiday_list_including_the_one_off_closure():
     assert india.status(D(2026, 12, 31)) is Status.SESSION
 
 
+def test_india_2027_holiday_list():
+    """The ten weekday holidays of NSE's circular CMTR78111 (2026-12-22), and
+    no other weekday, up to the horizon of 2027-12-15."""
+    india = cal("INDIA")
+    weekdays = [day for day in (D(2027, 1, 1) + dt.timedelta(days=n) for n in range(349)) if day.weekday() < 5]
+    assert weekdays[-1] == D(2027, 12, 15)
+    assert [day for day in weekdays if india.status(day) is not Status.SESSION] == [
+        D(2027, 1, 26), D(2027, 3, 10), D(2027, 3, 22), D(2027, 3, 26), D(2027, 4, 14), D(2027, 4, 15), D(2027, 4, 19),
+        D(2027, 5, 17), D(2027, 6, 16), D(2027, 10, 29)]
+    assert {india.status(D(2027, 1, 26)), india.status(D(2027, 10, 29))} == {Status.CLOSED}
+    # A session of 2026 whose fill falls in 2027 has its window.
+    assert india.run_window(D(2026, 12, 31)) == (utc(2026, 12, 31, 18, 30), utc(2027, 1, 1, 10, 0))
+
+
 def xbom_end() -> dt.date:
-    """The last date XBOM records holidays for. exchange_calendars 4.13.4
-    ends it at 2026-12-31; a later release that records NSE's next list
+    """The last date XBOM records holidays for. exchange_calendars 4.13.5
+    ends it at 2027-12-31; a later release that records NSE's next list
     moves it, so the India tests are relative to it."""
     high = mc._bounds("XBOM")[1]
     assert high is not None and high.month == 12 and high.day == 31

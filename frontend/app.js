@@ -28,6 +28,7 @@ const state = {
   })(),
   _lastEtag: null,         // ETag from last /api/signals/latest response
   _sessionExpireAt: 0,     // epoch ms when current access token expires
+  clockBehindMs: 0,        // the server's clock minus this computer's
 };
 
 
@@ -118,6 +119,10 @@ function api(path, opts = {}, opts2 = {}) {
     // Store ETag for next request
     const etag = r.headers.get('ETag');
     if (etag) state._lastEtag = etag;
+    // How far this computer's clock is behind the server's. An answer from the
+    // browser's cache has an old date, so only one that cannot be counts.
+    const date = Date.parse(r.headers.get('Date') || '');
+    if (opts.cache === 'no-store' && Number.isFinite(date)) state.clockBehindMs = date - Date.now();
     const body = await r.json().catch(() => ({}));
     if (r.status === 401) {
       // A 401 from login/register means the credentials were rejected, not
@@ -128,7 +133,7 @@ function api(path, opts = {}, opts2 = {}) {
         throw new Error(body.detail || 'Invalid credentials');
       }
       handleTokenExpiry();
-      throw new Error('Session expired. Please log in again.');
+      throw Object.assign(new Error('Session expired. Please log in again.'), { status: 401 });
     }
     if (!r.ok) {
       const err = new Error(detailMessage(body.detail) || r.statusText);
@@ -715,7 +720,7 @@ function switchView(view) {
   // Beginner banner
   const banners = {
     dashboard: 'Tip: BUY signals with higher confidence bars indicate stronger multi-asset agreement. Use keys 1–9 to navigate.',
-    trading: 'Tip: every order is cryptographically signed with ML-DSA-65 before submission and settles as a paper (simulated) trade.',
+    trading: 'Tip: orders settle as paper (simulated) trades. Create a signing key in the Security tab and this browser signs each of yours.',
     portfolio: 'Tip: Sharpe ratio > 1 is generally considered good risk-adjusted performance. Max drawdown shows worst peak-to-trough loss.',
     strategies: 'Tip: validate a strategy on historical data first. A positive backtest is not a prediction of future returns.',
     research: 'Tip: use walk-forward validation to detect overfitting. The Deflated Sharpe Ratio accounts for the number of strategies you tested.',
@@ -2094,6 +2099,40 @@ document.getElementById('order-preview-btn').addEventListener('click', async (e)
 // button-disabled timing nuance; the Idempotency-Key header makes retries of
 // the exact same attempt return the original cached result server-side.
 let _orderSubmitInFlight = false;
+
+// What is sent for `order`: signed, if this browser has a key of the user's.
+async function orderRequest(order) {
+  const key = (await signingKeys()).here;
+  if (key) return orderSigning.signedOrder(state.user.user_id, key.id, key.private_key, order, serverSeconds());
+  if (state.meta?.orders_need_client_signature) {
+    throw new Error('Orders here need your signature, and this browser has no key of yours. Create one in the Security tab.');
+  }
+  return order;
+}
+
+// An order whose answer never came may have been placed. The same form again
+// sends the same request again, signature and all, which places it only once.
+let _unansweredOrder = null;  // { form, key, body }
+async function sendOrder(order) {
+  const form = JSON.stringify([state.user.user_id, order]);
+  const again = _unansweredOrder?.form === form;
+  if (!again) _unansweredOrder = { form, key: newIdempotencyKey(), body: JSON.stringify(await orderRequest(order)) };
+  const { key, body } = _unansweredOrder;
+  try {
+    const placed = await api('/api/trading/orders', { method: 'POST', headers: { 'Idempotency-Key': key }, body }, { silent: true });
+    _unansweredOrder = null;
+    return placed;
+  } catch (err) {
+    if (!err.status || err.status >= 500) {
+      throw new Error(`${err.message.replace(/\.$/, '')}. It is not known whether the order was placed. Submitting the same order again will not place it twice.`);
+    }
+    if (err.status !== 409) _unansweredOrder = null;  // 409: the first one is still being placed
+    // Its signature ran out before it arrived, so it was never placed.
+    if (again && err.status === 400) return sendOrder(order);
+    throw err;
+  }
+}
+
 document.getElementById('order-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (_orderSubmitInFlight) return;
@@ -2103,13 +2142,9 @@ document.getElementById('order-form').addEventListener('submit', async (e) => {
   const body = readOrderForm(errEl);
   if (!body) return;
   _orderSubmitInFlight = true;
-  setButtonLoading(btn, true, 'Signing with ML-DSA-65…');
+  setButtonLoading(btn, true, 'Submitting…');
   try {
-    const order = await api('/api/trading/orders', {
-      method: 'POST',
-      headers: { 'Idempotency-Key': newIdempotencyKey() },
-      body: JSON.stringify(body),
-    }, { silent: true });
+    const order = await sendOrder(body);
     clearOrderPreview();
     await refreshOrders();
     toast(
@@ -2592,6 +2627,7 @@ async function loadSecurity(isPoll) {
   const keyEl = document.getElementById('key-health');
   if (!isPoll && !keyEl.children.length) skeletonGrid(keyEl, 2, 'skeleton-row');
 
+  loadSigningKeys();
   const health = await api('/api/security/health', {}, { silent: isPoll });
   animateScoreRing(health.quantum_safety_score);
 
@@ -2644,10 +2680,103 @@ async function loadSecurity(isPoll) {
   }));
 }
 
+// ── The user's own signing keys (frontend/signing.js) ───────────
+const serverSeconds = () => Math.floor((Date.now() + state.clockBehindMs) / 1000);
+
+// The keys the user enrolled, and `here`: the active one this browser holds, if any.
+async function signingKeys() {
+  const held = await orderSigning.find(state.user.user_id).catch(() => null);
+  const enrolled = await api('/api/security/signing-keys', { cache: 'no-store' }, { silent: true });
+  const match = enrolled.find((k) => k.is_active && k.fingerprint === held?.fingerprint);
+  return { enrolled, here: match ? { id: match.id, private_key: held.private_key } : null };
+}
+
+function deviceName() {
+  const agent = navigator.userAgent;
+  const named = (pairs) => pairs.find(([pattern]) => pattern.test(agent))?.[1];
+  const browser = named([[/Edg\//, 'Edge'], [/Firefox\//, 'Firefox'], [/Chrome\//, 'Chrome'], [/Safari\//, 'Safari']]) || 'Browser';
+  const system = named([[/Android/, 'Android'], [/iPhone|iPad/, 'iOS'], [/Windows/, 'Windows'], [/Mac OS/, 'macOS'], [/Linux/, 'Linux']]);
+  return system ? `${browser} on ${system}` : browser;
+}
+
+let _canMakeSigningKey = null;
+async function loadSigningKeys() {
+  const stateEl = document.getElementById('signing-key-state');
+  const form = document.getElementById('signing-key-form');
+  const label = document.getElementById('signing-key-label');
+  let keys;
+  try {
+    keys = await signingKeys();
+  } catch (err) {
+    stateEl.textContent = `Could not load your signing keys: ${err.message}`;
+    return;
+  }
+  if (!keys.here) _canMakeSigningKey ??= await orderSigning.supported();
+  const needed = state.meta?.orders_need_client_signature;
+  if (keys.here) stateEl.textContent = 'This browser has a key and signs your orders with it.';
+  else if (!_canMakeSigningKey) {
+    stateEl.textContent = 'This browser cannot make an ML-DSA-65 key. A current Chrome or Edge can, on a page opened over HTTPS. '
+      + (needed ? 'Without one it cannot place orders here.' : 'The server attests its orders instead.');
+  } else {
+    stateEl.textContent = needed ? 'This browser has no key yet, and orders here need one.'
+      : 'This browser has no key yet. The server attests its orders instead.';
+  }
+  form.classList.toggle('hidden', Boolean(keys.here) || !_canMakeSigningKey);
+  if (!label.value) label.value = deviceName();
+  setChildren(document.getElementById('signing-key-list'), keys.enrolled.length ? [makeEl('table', { cls: 'money-table', children: [
+    makeEl('thead', { children: [makeEl('tr', { children: ['Device', 'Fingerprint', 'Created', 'State'].map((text) =>
+      makeEl('th', { text, attrs: { scope: 'col' } })) })] }),
+    makeEl('tbody', { children: keys.enrolled.map((k) => {
+      const revoke = makeEl('button', { cls: 'btn-ghost', text: 'Revoke', attrs: { type: 'button', 'aria-label': `Revoke the key of ${k.label}` } });
+      revoke.addEventListener('click', () => revokeSigningKey(k, revoke));
+      return makeEl('tr', { children: [
+        makeEl('th', { text: k.label + (k.id === keys.here?.id ? ' (this browser)' : ''), attrs: { scope: 'row' } }),
+        makeEl('td', { text: k.fingerprint.slice(0, 16), attrs: { title: k.fingerprint } }),
+        makeEl('td', { text: deploymentTime(k.created_at) }),
+        makeEl('td', k.is_active ? { children: [revoke] } : { text: `Revoked ${deploymentTime(k.revoked_at)}` }),
+      ] });
+    }) }),
+  ] })] : []);
+}
+
+document.getElementById('signing-key-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const password = document.getElementById('signing-key-password');
+  const btn = document.getElementById('signing-key-create');
+  const userId = state.user.user_id;
+  showOutcome('signing-key-outcome', '', '');
+  setButtonLoading(btn, true, 'Creating…');
+  try {
+    if ((await signingKeys()).here) { await loadSigningKeys(); return; }  // made in another tab
+    const request = await orderSigning.create(userId, document.getElementById('signing-key-label').value, password.value, serverSeconds());
+    try {
+      await api('/api/security/signing-keys', { method: 'POST', body: JSON.stringify(request) }, { silent: true });
+    } catch (err) {
+      if (err.status && err.status < 500) await orderSigning.forget(userId);
+      throw err;
+    }
+    showOutcome('signing-key-outcome', 'Key created. This browser now signs your orders.', 'ok');
+  } catch (err) { showOutcome('signing-key-outcome', err.message, 'error'); } finally {
+    password.value = '';
+    setButtonLoading(btn, false);
+    loadSigningKeys();
+  }
+});
+
+async function revokeSigningKey(key, btn) {
+  if (!await confirmAction('Revoke Signing Key', `Orders signed with the key of "${key.label}" will be refused from now on. This cannot be undone; that device can create a new key.`)) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/security/signing-keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' }, { silent: true });
+    showOutcome('signing-key-outcome', `The key of "${key.label}" is revoked.`, 'ok');
+  } catch (err) { showOutcome('signing-key-outcome', err.message, 'error'); }
+  loadSigningKeys();
+}
+
 async function rotateKeys(algorithm, btn) {
   const confirmed = await confirmAction(
-    `Rotate ${algorithm} Keys`,
-    `This will immediately invalidate your current ${algorithm} keys and generate a new key pair. All active sessions using the old keys will need to re-authenticate. This cannot be undone.`
+    `Rotate ${algorithm} Pair`,
+    `The ${algorithm} pair the server holds for your account is replaced by a new one. This cannot be undone. The keys you sign orders with are not affected.`
   );
   if (!confirmed) return;
   setButtonLoading(btn, true, 'Rotating…');

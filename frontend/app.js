@@ -2156,12 +2156,14 @@ async function loadPortfolio(isPoll) {
     <div class="metric-box"><div class="val" id="m-cash">&mdash;</div><div class="lbl">Cash</div></div>
     <div class="metric-box"><div class="val" id="m-buying-power">&mdash;</div><div class="lbl">Buying Power</div></div>
   `;
-  const usd = (v, opts = {}) => Number(v).toLocaleString('en-US', { style: 'currency', currency: 'USD', ...opts });
+  // The server counts them all in the account's home currency.
+  const home = account?.currency || positions[0]?.home_currency || 'USD';
+  const homeText = (v, opts = {}, currency = home) => Number(v).toLocaleString('en-US', { style: 'currency', currency, ...opts });
   if (account) {
-    document.getElementById('m-cash').textContent = usd(account.cash);
+    document.getElementById('m-cash').textContent = homeText(account.cash);
     const bp = document.getElementById('m-buying-power');
-    bp.textContent = usd(account.available_cash);
-    bp.title = `${usd(account.reserved_cash)} reserved by open buy orders`;
+    bp.textContent = homeText(account.available_cash);
+    bp.title = `${homeText(account.reserved_cash)} reserved by open buy orders`;
   }
   animateCounter(document.getElementById('m-sharpe'), metrics.sharpe_ratio, { decimals: 2 });
   animateCounter(document.getElementById('m-dd'), metrics.max_drawdown * 100, { decimals: 1, suffix: '%' });
@@ -2179,7 +2181,7 @@ async function loadPortfolio(isPoll) {
   const totalEl = document.getElementById('portfolio-total');
   if (totalEl) {
     if (account) {
-      totalEl.textContent = `${usd(account.equity)} (${usd(totalPnl, { signDisplay: 'always' })})`;
+      totalEl.textContent = `${homeText(account.equity)} (${homeText(totalPnl, { signDisplay: 'always' })})`;
       totalEl.title = [account.prices_stale && 'Some positions are marked at a stale price',
         account.rates_stale && 'Some currencies are valued at the last saved exchange rate'].filter(Boolean).join('. ');
     } else {
@@ -2190,7 +2192,7 @@ async function loadPortfolio(isPoll) {
   // Update topbar PnL chip
   const pnlChip = document.getElementById('topbar-pnl');
   if (pnlChip) {
-    pnlChip.textContent = totalPnl.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'always' });
+    pnlChip.textContent = homeText(totalPnl, { signDisplay: 'always' });
     pnlChip.className = totalPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
     pnlChip.classList.remove('hidden');
   }
@@ -2203,8 +2205,8 @@ async function loadPortfolio(isPoll) {
     const entry    = escapeHtml(priceText(p.avg_entry_price, p.price_unit));
     const uPnl     = Number(p.unrealized_pnl);
     const rPnl     = Number(p.realized_pnl || 0);
-    const uPnlFmt  = uPnl.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'always' });
-    const rPnlFmt  = rPnl.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'always' });
+    const uPnlFmt  = homeText(uPnl, { signDisplay: 'always' }, p.home_currency);
+    const rPnlFmt  = homeText(rPnl, { signDisplay: 'always' }, p.home_currency);
     const uClass   = uPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
     const rClass   = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
     return `

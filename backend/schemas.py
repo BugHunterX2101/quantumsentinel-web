@@ -1,6 +1,7 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 import datetime as dt
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, FiniteFloat, field_validator, model_validator
 import re
 
@@ -371,6 +372,34 @@ class OrderRequest(BaseModel):
         if not re.fullmatch(r"[A-Z0-9.\-]{1,20}", value):
             raise ValueError("asset must be a valid ticker symbol (letters, digits, '.', '-')")
         return value
+
+
+# Whether the paper account can hold it is for the route to check
+# (fx_rates.currency): research code imports this module, and must not reach
+# exchange rates through it (tests/test_research_boundary.py).
+CurrencyCode = Annotated[str, Field(pattern=r"^[A-Za-z]{3}$")]
+
+
+class PaperAccountSettings(BaseModel):
+    """What is given changes, the rest stays. ``fx_spread`` is a fraction
+    (0.0003 is 0.03%); null goes back to the server's own."""
+    model_config = ConfigDict(extra="forbid")
+    home_currency: CurrencyCode = "USD"
+    after_sale: Literal["keep", "convert"] = "keep"
+    fx_spread: Decimal | None = Field(default=None, ge=0, le=Decimal("0.05"), decimal_places=6)
+
+
+class ConversionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    from_currency: CurrencyCode
+    to_currency: CurrencyCode
+    amount: Decimal = Field(gt=0, le=1_000_000_000_000, decimal_places=6)
+
+    @model_validator(mode="after")
+    def two_currencies(self):
+        if self.from_currency == self.to_currency:
+            raise ValueError("from_currency and to_currency must differ")
+        return self
 
 
 class RotateKeysRequest(BaseModel):

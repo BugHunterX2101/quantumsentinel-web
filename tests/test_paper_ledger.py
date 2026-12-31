@@ -97,7 +97,7 @@ class TestOpening:
         assert entries(db, user_id) == [OPENING]
 
     def test_a_failed_opening_leaves_no_account_even_in_a_read(self, engine, db, user_id, monkeypatch):
-        monkeypatch.setattr(paper_broker, "HOME", "usd")          # the CHECK on balances refuses it
+        monkeypatch.setattr(paper_broker, "OPENING_CURRENCY", "usd")          # the CHECK on balances refuses it
         with sessionmaker(bind=engine.execution_options(isolation_level="AUTOCOMMIT"))() as read:
             with pytest.raises(IntegrityError, match="ck_paper_balances_currency"):
                 paper_broker.get_or_create_balance(read, user_id)

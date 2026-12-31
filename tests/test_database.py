@@ -92,6 +92,8 @@ class TestMigrations:
             # Revision 0035 gave accounts settings.
             conn.execute(text("ALTER TABLE paper_accounts DROP COLUMN home_currency, DROP COLUMN after_sale,"
                               " DROP COLUMN fx_spread"))
+            # Revision 0036 let users enrol keys of their own.
+            conn.execute(text("ALTER TABLE key_pairs DROP COLUMN fingerprint, DROP COLUMN label"))
             conn.execute(text("ALTER TABLE paper_accounts ADD COLUMN cash_micros BIGINT NOT NULL,"
                               " ADD COLUMN reserved_micros BIGINT NOT NULL"))
             conn.execute(text("INSERT INTO users (id, email, password_hash) VALUES ('u1', 'old@example.com', 'h')"))

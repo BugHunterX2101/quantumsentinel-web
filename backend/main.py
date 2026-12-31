@@ -69,7 +69,7 @@ from .services import (dataset_registry, fx_rates, fx_sheets, paper_broker, pape
                        validation_manifest)
 from .services import walk_forward as walk_forward_service
 from .services import stat_tests as stat_tests_service
-from .services import redis_store
+from .services import redis_store, signing_keys
 
 log = logging.getLogger(__name__)
 
@@ -3041,6 +3041,9 @@ def rotate_keys(req: schemas.RotateKeysRequest, user: models.User = Depends(get_
         select(models.KeyPair).where(
             models.KeyPair.user_id == user.id, models.KeyPair.algorithm == req.algorithm,
             models.KeyPair.is_active.is_(True),
+            # The server's own pair for the user: keys the user enrolled from
+            # a device are not its to replace (signing_keys.py).
+            models.KeyPair.fingerprint.is_(None),
         )
     ).scalars().all()
 
@@ -3070,6 +3073,53 @@ def rotate_keys(req: schemas.RotateKeysRequest, user: models.User = Depends(get_
 
     return {"new_key_pair_id": new_key.id, "algorithm": req.algorithm,
             "rotation_count": rotation_count, "keygen_ms": round(ms, 3)}
+
+
+# --------------------------------------------------------------------------
+# The keys a user signs orders with
+# --------------------------------------------------------------------------
+@app.get("/api/security/signing-keys")
+def list_signing_keys(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The caller's enrolled ML-DSA-65 public keys, revoked ones too."""
+    return signing_keys.list_for_user(db, user.id)
+
+
+@app.post("/api/security/signing-keys", status_code=201)
+def enroll_signing_key(req: schemas.SigningKeyRequest, request: Request,
+                       user: models.User = Depends(get_session_user), db: Session = Depends(get_db)):
+    """Enrol a public key made on the caller's device, from a browser session
+    only (cookie and CSRF; never a bearer token or an API key), with the
+    account's password and the key's signature over the enrolment statement."""
+    client_ip = request.client.host if request.client else None
+    # The password is guessed no faster here than at the login.
+    is_locked, retry_after = auth_service.check_rate_limit(user.email, client_ip)
+    if is_locked:
+        raise HTTPException(429, f"Too many failed attempts. Try again in {retry_after} seconds.",
+                            headers={"Retry-After": str(retry_after)})
+    if not auth_service.verify_password(req.password, user.password_hash)[0]:
+        lockout = auth_service.record_failed_attempt(user.email, client_ip)
+        if lockout:
+            raise HTTPException(429, f"Account temporarily locked after repeated failures. Try again in {lockout} "
+                                     "seconds.", headers={"Retry-After": str(lockout)})
+        # Not 401: the page takes that for an ended session.
+        raise HTTPException(403, "The password is not right")
+    auth_service.clear_failed_attempts(user.email, client_ip)
+    try:
+        key = signing_keys.enroll(db, user.id, req.public_key, req.label, req.timestamp, req.signature)
+    except signing_keys.KeyConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except signing_keys.KeyRefused as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return signing_keys.view(key)
+
+
+@app.delete("/api/security/signing-keys/{key_id}")
+def revoke_signing_key(key_id: str, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Revoke one of the caller's enrolled keys. It is never active again."""
+    key = signing_keys.revoke(db, user.id, key_id)
+    if key is None:
+        raise HTTPException(404, "Signing key not found")
+    return signing_keys.view(key)
 
 
 # --------------------------------------------------------------------------

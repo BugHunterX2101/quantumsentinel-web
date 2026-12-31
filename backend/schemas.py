@@ -402,6 +402,24 @@ class ConversionRequest(BaseModel):
         return self
 
 
+class SigningKeyRequest(BaseModel):
+    """A public key made on the user's device (services/signing_keys.py)."""
+    model_config = ConfigDict(extra="forbid")
+    public_key: str = Field(min_length=1, max_length=4096)
+    label: str = Field(min_length=1, max_length=80)
+    timestamp: int
+    signature: str = Field(min_length=1, max_length=8192)
+    password: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("label")
+    @classmethod
+    def printable(cls, value: str) -> str:
+        value = value.strip()
+        if not value or not value.isprintable():
+            raise ValueError("label must be printable text")
+        return value
+
+
 class RotateKeysRequest(BaseModel):
     algorithm: str = "ML-DSA-65"
     reason: str = "scheduled_rotation"

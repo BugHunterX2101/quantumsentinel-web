@@ -42,12 +42,19 @@ class User(Base):
 
 
 class KeyPair(Base):
+    """A user's key pair. One with a ``fingerprint`` was made on the user's own
+    device and enrolled (services/signing_keys.py): the server has only its
+    public half, and orders are signed with it. Any other was made, and is
+    held, by the server."""
     __tablename__ = "key_pairs"
+    __table_args__ = (Index("uq_key_pairs_fingerprint", "fingerprint", unique=True),)
     id = Column(String, primary_key=True, default=gen_uuid)
     user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
     algorithm = Column(String(50), nullable=False)  # ML-KEM-768 | ML-DSA-65 | X25519
     public_key = Column(Text, nullable=False)  # base64
-    private_key = Column(Text, nullable=True)  # base64 — demo only; a real client keeps this on-device
+    private_key = Column(Text, nullable=True)  # encrypted; never set for an enrolled key (ck_key_pairs_enrolled)
+    fingerprint = Column(String(64), nullable=True)  # SHA-256 of an enrolled public key
+    label = Column(String(80), nullable=True)  # an enrolled key's device, as the user named it
     is_active = Column(Boolean, default=True)
     rotation_count = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), default=utcnow)

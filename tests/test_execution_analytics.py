@@ -24,6 +24,7 @@ from backend.services.latency_model import (
     latency_sensitivity_analysis,
 )
 from backend.services.order_book import Fill, Order, OrderStatus, OrderType, TimeInForce
+from backend.services.paper_exchange import PaperExchange
 from backend.services.market_microstructure import TradeSide
 
 
@@ -206,3 +207,25 @@ class TestLatencyModel:
         analysis = latency_sensitivity_analysis(results)
         assert len(analysis["profiles"]) == 2
         assert analysis["profiles"][1]["sharpe_degradation_pct"] == pytest.approx(50.0)
+
+
+def test_the_report_compares_each_fill_with_the_mid_after_each_horizon():
+    exchange = PaperExchange(symbol="S", tick_size=0.01)
+    exchange.mid_history = [(0.0, 100.0), (1.5, 100.25), (4.0, 99.0), (10.0, 101.0)]
+    exchange.fill_history = [
+        Fill("a", 100.01, 1.0, 1.0, True, True, TradeSide.BUY),
+        Fill("a", 100.0203, 1.0, 1.0, False, True, TradeSide.BUY),
+        Fill("b", 100.2, 2.0, 2.0, False, True, TradeSide.SELL),
+        Fill("c", 100.5, 1.0, 9.5, False, True, None),      # without a side it counts as a buy
+    ]
+    summary = exchange.execution_report((0.0005, 0.5, 1.0, 3.0))["adverse_selection"]["summary"]
+    assert summary == {
+        # mids 100, 100, 100.25 and 99
+        "0.5ms": {"mean_adverse_selection": -0.395075, "adverse_fraction": 1.0, "count": 4},
+        # mids 100.25, 100.25, 100.25 and 101
+        "500ms": {"mean_adverse_selection": 0.229925, "adverse_fraction": 0.25, "count": 4},
+        # the last fill's horizon now ends after the data
+        "1000ms": {"mean_adverse_selection": 0.1399, "adverse_fraction": 0.3333, "count": 3},
+        "3000ms": {"mean_adverse_selection": -0.276767, "adverse_fraction": 0.6667, "count": 3},
+    }
+    assert list(summary) == sorted(summary)

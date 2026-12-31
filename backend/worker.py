@@ -42,8 +42,8 @@ WORKER_HEARTBEAT_SECONDS = 5
 GENERIC_FAILURE = "Research job failed"
 # What a job process keeps of its worker's environment: what the platform and
 # the research libraries need (paths, locale, temporary and cache
-# directories, proxies, CA bundles, thread counts) and ENVIRONMENT. Nothing
-# else: not the database URL, not a key, not a *_FILE pointer to a secret.
+# directories, proxies, CA bundles, thread counts), ENVIRONMENT, and the two
+# settings of the research code itself. Nothing else: not the database URL, not a key, not a *_FILE pointer to a secret.
 # Research code runs on users' inputs and needs none of them.
 _JOB_ENVIRONMENT = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP",
@@ -59,6 +59,7 @@ _JOB_ENVIRONMENT = frozenset({
     "NUMEXPR_MAX_THREADS",
     "ENVIRONMENT",
     "DATASET_ROOT",  # where a dataset snapshot job writes its blobs (a path, not a secret)
+    "QS_L2_NATIVE",  # whether L2 replays may run in the native core (l2_native.py)
 })
 
 

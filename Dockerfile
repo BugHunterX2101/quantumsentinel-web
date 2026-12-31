@@ -1,11 +1,14 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
-FROM python:3.12-slim AS cpp-builder
+FROM python:3.12-slim AS native-builder
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cargo && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt ./
 COPY cpp ./cpp
 RUN pip install --no-cache-dir "pybind11>=2.12" setuptools wheel \
     && pip wheel --no-build-isolation --no-cache-dir --no-deps --wheel-dir /wheels ./cpp
+COPY rust/qs_core/Cargo.toml rust/qs_core/Cargo.lock rust/qs_core/pyproject.toml ./qs_core/
+COPY rust/qs_core/src ./qs_core/src
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /wheels ./qs_core
 
 FROM python:3.12-slim
 # Security: install the Debian security updates published since the base
@@ -19,8 +22,8 @@ RUN groupadd --gid 10001 app \
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --from=cpp-builder /wheels /wheels
-RUN pip install --no-cache-dir /wheels/qs_fast-*.whl && rm -rf /wheels
+COPY --from=native-builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/qs_fast-*.whl /wheels/qs_core-*.whl && rm -rf /wheels
 COPY backend ./backend
 COPY frontend ./frontend
 # The licence travels with every copy of the image (AGPL-3.0-only).

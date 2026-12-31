@@ -397,6 +397,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
 | Pairs and neutral | Engle-Granger cointegration (residual ADF, MacKinnon critical values) · Kalman hedge ratio · z-score signals · dollar-neutral long/short · factor neutralisation |
 | Microstructure | Synthetic L2 from OHLCV bars · order-book imbalance · microprice · FIFO queue position · latency-aware paper exchange (7 presets) · implementation shortfall · adverse selection · capacity |
 | C++ kernels (pybind11) | `rolling_corr`, `hmm_forward`, `backtest_loop`; the NumPy fallback matches to `1e-10` in tests |
+| Native L2 core (Rust) | Runs an L2 replay through the paper exchange; the result is the Python reference's to the last bit, which tests compare, and Python runs whatever the core does not reproduce |
 | Research report | 7-section JSON: `executive_summary`, `walk_forward_table`, `factor_premia_table`, `regime_statistics`, `statistical_validation`, `risk_decomposition`, `efficient_frontier` |
 
 ### Trading terminal
@@ -446,6 +447,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - `POST /api/auth/logout-all` revokes every session.
 - **CSRF:** double-submit token on every state-changing request.
 - **Orders.**
+  - Users enrol the public half of an ML-DSA-65 key made on their own device (password and proof of possession; `/api/security/signing-keys`). The server never has the private half.
   - Production orders carry a canonical `QS-ORDER-V1` payload, the client's ML-DSA-65 signature, an `order_id`, a timestamp, an expiry, a nonce and an `Idempotency-Key`.
   - A reused nonce is rejected. A reused key returns the first result for the same payload and is rejected for a changed one.
   - Development uses visibly labelled server attestation instead.
@@ -504,6 +506,13 @@ cd cpp && pip install -e .                                          # Linux / ma
 python -c "from backend.services.cpp_ext import CPP_AVAILABLE; print(CPP_AVAILABLE)"
 ```
 `GET /api/research/cpp-status` reports the active mode.
+
+**Optional native L2 core** (needs [Rust](https://rustup.rs) 1.85 or later):
+```bash
+python -m pip install ./rust/qs_core
+python -c "from backend.services import l2_native; print(l2_native.module())"
+```
+L2 replays then run in it, with the same results. `QS_L2_NATIVE=off` keeps them in Python ([operations](docs/operations.md)).
 
 ---
 
@@ -578,7 +587,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0035
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0036
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -595,6 +604,7 @@ quantumsentinel-web/
 │       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
 │       ├── order_entry.py          Places an order: checks, signature, cash reservation, paper fill
 │       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
+│       ├── signing_keys.py         The ML-DSA-65 public keys users enrol to sign orders
 │       ├── paper_broker.py         Paper cash ledger, reservations, fills, order sweeper
 │       ├── trading_service.py      Market prices and the paper broker's fill rules
 │       ├── portfolio_service.py    Positions, P&L, VaR, Sharpe, drawdown
@@ -651,6 +661,7 @@ quantumsentinel-web/
 │       │   Market microstructure (paper simulation)
 │       ├── order_book.py · matching_engine.py · paper_exchange.py   L2 book, queue-aware matching, paper exchange
 │       ├── market_microstructure.py · l2_event_replay.py           L2 analytics and replay
+│       ├── l2_native.py            Runs the replay in the Rust core when the result is the same
 │       └── latency_model.py · execution_analytics.py               Latency presets, shortfall, adverse selection
 ├── frontend/                       Single-page app, no build step
 │   ├── index.html · app.js · styles.css
@@ -659,6 +670,7 @@ quantumsentinel-web/
 ├── cpp/
 │   ├── qs_fast.cpp                 pybind11 kernels: rolling_corr, hmm_forward, backtest_loop
 │   └── setup.py · pyproject.toml   Build for MinGW, GCC or Clang
+├── rust/qs_core/                   L2 book, matching engine, paper exchange and replay (PyO3)
 ├── deploy/
 │   ├── nginx.conf                  TLS 1.3 reverse proxy, HSTS
 │   ├── smokescreen/                The AI tier's egress proxy and its host allow-list
@@ -695,7 +707,7 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 
 | Job | Checks |
 |---|---|
-| `test` | Full suite on Ubuntu, Windows and macOS × Python 3.12 and 3.13, against PostgreSQL; builds the C++ extension (optional, NumPy fallback) |
+| `test` | Full suite on Ubuntu, Windows and macOS × Python 3.12 and 3.13, against PostgreSQL; builds the C++ extension (optional, NumPy fallback) and the native L2 core (required) |
 | `deploy-compose` | Deploys `docker-compose.production.yml`, moves it onto the least-privilege roles while the API serves, then checks that roles, secrets, network isolation, dataset volumes, backup and restore hold; also deploys a fresh install |
 | `security-bandit` | [Bandit](https://bandit.readthedocs.io/) Python SAST |
 | `security-pip-audit` | [pip-audit](https://github.com/pypa/pip-audit): known CVEs in dependencies |

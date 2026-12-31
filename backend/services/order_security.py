@@ -37,7 +37,8 @@ _KILL_SWITCHES: set[tuple[str, str | None]] = set()
 def _decimal(value: float | Decimal | None) -> str | None:
     if value is None:
         return None
-    return format(Decimal(str(value)), "f").rstrip("0").rstrip(".") or "0"
+    text = format(Decimal(str(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def canonical_json(value: dict[str, Any]) -> str:
@@ -79,10 +80,15 @@ def validate_envelope(timestamp: int, expires_at: int, nonce: str) -> None:
 
 def verify_or_attest(db: Session, user_id: str, canonical: str,
                       key_id: str | None, signature: str | None) -> tuple[str, str, str]:
-    """Verify a client ML-DSA signature; allow server attestation only in dev."""
+    """Verify a client ML-DSA signature; allow server attestation only in dev.
+
+    Only a key enrolled from the user's own device (signing_keys.py) signs as
+    the client. The pair the server made for the user does not count: the
+    server holds its private half."""
     if key_id and signature:
         key = db.get(models.KeyPair, key_id)
-        if not key or key.user_id != user_id or key.algorithm != "ML-DSA-65" or not key.is_active:
+        if (not key or key.user_id != user_id or key.algorithm != "ML-DSA-65" or not key.is_active
+                or key.fingerprint is None):
             raise HTTPException(403, "invalid or inactive client signing key")
         try:
             valid = pqc.dsa_verify(pqc.unb64(key.public_key), canonical.encode(), pqc.unb64(signature))

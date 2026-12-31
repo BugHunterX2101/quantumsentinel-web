@@ -696,6 +696,26 @@ h3 { font-family: var(--f-ui); font-size: 10.5px; font-weight: 700; letter-spaci
 #portfolio-total { font-family: var(--f-mono); font-size: 30px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; letter-spacing: -1px; line-height: 1.15; }
 #portfolio-total-label { font-family: var(--f-ui); font-size: 10px; color: var(--text-3); letter-spacing: .9px; text-transform: uppercase; font-weight: 700; margin-bottom: 5px; }
 
+/* Paper account in its currencies. On a phone the tables scroll sideways. */
+.money-table-wrap { overflow-x: auto; }
+.money-table { width: 100%; border-collapse: collapse; font-family: var(--f-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.money-table th, .money-table td { padding: 8px 14px 8px 0; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--b0); }
+.money-table th:last-child, .money-table td:last-child { padding-right: 0; }
+.money-table thead th { color: var(--text-2); }
+.money-table .num { text-align: right; }
+.money-table tfoot th, .money-table tfoot td { border-bottom: none; border-top: 1px solid var(--b2); font-weight: 600; }
+.money-form { margin-top: 18px; }
+.money-form-free { display: flex; justify-content: space-between; align-items: center; margin: -6px 0 14px; font-family: var(--f-mono); font-size: 11.5px; color: var(--text-2); }
+.money-form-free .btn-secondary { margin: 0; }
+.money-filter { max-width: 280px; }
+.order-check { margin: 12px 0; padding: 10px 13px; background: var(--s1); border: 1px solid var(--b1); border-radius: var(--r-sm); font-family: var(--f-mono); font-size: 11.5px; }
+.order-check dl { margin: 0; }
+.order-check-line { display: flex; gap: 12px; padding: 4px 0; }
+.order-check-line dt { flex: 0 0 76px; color: var(--text-2); }
+.order-check-line dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.order-check-line small { color: var(--text-2); }
+#order-submit-btn { margin-top: 12px; }
+
 /* Security */
 .key-row { display: flex; justify-content: space-between; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--b0); font-family: var(--f-mono); font-size: 11.5px; animation: fadeUp .24s ease both; transition: background .1s; }
 .key-row:hover { background: var(--s1); }

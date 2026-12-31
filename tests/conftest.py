@@ -12,6 +12,7 @@ Isolation is by schema: the application's own engine gets one schema for the
 whole run, and each test that asks for ``make_engine`` gets a fresh schema of
 its own, dropped when the test ends.
 """
+import datetime as dt
 import os
 import uuid
 
@@ -171,6 +172,25 @@ def _exchange_rates_stay_offline():
         patch.setattr(fx_rates, "current_sheet", refuse_sheet)
         yield
     fx_rates._sheet = None
+
+
+@pytest.fixture
+def india_ends_in_2026(monkeypatch):
+    """India's calendar as it is before a year's holidays are published: it
+    ends with 2026. The library's own end moves with each release that adds a
+    year, so a test of what happens past the end must not rely on it."""
+    from backend.services import market_calendars
+
+    bounds = market_calendars._bounds
+
+    def ending_in_2026(code):
+        low, high = bounds(code)
+        return low, dt.date(2026, 12, 31) if code == "XBOM" else high
+
+    monkeypatch.setattr(market_calendars, "_bounds", ending_in_2026)
+    market_calendars._calendar.cache_clear()
+    yield
+    market_calendars._calendar.cache_clear()
 
 
 @pytest.fixture

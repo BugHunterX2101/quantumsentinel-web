@@ -34,7 +34,7 @@ The rules, version ``RULES``, which every checked symbol records:
   most .BO listings start at 2026-11-13 although BSE traded before, and on
   2026-12-14 BTC-USD's daily bars lacked 2026-12-13 although its hourly bars
   had it. Neither is a hole inside the data a result reads.
-* A bar on an UNKNOWN day, one the calendar cannot answer (India after 2026,
+* A bar on an UNKNOWN day, one the calendar cannot answer (India after 2027,
   a US futures ad hoc closure, 25 December or 1 January in FX), is kept and
   found as ``unknown_day_bar``: nothing here can say whether it is real.
 * Zero volume on a session is not a fault. Mutual funds publish a NAV with

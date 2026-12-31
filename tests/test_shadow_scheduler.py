@@ -159,7 +159,7 @@ def test_a_session_refused_for_now_is_queued_again_after_a_pause(client, db, mar
     assert again.id != done["job_id"] and again.params_json == {"deployment_id": deployment["id"], "as_of": None}
 
 
-def test_the_next_session_is_the_first_day_every_market_holds_one():
+def test_the_next_session_is_the_first_day_every_market_holds_one(india_ends_in_2026):
     day = dt.date
     assert shadow_scheduler.next_session(["US"], day(2024, 3, 28)) == day(2024, 4, 1)
     # XETRA is closed on Easter Monday as well.
@@ -176,7 +176,7 @@ def test_the_next_session_is_the_first_day_every_market_holds_one():
     # Its bar is final once it is final in every market: midnight in New York.
     assert shadow_scheduler._opens(["US", "XETRA"], day(2024, 4, 2)) == dt.datetime(2024, 4, 3, 4, tzinfo=UTC)
     assert shadow_scheduler._opens(["XETRA"], day(2024, 4, 2)) == dt.datetime(2024, 4, 2, 22, tzinfo=UTC)
-    # No reviewed NSE calendar covers 2027 yet: the chain stops at the year's end.
+    # India's calendar ends with 2026 here: the chain stops at the year's end.
     assert shadow_scheduler.next_session(["INDIA"], day(2026, 12, 31)) is None
     assert shadow_scheduler.next_session(["INDIA", "US"], day(2026, 12, 31)) is None
 
@@ -185,9 +185,10 @@ def test_the_next_session_is_the_first_day_every_market_holds_one():
     dt.date(2026, 12, 30),  # the next session is known, but not the one it fills at
     dt.date(2026, 12, 31),  # no next session is known
 ])
-def test_a_day_no_calendar_can_answer_stops_the_chain(client, db, market, monkeypatch, caplog, last_session):
-    """No reviewed NSE calendar covers 2027 yet: a deployment trading in
-    India stops at the end of 2026, and says so on every tick."""
+def test_a_day_no_calendar_can_answer_stops_the_chain(client, db, market, india_ends_in_2026, monkeypatch, caplog,
+                                                      last_session):
+    """India's calendar ends with 2026 here: a deployment trading there
+    stops at the end of that year, and says so on every tick."""
     _, deployment = deployed(client, db, monkeypatch)
     last = types.SimpleNamespace(as_of=last_session, markets=["INDIA"])
     monkeypatch.setattr(shadow_runs, "_latest", lambda db, deployment_id: last)
@@ -403,8 +404,9 @@ def test_a_session_recorded_on_time_as_the_scheduler_takes_the_lock_is_not_misse
     assert len(rows(db)) == 1
 
 
-def test_a_deployment_past_the_end_of_its_calendar_is_demoted(client, db, longer_market, monkeypatch):
-    """No reviewed NSE calendar covers 2027 yet. The last session of 2026
+def test_a_deployment_past_the_end_of_its_calendar_is_demoted(client, db, longer_market, india_ends_in_2026,
+                                                              monkeypatch):
+    """India's calendar ends with 2026 here. The last session of that year
     fills on a day no calendar knows, so it cannot run, nor can any after
     it: each is missed at the end of the next weekday in Mumbai."""
     _, deployment = deployed(client, db, monkeypatch)
@@ -421,7 +423,7 @@ def test_a_deployment_past_the_end_of_its_calendar_is_demoted(client, db, longer
         ("2026-12-31", "2027-01-01T18:30:00+00:00", ["INDIA"]), ("2027-01-01", "2027-01-04T18:30:00+00:00", ["INDIA"])]
 
 
-def test_when_a_session_is_due():
+def test_when_a_session_is_due(india_ends_in_2026):
     day, when = dt.date, lambda *args: dt.datetime(*args, tzinfo=UTC)
     # The earliest close of the session that fills it: New York's on Easter Monday, XETRA being closed.
     assert shadow_scheduler._due_by(["US", "XETRA"], day(2024, 3, 28)) == (when(2024, 4, 1, 20), [])
@@ -431,7 +433,7 @@ def test_when_a_session_is_due():
     # A day one of the markets is closed is no session, whatever the others say.
     assert shadow_scheduler._due_by(["US", "XETRA"], day(2024, 4, 1)) is None
     assert shadow_scheduler._due_by(["INDIA", "US"], day(2027, 1, 1)) is None
-    # No calendar covers Mumbai in 2027: a weekday counts, due by the end of the next one; a weekend day does not.
+    # No calendar covers Mumbai in 2027 here: a weekday counts, due by the end of the next one; a weekend day does not.
     assert shadow_scheduler._due_by(["INDIA"], day(2027, 1, 1)) == (when(2027, 1, 4, 18, 30), ["INDIA"])
     assert shadow_scheduler._due_by(["INDIA"], day(2027, 1, 2)) is None
     assert shadow_scheduler._due_by(["INDIA", "US"], day(2027, 1, 4)) == (when(2027, 1, 5, 18, 30), ["INDIA"])

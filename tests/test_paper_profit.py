@@ -82,9 +82,10 @@ class TestTheParts:
 
     def test_a_partial_sale_leaves_its_yen_to_the_cash(self, db, user, quote, rates):
         """Four sold for 13,200 yen at 120, then the yen goes to 100 and the
-        share to 3,600. The shares: 1,200 and 3,600 yen of gain at 100; the
-        12,000 yen paid for those sold went from 80 to 100 dollars, the 18,000
-        of those held from 120 to 180. The cash: 12,000 yen from 100 to 120."""
+        share to 3,600. The shares: 1,200 yen of gain at 120 and 3,600 at 100;
+        the 12,000 yen paid for those sold went from 80 to 100 dollars, the
+        18,000 of those held from 120 to 180. The cash: 13,200 yen, from 110
+        to 132."""
         quote("7203.T", 3_000.0, "JPY")
         order(db, user, quantity=10)
         rates.set(JPY=120)
@@ -93,8 +94,8 @@ class TestTheParts:
         rates.set(JPY=100)
         quote("7203.T", 3_600.0, "JPY")
         seen = profit(db, user)
-        assert parts(seen["holdings"][0]) == (48, 80, -0.06)
-        assert parts(seen["cash"]) == (0, 20, 0)
+        assert parts(seen["holdings"][0]) == (46, 80, -0.06)
+        assert parts(seen["cash"]) == (0, 22, 0)
 
     def test_a_closed_one_stays_and_no_longer_needs_a_price(self, db, user, quote, rates):
         quote("7203.T", 3_000.0, "JPY")
@@ -110,16 +111,18 @@ class TestTheParts:
         assert (quote.fetches, seen["prices_stale"]) == (fetched, False)
 
     def test_a_sale_converted_home_costs_the_share_twice(self, db, user, quote, rates):
-        """And after it nothing is left that a yen could move."""
+        """And after it nothing is left that a yen could move, the gain of
+        3,000 yen included: it was 25 dollars and stays that."""
         change(db, user, after_sale="convert")
         quote("7203.T", 3_000.0, "JPY")
         order(db, user, quantity=10)
         rates.set(JPY=120)
+        quote("7203.T", 3_300.0, "JPY")
         order(db, user, side="sell", quantity=10)
         for yen in (120, 60):
             rates.set(JPY=yen)
             seen = profit(db, user)
-            assert parts(seen["holdings"][0]) == (0, 50, pytest.approx(-0.06 - (250 - 250 / 1.0003), abs=1e-5))
+            assert parts(seen["holdings"][0]) == (25, 50, pytest.approx(-0.06 - (275 - 275 / 1.0003), abs=1e-5))
             assert parts(seen["cash"]) == (0, 0, 0)
 
     def test_a_conversion_by_hand_is_the_cash_s(self, db, user, rates):

@@ -5,11 +5,12 @@ What the account has gained since it opened is what the opening dollars would
 be worth today, taken from what it holds today (paper_broker.account_snapshot,
 ``total_pnl``). ``split`` says where that came from:
 
-* **price**: what the shares gained in their own currency, at today's
-  exchange rate.
+* **price**: what the shares gained in their own currency: at the exchange
+  rate of the sale for those sold, and at today's for those held.
 * **currency**: what money gained by not being in dollars any more. For a
   holding it is the move of what was paid for it, from the buy to the sale or
-  to today; the rest, on cash, is the cash line's.
+  to today. The cash line has that of the cash, what a sale brought in
+  included, for as long as it was held.
 * **conversion cost**: what each conversion brought in less than its rate
   alone would have, counted in the dollars of that moment. It is never
   positive.
@@ -47,7 +48,8 @@ class _Holding:
     quantity: Decimal = Decimal(0)
     cost: Decimal = Decimal(0)              # of what is still held
     cost_dollars: Decimal = Decimal(0)      # the same, in the dollars of the day it was bought
-    flow: int = 0                           # all that sales brought in, less all that buys took
+    gain: Decimal = Decimal(0)              # what sales brought in above the cost of what was sold
+    gain_dollars: Decimal = Decimal(0)      # the same, in the dollars of the day of each sale
     moved_dollars: Decimal = Decimal(0)     # the currency's move on what was sold
     converted_dollars: Decimal = Decimal(0)     # what its conversions cost, as a loss
 
@@ -58,10 +60,11 @@ class _Holding:
             self.quantity += quantity
             self.cost += amount
             self.cost_dollars += amount / per_dollar
-            self.flow -= amount
             return
-        self.flow += amount
         part = min(quantity, self.quantity) / self.quantity if self.quantity else Decimal(0)
+        gain = amount - self.cost * part
+        self.gain += gain
+        self.gain_dollars += gain / per_dollar
         self.moved_dollars += self.cost * part / per_dollar - self.cost_dollars * part
         self.cost -= self.cost * part
         self.cost_dollars -= self.cost_dollars * part
@@ -131,7 +134,7 @@ def _split(entries, unrecorded, rates: fx_sheets.HomeRates) -> dict:
 
     dollar = rates.worth(fx_rates.DOLLAR)
     lines, stale = [], False
-    on_holdings = Decimal(0)
+    of_cash = sum((amount * rates.worth(c) for c, amount in moved.items()), Decimal(0)) - moved_dollars * dollar
     for (asset, currency), h in holdings.items():
         worth, value = rates.worth(currency), h.cost
         if h.quantity:
@@ -140,12 +143,13 @@ def _split(entries, unrecorded, rates: fx_sheets.HomeRates) -> dict:
             if mark is not None:        # without one it is carried at cost, as a position is
                 value = h.quantity * fx_rates.booked_unit(h.unit).to_major(Decimal(str(mark))) * paper_broker.MICROS
         move = h.cost * worth + (h.moved_dollars - h.cost_dollars) * dollar
-        on_holdings += move
+        # The rest of what the conversions' money moved by is the cash's,
+        # with what the sales' gains moved by since.
+        of_cash += h.gain * worth - h.gain_dollars * dollar - move
         lines.append({"asset": asset, "currency": currency, "quantity": float(h.quantity),
-                      **_line((h.flow + value) * worth, move, h.converted_dollars * dollar)})
+                      **_line((value - h.cost) * worth + h.gain_dollars * dollar, move, h.converted_dollars * dollar)})
     lines.sort(key=lambda line: (not line["quantity"], line["asset"], line["currency"]))
-    in_all = sum((amount * rates.worth(c) for c, amount in moved.items()), Decimal(0)) - moved_dollars * dollar
-    cash = _line(Decimal(0), in_all - on_holdings, by_hand * dollar)
+    cash = _line(Decimal(0), of_cash, by_hand * dollar)
     # What the account opened with, if that is not PAPER_INITIAL_CASH and the
     # trades before the ledger: the setting was changed since, or those trades
     # had spent more than there was.

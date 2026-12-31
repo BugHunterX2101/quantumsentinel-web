@@ -2478,7 +2478,7 @@ async function loadStatement({ older = false, isPoll = false } = {}) {
     setChildren(box, [_statement.entries.length
       ? moneyTable([['When', ''], ['What', ''], ['Amount', 'num'], ['Balance', 'num'], ['Rate per US dollar', 'num']],
         _statement.entries.map((e) => [deploymentTime(e.at), statementText(e),
-          { text: gainText(e.amount, e.currency), cls: e.amount < 0 ? 'pnl-neg' : 'pnl-pos' }, moneyText(e.balance, e.currency),
+          gainText(e.amount, e.currency), moneyText(e.balance, e.currency),
           e.rate && e.currency !== 'USD'
             ? { text: rateText(e.rate.per_dollar), title: `Quoted ${deploymentTime(e.rate.at)}` } : '\u2014']))
       : makeEl('div', { cls: 'empty-state', text: 'No movements.' })]);

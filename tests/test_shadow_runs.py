@@ -258,11 +258,12 @@ def test_a_deployments_first_session_takes_the_newest_session_it_can_still_act_o
     # Tuesday's bar is final in Frankfurt at 22:00 UTC but not in New York until 04:00: it waits for both.
     (["US", "XETRA"], dt.datetime(2024, 4, 2, 23, tzinfo=dt.timezone.utc),
      "The newest session every market shares, 2024-03-28, fills at a close that has passed"),
-    # No reviewed NSE calendar covers 2027 yet.
+    # India's calendar ends with 2026 here.
     (["INDIA", "US"], dt.datetime(2027, 1, 20, 12, tzinfo=dt.timezone.utc),
      "No session that every market (INDIA, US) shares is known in the 14 days before 2027-01-20"),
 ])
-def test_a_first_session_acts_on_the_newest_shared_session_whose_fill_is_ahead(markets, now, expected):
+def test_a_first_session_acts_on_the_newest_shared_session_whose_fill_is_ahead(india_ends_in_2026, markets, now,
+                                                                                expected):
     if isinstance(expected, dt.date):
         assert shadow_runs.first_session(markets, now) == expected
         return

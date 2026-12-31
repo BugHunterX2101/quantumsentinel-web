@@ -114,11 +114,12 @@ def test_fx_bars_have_no_volume_and_are_never_dropped():
     # FX on 25 December, which had bars up to 2024 and none from 2025.
     ("fx", "CCY", [bar("2023-12-22", 1.101, None), flat("2023-12-25", 1.101, None), bar("2023-12-26", 1.1, None)],
      TODAY, ["2023-12-25"]),
-    # India after the last year XBOM records: checked up to 2026-12-31, not after.
+    # India past the end of its calendar: checked up to 2026-12-31, not after.
     ("equity", "NSI", [bar("2026-12-30", 1500.0), bar("2026-12-31", 1501.0), flat("2027-01-04", 1501.0),
                        bar("2027-01-05", 1490.0)], dt.date(2027, 2, 1), ["2027-01-04", "2027-01-05"]),
 ])
-def test_a_bar_no_calendar_can_judge_is_kept_and_found(instrument_type, exchange, rows, today, unknown):
+def test_a_bar_no_calendar_can_judge_is_kept_and_found(india_ends_in_2026, instrument_type, exchange, rows, today,
+                                                       unknown):
     checked = run(instrument_type, exchange, rows, today)
     assert checked.keep.all()
     assert found(checked) == [(day, UNKNOWN_DAY_BAR) for day in unknown]
@@ -323,7 +324,7 @@ def test_a_gap_another_dataset_filled_is_not_a_gap_and_a_hole_between_datasets_i
     assert report([early, late]) == TickerChecks(checked=False, rules={RULES})
 
 
-def test_record_reports_the_checks_sorted_and_in_iso_dates(tmp_path):
+def test_record_reports_the_checks_sorted_and_in_iso_dates(tmp_path, india_ends_in_2026):
     store = DatasetStore(tmp_path)
     snap = nse_snapshot(frames={"RELIANCE.NS": nse_frame(),
                                 "INFY.NS": nse_frames(["2026-12-30", "2026-12-31", "2027-01-04"])},

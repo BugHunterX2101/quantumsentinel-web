@@ -557,6 +557,10 @@ def account_snapshot(db: Session, user_id: str, positions: list[dict],
     long_exposure = sum(v for v in values if v > 0)
     short_exposure = -sum(v for v in values if v < 0)
     equity = from_micros(cash) + sum(values)
+    in_shares: dict[str, float] = {}
+    for p, value in zip(positions, values):
+        in_shares[p["currency"]] = in_shares.get(p["currency"], 0.0) + value
+    in_cash = {c: from_micros(_in_home({c: total}, rates)) for c, (total, _) in held.items()}
     terms = fx_sheets.terms(db, user_id)
     return {
         "currency": rates.home,
@@ -567,9 +571,17 @@ def account_snapshot(db: Session, user_id: str, positions: list[dict],
         "reserved_cash": from_micros(reserved),
         "available_cash": from_micros(cash - reserved),
         "balances": [{"currency": c, "cash": from_micros(total), "reserved_cash": from_micros(part),
-                      "available_cash": from_micros(total - part), "value": from_micros(_in_home({c: total}, rates))}
+                      "available_cash": from_micros(total - part), "value": in_cash[c]}
                      for c, (total, part) in sorted(held.items(), key=lambda b: (b[0] != rates.home, b[0]))],
         "positions_value": round(sum(values), 6),
+        # What the account loses or gains if a currency moves. All of it
+        # together is the equity.
+        "by_currency": [{"currency": c, "cash": in_cash.get(c, 0.0), "positions": round(in_shares.get(c, 0.0), 6),
+                         "value": round(in_cash.get(c, 0.0) + in_shares.get(c, 0.0), 6),
+                         "share_of_equity": round((in_cash.get(c, 0.0) + in_shares.get(c, 0.0)) / equity, 6)
+                         if equity else 0.0}
+                        for c in sorted(in_cash.keys() | in_shares.keys(), key=lambda c: (c != rates.home, c))
+                        if in_cash.get(c) or in_shares.get(c)],
         "equity": round(equity, 6),
         "total_pnl": round(equity - initial_cash, 6),
         "gross_exposure": round(long_exposure + short_exposure, 6),

@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (dataset_registry, fx_rates, fx_sheets, paper_broker, paper_statement, proposal_acceptance,
+from .services import (dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
                        research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -1447,6 +1447,14 @@ def place_order(req: schemas.OrderRequest, user: models.User = Depends(get_curre
     return order_entry.submit(db, user.id, req, idempotency_key, redis_client=_redis_client)
 
 
+@app.post("/api/trading/orders/preview")
+def preview_order(req: schemas.OrderRequest, user: models.User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    """What this order would cost or bring in, which balances would pay and
+    at what exchange rate, or the refusal it would get. Places nothing."""
+    return order_entry.preview(db, user.id, req, redis_client=_redis_client)
+
+
 @app.get("/api/trading/orders")
 def list_orders(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     # Read-only: resting orders are filled by the background order sweeper.
@@ -1628,6 +1636,13 @@ def paper_statement_page(currency: schemas.CurrencyCode | None = None,
     return paper_statement.page(db, user.id, currency and _held_currency(currency), before, limit)
 
 
+@app.get("/api/portfolio/profit")
+def paper_profit_parts(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The account's profit split into price, currency and conversion cost,
+    in all, per holding (closed ones too) and on its cash."""
+    return paper_profit.split(db, user.id, fx_sheets.home_rates(db, user.id))
+
+
 @app.get("/api/portfolio/risk-metrics")
 def risk_metrics(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     return portfolio_service.risk_metrics(db, user.id)
@@ -1734,6 +1749,9 @@ def export_portfolio(user: models.User = Depends(get_current_user), db: Session 
     for name, value in metrics.items():
         if name not in ("equity_curve", "home_currency"):
             rows.append(_csv_row("metric", name, value))
+    profit = paper_profit.split(db, user.id, rates)
+    for part in ("price", "currency_move", "conversion_cost", "opening_difference", "total"):
+        rows.append(_csv_row("profit", part, profit[part]))
     return Response(
         "\n".join(rows) + "\n", media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=quantumsentinel-portfolio.csv"},

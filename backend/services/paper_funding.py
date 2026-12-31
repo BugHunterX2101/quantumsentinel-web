@@ -37,10 +37,14 @@ class InsufficientCash(Exception):
 
 @dataclass(frozen=True)
 class Funding:
-    """``takes``: millionths each balance pays, by currency. ``converted``:
-    how much of the price, in its own currency, the others' share bought."""
+    """``takes``: millionths each balance pays, by currency. ``bought``: how
+    much of the price, in its own currency, each of the others' share buys."""
     takes: Mapping[str, int]
-    converted: int
+    bought: Mapping[str, int]
+
+    @property
+    def converted(self) -> int:
+        return sum(self.bought.values())
 
 
 def proceeds(amount: int, source: str, target: str, sheet: Sheet, spread: Decimal) -> int:
@@ -67,7 +71,7 @@ def plan(cost: int, currency: str, free: Mapping[str, int], sheet: Sheet | None,
     takes = {currency: own} if own else {}
     others = {c: amount for c, amount in free.items() if c != currency and amount > 0}
     if own == cost:
-        return Funding(takes, 0)
+        return Funding(takes, {})
     if not others:
         raise InsufficientCash(own)
     if sheet is None:
@@ -80,14 +84,14 @@ def plan(cost: int, currency: str, free: Mapping[str, int], sheet: Sheet | None,
             price[c] = _price(c, currency, sheet, spread)
         except RateUnavailable as exc:
             unpriced = exc
-    missing = cost - own
+    missing, buys = cost - own, {}
     for c in sorted(price, key=lambda c: (c != home, -others[c] / price[c], c)):
         bought = min(missing, math.floor(others[c] / price[c]))
         if bought:
-            takes[c] = math.ceil(bought * price[c])
+            takes[c], buys[c] = math.ceil(bought * price[c]), bought
             missing -= bought
     if missing:
         if unpriced is not None:
             raise unpriced
         raise InsufficientCash(cost - missing)
-    return Funding(takes, cost - own)
+    return Funding(takes, buys)

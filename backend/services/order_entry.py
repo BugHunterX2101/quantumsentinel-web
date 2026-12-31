@@ -15,6 +15,7 @@ detail are what the routes answer.
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass
 from decimal import Decimal
 
 from fastapi import HTTPException
@@ -33,17 +34,7 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
 
     The caller has authenticated the user. ``redis_client`` is the app's own:
     without it, a kill switch set in another process is not seen."""
-    # Pydantic Literal types in schemas.py already enforce: quantity>0,
-    # side in (buy/sell), order_type in (market/limit/stop/stop_limit),
-    # time_in_force in (day/gtc/ioc) — these checks are now redundant.
-    # Cross-field semantic checks (price required for conditional order types)
-    # are not expressible in Literal and must stay here.
-    # FIX M9/M10: use explicit `is None` — `not price` would reject a
-    # valid limit_price of 0.0 (impossible for a real asset but defensive).
-    if req.order_type in ("limit", "stop_limit") and req.limit_price is None:
-        raise HTTPException(400, "limit_price required for limit orders")
-    if req.order_type in ("stop", "stop_limit") and req.stop_price is None:
-        raise HTTPException(400, "stop_price required for stop orders")
+    _require_prices(req)
 
     # A completed retry is a read-only operation: return it before deriving
     # positions or retrieving a fresh market price. This prevents a previously
@@ -56,6 +47,142 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     if cached_response is not None:
         return cached_response
 
+    checked = _check(db, user_id, req, redis_client)
+
+    # ML-DSA-65 signs the canonical order before it is accepted — persisted for audit.
+    supplied_envelope = [req.order_id, req.timestamp, req.expires_at, req.nonce]
+    if any(value is not None for value in supplied_envelope) and not all(value is not None for value in supplied_envelope):
+        raise HTTPException(400, "order_id, timestamp, expires_at, and nonce must be supplied together")
+    if all(value is not None for value in supplied_envelope):
+        order_id, timestamp, expires_at, nonce = req.order_id, req.timestamp, req.expires_at, req.nonce
+    else:
+        order_id = models.gen_uuid()
+        timestamp, expires_at, nonce = order_security.make_development_envelope(order_id)
+    order_security.validate_envelope(timestamp, expires_at, nonce)
+    canonical = order_security.canonical_order(
+        order_id=order_id, user_id=user_id, asset=req.asset, side=req.side,
+        quantity=req.quantity, order_type=req.order_type, limit_price=req.limit_price,
+        stop_price=req.stop_price, time_in_force=req.time_in_force,
+        timestamp=timestamp, expires_at=expires_at, nonce=nonce,
+    )
+    # Idempotency binds the caller's business payload. In development the
+    # server creates envelope fields, so hashing the generated nonce/order ID
+    # would make an otherwise identical retry look different.
+    signer_key_id, signature, signature_mode = order_security.verify_or_attest(
+        db, user_id, canonical, req.key_id, req.signature,
+    )
+    # Verify first: invalid signatures must not consume a retry key.
+    cached_response = order_security.reserve_idempotency(db, user_id, idempotency_key, payload_hash)
+    if cached_response is not None:
+        return cached_response
+    if db.get(models.Trade, order_id):
+        order_security.release_idempotency(db, user_id, idempotency_key)
+        raise HTTPException(409, "order_id was already used")
+
+    trade = models.Trade(
+        id=order_id,
+        user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
+        currency=checked.unit.currency, price_unit=checked.price_unit,
+        order_type=req.order_type, limit_price=req.limit_price, time_in_force=req.time_in_force,
+        stop_price=req.stop_price,
+        status="PENDING", pqc_signature=signature,
+    )
+    # The cash is reserved under the balances' locks and committed together
+    # with the order row: two concurrent orders can never both spend the
+    # same available cash, and a failed insert rolls the reservation back.
+    if req.side == "buy":
+        try:
+            trade.holds = paper_broker.with_rates(db, checked.rates.sheet, lambda sheet: paper_broker.try_reserve(
+                db, user_id, checked.cost, checked.unit.currency, sheet, checked.terms))
+        except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
+            db.rollback()
+            order_security.release_idempotency(db, user_id, idempotency_key)
+            raise _unfunded(exc, checked.cost, checked.unit.currency) from exc
+    db.add(trade)
+    db.add(models.OrderSecurityRecord(
+        trade_id=order_id, user_id=user_id, canonical_order=canonical,
+        request_hash=payload_hash, nonce=nonce,
+        expires_at=dt.datetime.fromtimestamp(expires_at, tz=dt.timezone.utc),
+        signer_key_id=signer_key_id, signature=signature, signature_mode=signature_mode,
+    ))
+    try:
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        order_security.release_idempotency(db, user_id, idempotency_key)
+        # Only the nonce's own uniqueness constraint means a replayed nonce;
+        # anything else is a real failure and must surface as one.
+        constraint = getattr(getattr(getattr(exc, "orig", None), "diag", None), "constraint_name", None)
+        if isinstance(exc, IntegrityError) and constraint == "uq_order_security_user_nonce":
+            raise HTTPException(409, "order nonce has already been used") from exc
+        raise
+    db.refresh(trade)
+
+    if checked.stale is not None:
+        fill = {"status": "ACCEPTED", "filled_price": None}
+    else:
+        fill = trading_service.simulate_fill(
+            trade.asset, trade.side, float(trade.quantity), trade.order_type,
+            float(trade.limit_price) if trade.limit_price is not None else None,
+            float(trade.stop_price) if trade.stop_price is not None else None,
+            last_price=checked.last_price,
+        )
+    outcome = paper_broker.FillOutcome("NOT_FILLED")
+    if fill["status"] == "FILLED":
+        outcome = paper_broker.fill_order(db, trade, fill["filled_price"], checked.rates.sheet)
+    if outcome.status == "WAITING" and (trade.order_type == "market" or trade.time_in_force == "ioc"):
+        # Its cash went elsewhere since it was reserved a moment ago, and the
+        # rest cannot be converted now. This order cannot rest until it can.
+        paper_broker.close_order(db, trade, "REJECTED")
+    elif outcome.status == "NOT_FILLED" and trade.time_in_force == "ioc":
+        paper_broker.close_order(db, trade, "EXPIRED")
+    elif outcome.status in ("NOT_FILLED", "WAITING"):
+        if checked.stale is None and trade.order_type == "stop_limit" and paper_broker.stop_triggered(
+                trade.side, float(trade.stop_price), checked.last_price):
+            # Triggered on arrival but not marketable: it rests as a limit order.
+            trade.order_type = "limit"
+            db.commit()
+        paper_broker.accept_order(db, trade)
+    db.refresh(trade)
+
+    record_outcome(db, trade, outcome.reason)
+    response = view(trade)
+    order_security.complete_idempotency(db, user_id, idempotency_key, response)
+    return response
+
+
+def _require_prices(req: schemas.OrderRequest) -> None:
+    # Pydantic Literal types in schemas.py already enforce: quantity>0,
+    # side in (buy/sell), order_type in (market/limit/stop/stop_limit),
+    # time_in_force in (day/gtc/ioc) — these checks are now redundant.
+    # Cross-field semantic checks (price required for conditional order types)
+    # are not expressible in Literal and must stay here.
+    # FIX M9/M10: use explicit `is None` — `not price` would reject a
+    # valid limit_price of 0.0 (impossible for a real asset but defensive).
+    if req.order_type in ("limit", "stop_limit") and req.limit_price is None:
+        raise HTTPException(400, "limit_price required for limit orders")
+    if req.order_type in ("stop", "stop_limit") and req.stop_price is None:
+        raise HTTPException(400, "stop_price required for stop orders")
+
+
+@dataclass(frozen=True)
+class _Checked:
+    """An order that may be placed, and what was found while checking it."""
+    unit: fx_rates.Unit             # what its price is counted in
+    price_unit: str | None          # the same as the order records it (_price_unit)
+    last_price: float
+    stale: trading_service.StaleMarketData | None
+    terms: fx_sheets.Terms
+    rates: fx_sheets.HomeRates
+    worth: Decimal                  # of one unit of its currency, in the home currency
+    price: float                    # what it is reserved, or previewed, at
+    cost: int                       # the quantity at that price, in millionths of its currency
+    funding: paper_funding.Funding | None       # of a buy
+
+
+def _check(db: Session, user_id: str, req: schemas.OrderRequest, redis_client) -> _Checked:
+    """Every check that depends on the market, the account and the risk
+    limits. It writes nothing but the account of a user who has none yet."""
     # One strict price observation drives the risk checks, the fill decision
     # and what the order is paid in. Without a real price the order is refused
     # — the paper broker never substitutes a guessed price — and it never
@@ -106,7 +233,8 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         price_for_risk = last_price
     # In the home currency, like the equity it is compared with.
     price_for_risk = float(unit.to_major(Decimal(str(price_for_risk))) * worth)
-    cost = 0
+    reference = paper_broker.reference_price(req.order_type, req.limit_price, req.stop_price, last_price)
+    cost, funding = paper_broker.cost_micros(req.quantity, reference, unit), None
     equity = account["equity"]
     if req.side == "buy":
         cap = equity * PAPER_MAX_POSITION_FRACTION
@@ -121,11 +249,13 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
                 f"{PAPER_MAX_POSITION_FRACTION:.0%} per-asset limit "
                 f"({paper_broker.money(paper_broker.to_micros(cap), rates.home)} of account equity)",
             )
-        cost = paper_broker.cost_micros(req.quantity, paper_broker.reference_price(
-            req.order_type, req.limit_price, req.stop_price, last_price), unit)
+
+        def fund(sheet: fx_rates.Sheet | None) -> paper_funding.Funding:
+            rates.sheet = sheet     # the one it is planned at, also when it had to be taken for this
+            return paper_broker.fund(cost, unit.currency, paper_broker.balances(db, user_id), sheet, terms)
+
         try:
-            paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.fund(
-                cost, unit.currency, paper_broker.balances(db, user_id), sheet, terms))
+            funding = paper_broker.with_rates(db, rates.sheet, fund)
         except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
             raise _unfunded(exc, cost, unit.currency) from exc
 
@@ -139,107 +269,50 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         current_gross_exposure=account["gross_exposure"] + account["reserved_cash"],
         redis_client=redis_client,
     )
+    return _Checked(unit, price_unit, last_price, stale, terms, rates, worth, reference, cost, funding)
 
-    # ML-DSA-65 signs the canonical order before it is accepted — persisted for audit.
-    supplied_envelope = [req.order_id, req.timestamp, req.expires_at, req.nonce]
-    if any(value is not None for value in supplied_envelope) and not all(value is not None for value in supplied_envelope):
-        raise HTTPException(400, "order_id, timestamp, expires_at, and nonce must be supplied together")
-    if all(value is not None for value in supplied_envelope):
-        order_id, timestamp, expires_at, nonce = req.order_id, req.timestamp, req.expires_at, req.nonce
+
+def preview(db: Session, user_id: str, req: schemas.OrderRequest, *, redis_client=None) -> dict:
+    """What ``submit`` would do with this order now, or the refusal it would
+    answer, with nothing placed, signed, reserved or logged. The order's
+    envelope and signature are not looked at."""
+    _require_prices(req)
+    checked = _check(db, user_id, req, redis_client)
+    currency, home = checked.unit.currency, checked.rates.home
+    conversions, problem = [], None
+    if checked.funding is not None:
+        cash = {c: -amount for c, amount in checked.funding.takes.items()}
+        conversions = [(c, checked.funding.takes[c], currency, bought) for c, bought in checked.funding.bought.items()]
     else:
-        order_id = models.gen_uuid()
-        timestamp, expires_at, nonce = order_security.make_development_envelope(order_id)
-    order_security.validate_envelope(timestamp, expires_at, nonce)
-    canonical = order_security.canonical_order(
-        order_id=order_id, user_id=user_id, asset=req.asset, side=req.side,
-        quantity=req.quantity, order_type=req.order_type, limit_price=req.limit_price,
-        stop_price=req.stop_price, time_in_force=req.time_in_force,
-        timestamp=timestamp, expires_at=expires_at, nonce=nonce,
-    )
-    # Idempotency binds the caller's business payload. In development the
-    # server creates envelope fields, so hashing the generated nonce/order ID
-    # would make an otherwise identical retry look different.
-    signer_key_id, signature, signature_mode = order_security.verify_or_attest(
-        db, user_id, canonical, req.key_id, req.signature,
-    )
-    # Verify first: invalid signatures must not consume a retry key.
-    cached_response = order_security.reserve_idempotency(db, user_id, idempotency_key, payload_hash)
-    if cached_response is not None:
-        return cached_response
-    if db.get(models.Trade, order_id):
-        order_security.release_idempotency(db, user_id, idempotency_key)
-        raise HTTPException(409, "order_id was already used")
+        cash = {currency: checked.cost}
+        if checked.terms.after_sale == "convert" and currency != home:
+            try:
+                brings = paper_funding.proceeds(checked.cost, currency, home, checked.rates.sheet, checked.terms.spread)
+            except fx_rates.RateUnavailable as exc:
+                brings, problem = 0, f"{exc}; the {currency} from this sale would not be converted"
+            if brings:
+                cash, conversions = {home: brings}, [(currency, checked.cost, home, brings)]
+    return {
+        "asset": req.asset, "side": req.side, "quantity": req.quantity, "order_type": req.order_type,
+        "currency": currency, "price_unit": checked.price_unit,
+        # A market order's is the last price, and another order's its own.
+        "price": checked.price, "market_open": checked.stale is None,
+        "amount": paper_broker.from_micros(checked.cost),
+        "home_currency": home,
+        "home_amount": round(paper_broker.from_micros(checked.cost) * float(checked.worth), 6),
+        "cash": [{"currency": c, "amount": paper_broker.from_micros(amount)} for c, amount in cash.items()],
+        "fx_spread": float(checked.terms.spread),
+        "conversions": [_conversion(checked.rates.sheet, *conversion) for conversion in conversions],
+        "note": problem,
+    }
 
-    trade = models.Trade(
-        id=order_id,
-        user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
-        currency=unit.currency, price_unit=price_unit,
-        order_type=req.order_type, limit_price=req.limit_price, time_in_force=req.time_in_force,
-        stop_price=req.stop_price,
-        status="PENDING", pqc_signature=signature,
-    )
-    # The cash is reserved under the balances' locks and committed together
-    # with the order row: two concurrent orders can never both spend the
-    # same available cash, and a failed insert rolls the reservation back.
-    if req.side == "buy":
-        try:
-            trade.holds = paper_broker.with_rates(db, rates.sheet, lambda sheet: paper_broker.try_reserve(
-                db, user_id, cost, unit.currency, sheet, terms))
-        except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
-            db.rollback()
-            order_security.release_idempotency(db, user_id, idempotency_key)
-            raise _unfunded(exc, cost, unit.currency) from exc
-    db.add(trade)
-    db.add(models.OrderSecurityRecord(
-        trade_id=order_id, user_id=user_id, canonical_order=canonical,
-        request_hash=payload_hash, nonce=nonce,
-        expires_at=dt.datetime.fromtimestamp(expires_at, tz=dt.timezone.utc),
-        signer_key_id=signer_key_id, signature=signature, signature_mode=signature_mode,
-    ))
-    try:
-        db.commit()
-    except Exception as exc:
-        db.rollback()
-        order_security.release_idempotency(db, user_id, idempotency_key)
-        # Only the nonce's own uniqueness constraint means a replayed nonce;
-        # anything else is a real failure and must surface as one.
-        constraint = getattr(getattr(getattr(exc, "orig", None), "diag", None), "constraint_name", None)
-        if isinstance(exc, IntegrityError) and constraint == "uq_order_security_user_nonce":
-            raise HTTPException(409, "order nonce has already been used") from exc
-        raise
-    db.refresh(trade)
 
-    if stale is not None:
-        fill = {"status": "ACCEPTED", "filled_price": None}
-    else:
-        fill = trading_service.simulate_fill(
-            trade.asset, trade.side, float(trade.quantity), trade.order_type,
-            float(trade.limit_price) if trade.limit_price is not None else None,
-            float(trade.stop_price) if trade.stop_price is not None else None,
-            last_price=last_price,
-        )
-    outcome = paper_broker.FillOutcome("NOT_FILLED")
-    if fill["status"] == "FILLED":
-        outcome = paper_broker.fill_order(db, trade, fill["filled_price"], rates.sheet)
-    if outcome.status == "WAITING" and (trade.order_type == "market" or trade.time_in_force == "ioc"):
-        # Its cash went elsewhere since it was reserved a moment ago, and the
-        # rest cannot be converted now. This order cannot rest until it can.
-        paper_broker.close_order(db, trade, "REJECTED")
-    elif outcome.status == "NOT_FILLED" and trade.time_in_force == "ioc":
-        paper_broker.close_order(db, trade, "EXPIRED")
-    elif outcome.status in ("NOT_FILLED", "WAITING"):
-        if stale is None and trade.order_type == "stop_limit" and paper_broker.stop_triggered(
-                trade.side, float(trade.stop_price), last_price):
-            # Triggered on arrival but not marketable: it rests as a limit order.
-            trade.order_type = "limit"
-            db.commit()
-        paper_broker.accept_order(db, trade)
-    db.refresh(trade)
-
-    record_outcome(db, trade, outcome.reason)
-    response = view(trade)
-    order_security.complete_idempotency(db, user_id, idempotency_key, response)
-    return response
+def _conversion(sheet: fx_rates.Sheet, source: str, amount: int, target: str, received: int) -> dict:
+    gave, got = sheet.rate(source), sheet.rate(target)
+    return {"from_currency": source, "amount": paper_broker.from_micros(amount),
+            "to_currency": target, "received": paper_broker.from_micros(received),
+            # Before the spread, and when the older of the two rates was quoted.
+            "rate": float(got.per_dollar / gave.per_dollar), "rate_at": paper_broker.epoch(min(gave.at, got.at))}
 
 
 def _supported_unit(asset: str, spelled: str | None) -> fx_rates.Unit:

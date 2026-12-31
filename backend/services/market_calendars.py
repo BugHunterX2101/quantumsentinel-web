@@ -11,7 +11,7 @@ A day has one of three statuses:
 * ``SESSION``: the market trades and a daily bar is expected.
 * ``CLOSED``: the market does not trade and no bar is expected.
 * ``UNKNOWN``: no calendar here can answer. This covers dates beyond a
-  calendar's coverage (XBOM records holidays only up to 2026) and days whose
+  calendar's coverage (XBOM records holidays only up to 2027) and days whose
   bar is known to be unreliable (below). Callers fail loudly on it: an
   UNKNOWN day with no bar by the deadline counts as missed, and is never
   taken to be a holiday.
@@ -28,8 +28,10 @@ fault for the provider's bar checks (R7-0b), not a calendar error:
   time, so its bar can arrive an hour after the run window opens, and it has
   bars on three US holidays in 2026 (none from 2015 to 2025).
 * ``INDIA``, XBOM: NSE (NSI) and BSE. XBOM matched NSE's own 2026 holiday
-  list exactly. Its holidays end at 2026-12-31, and later dates are UNKNOWN
-  until the library or a reviewed year (``REVIEWED_YEARS``) covers them.
+  list exactly, and its 2027 holidays, which 4.13.5 added from BSE's notice of
+  2026-12-22, are the ten weekday ones of NSE's circular CMTR78111 of the same
+  day. They end at 2027-12-31, and later dates are UNKNOWN until the library
+  or a reviewed year (``REVIEWED_YEARS``) covers them.
   XBOM counts each Diwali Muhurat session (about an hour of trading on a day
   NSE lists as a holiday) as closed. Yahoo has bars with volume for every
   weekday one from 2017 to 2025, and for RELIANCE.NS on the 2019 and 2020

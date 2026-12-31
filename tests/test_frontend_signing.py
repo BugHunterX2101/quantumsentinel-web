@@ -9,7 +9,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from backend import main
 from backend.services import order_security, signing_keys
 
 SCRIPT = Path(__file__).resolve().parent.parent / "frontend" / "signing.js"
@@ -63,3 +65,11 @@ def test_the_screen_s_elements_are_in_the_page():
     for name in names:
         assert f'id="{name}"' in INDEX, name
     assert INDEX.index("/assets/signing.js") < INDEX.index("/assets/app.js")
+
+
+def test_the_page_learns_whether_an_order_needs_its_signature(monkeypatch):
+    http = TestClient(main.app)
+    for environment, needed in (("development", False), ("production", True)):
+        monkeypatch.setattr(order_security, "ENVIRONMENT", environment)
+        assert http.get("/api/meta").json()["orders_need_client_signature"] is needed
+    assert "state.meta?.orders_need_client_signature" in APP_JS

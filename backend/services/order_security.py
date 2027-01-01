@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .. import models
@@ -113,53 +113,30 @@ def verify_or_attest(db: Session, user_id: str, canonical: str,
     return "server-development-attestation", pqc.b64(security_service.server_identity.sign(canonical.encode())), "development_server"
 
 
-def reserve_idempotency(db: Session, user_id: str, key: str | None,
-                        payload_hash: str) -> dict | None:
-    """Return the original response for a safe retry, or reserve a new key."""
+def find_idempotency(db: Session, user_id: str, key: str | None, payload_hash: str) -> models.IdempotencyRecord | None:
+    """What the same request left under ``key``, if it was accepted before."""
     validate_idempotency_key(key)
     if not key:
         return None
     existing = db.query(models.IdempotencyRecord).filter_by(user_id=user_id, idempotency_key=key).first()
-    if existing:
-        if existing.request_hash != payload_hash:
-            raise HTTPException(409, "Idempotency-Key was already used with different payload")
-        if existing.response_json is not None:
-            return existing.response_json
-        raise HTTPException(409, "an order with this Idempotency-Key is in progress")
-    db.add(models.IdempotencyRecord(user_id=user_id, idempotency_key=key, request_hash=payload_hash))
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        # A concurrent request reserved the same key first: its committed row
-        # now decides (replay, conflict or in progress). Any other integrity
-        # failure is not a race and retrying it would loop forever.
-        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) != "uq_idempotency_user_key":
-            raise
-        return reserve_idempotency(db, user_id, key, payload_hash)
-    return None
-
-
-def get_completed_idempotency_response(db: Session, user_id: str, key: str | None,
-                                       payload_hash: str) -> dict | None:
-    """Return a completed idempotent response without reserving a new key.
-
-    This is deliberately read-only so the order route can check a completed
-    retry before doing position marking, price retrieval, risk evaluation, or
-    cryptographic attestation. New submissions still use
-    :func:`reserve_idempotency` only after their normal authorization checks.
-    """
-    validate_idempotency_key(key)
-    if not key:
-        return None
-    existing = db.query(models.IdempotencyRecord).filter_by(user_id=user_id, idempotency_key=key).first()
-    if not existing:
-        return None
-    if existing.request_hash != payload_hash:
+    if existing and existing.request_hash != payload_hash:
         raise HTTPException(409, "Idempotency-Key was already used with different payload")
-    if existing.response_json is not None:
-        return existing.response_json
-    raise HTTPException(409, "an order with this Idempotency-Key is in progress")
+    return existing
+
+
+def claim_idempotency(db: Session, user_id: str, key: str | None, payload_hash: str, order_id: str) -> bool:
+    """Take ``key`` for ``order_id``, or say that the key or that id is taken.
+
+    Not committed: the caller commits it together with the order. So a key is
+    never taken without an order, wherever the process ends, and the order it
+    is for can be found. A request with the same key waits here until the
+    first one's order is stored or rolled back.
+    """
+    if not key:
+        return True
+    return db.execute(insert(models.IdempotencyRecord).values(
+        id=order_id, user_id=user_id, idempotency_key=key, request_hash=payload_hash,
+    ).on_conflict_do_nothing().returning(models.IdempotencyRecord.id)).first() is not None
 
 
 def validate_idempotency_key(key: str | None, what: str = "order submission") -> None:
@@ -170,18 +147,6 @@ def validate_idempotency_key(key: str | None, what: str = "order submission") ->
         return
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key):
         raise HTTPException(400, "invalid Idempotency-Key")
-
-
-def release_idempotency(db: Session, user_id: str, key: str | None) -> None:
-    """Drop an in-progress reservation whose order was never created, so a
-    retry of a request that failed validation is not stuck at 409 forever."""
-    if not key:
-        return
-    record = models.IdempotencyRecord
-    db.query(record).filter(
-        record.user_id == user_id, record.idempotency_key == key, record.response_json.is_(None),
-    ).delete(synchronize_session=False)
-    db.commit()
 
 
 def complete_idempotency(db: Session, user_id: str, key: str | None, response: dict) -> None:

@@ -646,7 +646,7 @@ class StrategyDeployment(Base):
     seq = Column(Integer, nullable=False)
     follows = Column(Integer, nullable=True)
     action = Column(String(16), nullable=False)  # started | stopped
-    mode = Column(String(16), nullable=True)  # shadow (starts only)
+    mode = Column(String(16), nullable=True)  # shadow | canary (starts only)
     approval_id = Column(String, nullable=True)
     approval_action = Column(String(16), nullable=True)
     canary_eligible = Column(Boolean, nullable=True)
@@ -655,7 +655,8 @@ class StrategyDeployment(Base):
     # starts made since to having both, and starts before it have neither).
     period = Column(String(8), nullable=True)
     initial_capital = Column(Float, nullable=True)
-    # Stops only: owner_stopped | approval_withdrawn, or the trigger the
+    # Stops only: owner_stopped | approval_withdrawn | canary_started |
+    # mandate_expired | key_revoked (migration 0040), or the trigger the
     # runtime demoted it on (migration 0029), with what showed it in
     # ``demotion`` (a JSON object; demotions only).
     stop_reason = Column(String(32), nullable=True)
@@ -793,6 +794,47 @@ class ShadowOrder(Base):
     fill_model = Column(String(32), nullable=False, default="next_bar_close")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     write_txid = Column(BigInteger, nullable=False)
+
+
+class CanaryRequest(Base):
+    """A user's request to run one of their deployments as a canary
+    (services/canary_start.py), with the limits they ask for. Its id becomes
+    the id of the canary's own start row.
+
+    Append-only (migration 0040's triggers)."""
+    __tablename__ = "canary_requests"
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_canary_requests_user"),
+        ForeignKeyConstraint(["deployment_id", "user_id", "strategy_version_id", "deployment_action"],
+                             ["strategy_deployments.id", "strategy_deployments.user_id",
+                              "strategy_deployments.strategy_version_id", "strategy_deployments.action"],
+                             name="fk_canary_requests_deployment"),
+        Index("ix_canary_requests_deployment", "deployment_id", "created_at"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    deployment_id = Column(String, nullable=False)
+    user_id = Column(String, nullable=False)
+    strategy_version_id = Column(String(80), nullable=False)
+    deployment_action = Column(String(16), nullable=False)
+    max_buy_value = Column(Numeric(20, 6), nullable=False)      # of the currency its prices are paid in
+    max_orders_per_session = Column(Integer, nullable=False)
+    days = Column(Integer, nullable=False)                      # the longest the mandate may run
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CanaryDecision(Base):
+    """An operator's answer to a request, never the request's own user's (a
+    CHECK in migration 0040). Append-only."""
+    __tablename__ = "canary_decisions"
+    __table_args__ = (ForeignKeyConstraint(["request_id", "user_id"], ["canary_requests.id", "canary_requests.user_id"],
+                                           name="fk_canary_decisions_request"),)
+
+    request_id = Column(String, primary_key=True)
+    user_id = Column(String, nullable=False)
+    decided_by = Column(String, ForeignKey("users.id", name="fk_canary_decisions_decided_by"), nullable=False)
+    approved = Column(Boolean, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class CanaryRefusal(Base):

@@ -86,6 +86,9 @@ OPERATOR_ROLES = frozenset({"admin", "risk_admin"})
 PAPER_INITIAL_CASH = float(os.getenv("PAPER_INITIAL_CASH", "100000"))
 # Per-asset concentration cap as a fraction of account equity.
 PAPER_MAX_POSITION_FRACTION = float(os.getenv("PAPER_MAX_POSITION_FRACTION", "0.05"))
+# Whether a user may start a canary that nobody else approved, a day after
+# asking for it. Only while no other user is an operator (canary_start.py).
+CANARY_SELF_APPROVAL = os.getenv("CANARY_SELF_APPROVAL", "false").lower() == "true"
 # What a conversion between two paper balances costs, as a fraction of it. The
 # default is what Interactive Brokers publishes for automatic conversions.
 PAPER_FX_SPREAD = Decimal(os.getenv("PAPER_FX_SPREAD", "0.0003"))

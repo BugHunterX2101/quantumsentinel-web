@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (canary, canary_orders, close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
+from .services import (canary, canary_orders, canary_start, close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
                        research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -2431,7 +2431,8 @@ def list_shadow_sessions(deployment_id: str, limit: int = Query(100, ge=1, le=50
                          user: models.User = Depends(get_current_user),
                          db: Session = Depends(get_db)):
     """The sessions one of the caller's deployments has run in shadow, newest
-    first, each with the orders it intended. None was ever placed."""
+    first, each with the orders it intended. Only a canary's are placed
+    (``list_canary_orders``)."""
     if strategy_deployments.get_for_user(db, user.id, deployment_id) is None:
         raise HTTPException(404, "Deployment not found")
     return shadow_runs.list_sessions(db, deployment_id, limit)
@@ -2455,11 +2456,104 @@ def list_canary_orders(deployment_id: str, limit: int = Query(20, ge=1, le=100),
 def get_canary_readiness(deployment_id: str, user: models.User = Depends(get_current_user),
                          db: Session = Depends(get_db)):
     """What still keeps one of the caller's deployments from a canary
-    (services/canary.py). Nothing can start one yet."""
+    (services/canary.py)."""
     row = strategy_deployments.get_for_user(db, user.id, deployment_id)
     if row is None or row.action != strategy_deployments.STARTED:
         raise HTTPException(404, "Deployment not found")
     return canary.readiness(db, row)
+
+
+def _canary_error(exc: canary_start.CanaryError) -> HTTPException:
+    return HTTPException(404 if isinstance(exc, canary_start.NotFound) else 409, str(exc))
+
+
+@app.get("/api/research/strategy-deployments/{deployment_id}/canary/size")
+def get_canary_size(deployment_id: str, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """How large a canary of one of the caller's deployments would be in
+    their account now. 409 until the deployment is ready for one."""
+    try:
+        return canary_start.size(db, user.id, deployment_id)
+    except canary_start.CanaryError as exc:
+        raise _canary_error(exc) from None
+
+
+@app.post("/api/research/strategy-deployments/{deployment_id}/canary-requests", status_code=201)
+def request_canary(deployment_id: str, req: schemas.CanaryRequestBody, user: models.User = Depends(get_session_user),
+                   db: Session = Depends(get_db)):
+    """Ask for a canary of one of the caller's running deployments
+    (services/canary_start.py), from a browser session only. 409 while
+    something stands in its way. A later request replaces this one."""
+    try:
+        row = canary_start.request(db, user.id, deployment_id, req.max_buy_value, req.max_orders_per_session, req.days)
+    except canary_start.CanaryError as exc:
+        db.rollback()
+        raise _canary_error(exc) from None
+    security_service.write_audit_log(       # commits the request first
+        db, user.id, canary_start.AUDIT_REQUESTED, "strategy_version", row.strategy_version_id,
+        {"request_id": row.id, "deployment_id": row.deployment_id, "max_buy_value": str(req.max_buy_value),
+         "max_orders_per_session": row.max_orders_per_session, "days": row.days})
+    return canary_start.view(db, db.get(models.CanaryRequest, row.id))
+
+
+@app.get("/api/research/canary-requests")
+def list_canary_requests(user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The caller's own requests, newest first, and, for an operator, those
+    of others that wait for an answer."""
+    return {"mine": canary_start.list_for_user(db, user.id),
+            "to_decide": canary_start.to_decide(db, user.id) if _is_admin(user) else []}
+
+
+@app.post("/api/research/canary-requests/{request_id}/decision", status_code=201)
+def decide_canary_request(request_id: str, req: schemas.CanaryDecisionBody,
+                          user: models.User = Depends(get_session_user), db: Session = Depends(get_db)):
+    """An operator approves or refuses another user's request, once, from a
+    browser session only."""
+    if not _is_admin(user):
+        raise HTTPException(403, "deciding on a canary requires an operator role")
+    try:
+        row = canary_start.decide(db, user.id, request_id, req.approved)
+    except canary_start.CanaryError as exc:
+        db.rollback()
+        raise _canary_error(exc) from None
+    answer = {"request_id": row.request_id, "approved": row.approved}
+    security_service.write_audit_log(       # commits the answer first
+        db, user.id, canary_start.AUDIT_APPROVED if req.approved else canary_start.AUDIT_REFUSED, "canary_request",
+        row.request_id, {"user_id": row.user_id})
+    return answer
+
+
+@app.get("/api/research/canary-requests/{request_id}/terms")
+def get_canary_terms(request_id: str, user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The mandate to sign for one of the caller's approved requests, sized
+    for their account as it is now. It has to be signed within minutes."""
+    try:
+        return canary_start.terms(db, user.id, request_id)
+    except canary_start.CanaryError as exc:
+        raise _canary_error(exc) from None
+
+
+@app.post("/api/research/canary-requests/{request_id}/start")
+def start_canary(request_id: str, req: schemas.CanaryStartBody, user: models.User = Depends(get_session_user),
+                 db: Session = Depends(get_db)):
+    """Start the canary of one of the caller's approved requests under the
+    mandate they signed, from a browser session only. It takes over from the
+    shadow deployment, which stops. 201 for a new start, 200 for the same
+    again, 409 if anything changed since or the mandate is not good."""
+    try:
+        row, stopped, mandate = canary_start.start(db, user.id, request_id, req.statement, req.key_id, req.signature)
+    except canary_start.CanaryError as exc:
+        db.rollback()
+        raise _canary_error(exc) from None
+    if mandate is None:
+        db.rollback()
+    else:
+        said = {"deployment_id": row.id, "seq": row.seq, "mode": row.mode, "approval_id": row.approval_id,
+                "period": row.period, "initial_capital": row.initial_capital, "mandate_id": mandate.id,
+                "takes_over_from": stopped.id, "expires_at": mandate.expires_at.isoformat()}
+        _audit_deployment_stop(db, user.id, stopped)        # commits all three rows first
+        security_service.write_audit_log(db, user.id, strategy_deployments.AUDIT_STARTED, "strategy_version",
+                                         row.strategy_version_id, said)
+    return JSONResponse(strategy_deployments.view(db, row), status_code=200 if mandate is None else 201)
 
 
 @app.get("/api/research/jobs")

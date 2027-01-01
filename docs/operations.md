@@ -42,6 +42,7 @@ Configuration, PostgreSQL, database roles, the production Compose wiring, upgrad
 | `PAPER_INITIAL_CASH` | `100000` | Starting cash of every paper account, in US dollars; clients cannot choose it |
 | `PAPER_MAX_POSITION_FRACTION` | `0.05` | Per-asset cap as a fraction of equity |
 | `PAPER_FX_SPREAD` | `0.0003` | What converting paper cash costs on top of the exchange rate, as a fraction (0.03%), for every account that has not set its own |
+| `CANARY_SELF_APPROVAL` | `false` | `true` lets a user start a canary 24 hours after asking for it, without another person's approval, as long as no other user is an operator |
 | `ORDER_SWEEPER_ENABLED`, `ORDER_SWEEP_INTERVAL_SECONDS` | `true`, `5` | Background fills of resting orders, and the release of orders a crash left half placed; reads never fill |
 | `MAX_QUOTE_AGE_SECONDS` | `1200` | An order executes only against a quote whose last trade (exchange timestamp) is at most this old: admits ~15-minute-delayed feeds, excludes a closed market's last close |
 

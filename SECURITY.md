@@ -238,10 +238,17 @@
   deployment bought itself, and a user's deployments together place at most
   30 orders a minute (a few more if they arrive at the same moment).
   Stopping the deployment or revoking the key ends it. The server
-  signs the order, which names the mandate. No release can start such a
-  deployment yet: the database takes only the mode `shadow`, and no request
-  reaches this path. The API places these orders itself (`canary_orders.py`);
-  the strategy runtime can neither place one nor read what became of it.
+  signs the order, which names the mandate. The API places these orders
+  itself (`canary_orders.py`); the strategy runtime can neither place one nor
+  read what became of it.
+- Such a deployment, a canary, starts only from a shadow deployment of the
+  same version with 20 sessions in a row on time, after an operator other
+  than its user approved the request (`canary_requests`, `canary_decisions`;
+  the database refuses one's own approval), and with that user's signature
+  over the mandate. All of it is checked again in the transaction that starts
+  it. `CANARY_SELF_APPROVAL=true` lets a user do without the approval 24 hours
+  after asking, but only while no other user is an operator. Whoever can write
+  the database or set roles as the server does can get around this.
 - Such an order fills at a later close (`close_orders.py`). Until then it can
   be cancelled; after it nobody can, since they could have seen the price.
   Whether it was stopped, its key revoked or a kill switch set is settled

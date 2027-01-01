@@ -1,6 +1,6 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — a person deploys an approved strategy version in shadow
-(gate G3).
+(gate G3), and later as a canary (G4, started in canary_start.py).
 
 Shadow runs an approved version's frozen spec on each new session and
 records the orders it would have placed, without placing any (R7-3). This
@@ -52,9 +52,9 @@ asset, or its leverage, is no reason. What the database holds decides each:
 * ``instruments_not_determined``, always for now: currency and instrument
   type (index, fund, continuous future) live in the dataset blobs, which the
   API cannot read in production, so the non-USD, mixed-currency and
-  instrument reasons cannot be decided here. They fail closed, so a start
-  is never canary-eligible. A deployment's sessions say what it trades, and
-  canary.py reads them.
+  instrument reasons cannot be decided here. They fail closed, so a shadow
+  start is never canary-eligible. Its sessions say what it trades, canary.py
+  reads them, and ``promote`` starts the canary once nothing is left.
 """
 from __future__ import annotations
 
@@ -74,6 +74,10 @@ STOPPED = "stopped"
 SHADOW = "shadow"
 OWNER_STOPPED = "owner_stopped"
 APPROVAL_WITHDRAWN = "approval_withdrawn"
+CANARY = "canary"
+CANARY_STARTED = "canary_started"           # the canary that takes over from this deployment was
+# A canary that can place no more orders is stopped (canary_orders.py).
+MANDATE_EXPIRED, KEY_REVOKED = "mandate_expired", "key_revoked"
 AUDIT_STARTED = "STRATEGY_DEPLOYMENT_STARTED"
 AUDIT_STOPPED = "STRATEGY_DEPLOYMENT_STOPPED"
 AUDIT_DEMOTED = "STRATEGY_DEPLOYMENT_DEMOTED"
@@ -209,6 +213,8 @@ def start(db: Session, user_id: str, approval_id: str, period: str, initial_capi
         raise NotDeployable(f"This approval of {version_id} is no longer in force")
     last = latest(db, user_id, version_id)
     if last is not None and last.action == STARTED:
+        if last.mode != SHADOW:
+            raise NotDeployable(f"{version_id} is running as a canary; stop it first")
         if last.approval_id == approval.id:
             return Change(last, created=False)
         raise NotDeployable(f"{version_id} is running under another approval; stop it first")
@@ -230,6 +236,40 @@ def start(db: Session, user_id: str, approval_id: str, period: str, initial_capi
     if won is not None and won.action == STARTED and won.approval_id == approval.id:
         return Change(won, created=False)
     raise NotDeployable(f"The deployment of {version_id} changed while this one was made; reload and try again")
+
+
+def promote(db: Session, deployment: models.StrategyDeployment, canary_id: str) -> tuple[
+        models.StrategyDeployment, models.StrategyDeployment]:
+    """Stop ``deployment``, a running start, and start its version as a canary
+    with the id ``canary_id``, in the caller's transaction and under the
+    version's lock, held by the caller, who has checked that nothing stands
+    in the way (canary.readiness, canary_start). Returns the new start and
+    the stop before it. Raises NotDeployable."""
+    from . import event_simulator
+
+    engine = validated_engine(db, db.get(models.StrategyApproval, deployment.approval_id))
+    if engine != event_simulator.ENGINE_VERSION:
+        raise NotDeployable(f"this version was validated on the engine {engine}, and this release runs "
+                            f"{event_simulator.ENGINE_VERSION}")
+    stopped = _stop(db, deployment, CANARY_STARTED)
+    row = models.StrategyDeployment(
+        id=canary_id, user_id=deployment.user_id, strategy_version_id=deployment.strategy_version_id,
+        seq=stopped.row.seq + 1, follows=stopped.row.seq, action=STARTED, mode=CANARY,
+        approval_id=deployment.approval_id, approval_action=deployment.approval_action, canary_eligible=True,
+        canary_reasons=[], period=deployment.period, initial_capital=deployment.initial_capital,
+        created_at=dt.datetime.now(dt.timezone.utc))
+    if not stopped.created or not _insert(db, row):
+        raise NotDeployable("the deployment changed while its canary was started; reload and try again")
+    return row, stopped.row
+
+
+def end_canary(db: Session, deployment_id: str, reason: str) -> models.StrategyDeployment | None:
+    """Stop a canary that can place no more orders, in the caller's
+    transaction; None if it no longer runs."""
+    deployment = db.get(models.StrategyDeployment, deployment_id)
+    if not is_running(db, deployment):
+        return None
+    return _stop(db, deployment, reason).row
 
 
 def get_for_user(db: Session, user_id: str, deployment_id: str) -> models.StrategyDeployment | None:

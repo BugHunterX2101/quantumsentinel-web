@@ -3211,6 +3211,9 @@ document.getElementById('proposals-more').addEventListener('click', () => loadPr
 const DEPLOYMENT_STOPS = {
   owner_stopped: 'You stopped it.',
   approval_withdrawn: 'Its approval was withdrawn.',
+  canary_started: 'Its canary took over.',
+  mandate_expired: 'The time you signed for ended.',
+  key_revoked: 'You revoked the key that you signed for it with.',
   run_error: 'A session could not run as the version was approved.',
   not_reproducible: 'A recorded session, run again, gave another result.',
   bar_restated: 'The data source changed a close that a session had run on.',

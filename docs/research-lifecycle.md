@@ -183,7 +183,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 
 ## 9. Deployment
 
-[`strategy_deployments.py`](../backend/services/strategy_deployments.py), migration 0025. A shadow deployment places no orders: it records the decision, and the strategy runtime runs its sessions.
+[`strategy_deployments.py`](../backend/services/strategy_deployments.py), migration 0025. It records the decision, and the strategy runtime runs its sessions. A shadow deployment places no orders; a canary, which takes over from one, does.
 
 - **Under the approval in force.**
   - A start names the version's approval in force; a foreign key ties it to an approval of the same user and version.
@@ -221,7 +221,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Canary eligibility is recorded.**
   - Each start records `canary_eligible` and the reasons it could not be: shorting, which the paper account cannot do, or a validation on datasets snapshotted before the bar checks. How much the spec allows in one asset, or its leverage, is no reason: a canary's orders are scaled to the account (below).
   - The API cannot read dataset blobs, so every start lists `instruments_not_determined`.
-- **Placing orders is not possible yet.** [`strategy_mandates.py`](../backend/services/strategy_mandates.py) (migration 0037) holds the mandate a user will sign for a canary: the scale of its orders, the unit of its prices, the most a buy may be worth, the most orders in a session, and an end at most 90 days away. Every order placed under it is checked against the signed text and stored with the mandate's id and its session. Nothing can start a canary: a deployment's only mode is `shadow`. An order is refused unless all of these hold as well:
+- **A canary places orders under a mandate.** [`strategy_mandates.py`](../backend/services/strategy_mandates.py) (migration 0037) holds what its user signed for it: the scale of its orders, the unit of its prices, the most a buy may be worth, the most orders in a session, and an end at most 90 days away. Every order placed under it is checked against the signed text and stored with the mandate's id and its session. An order is refused unless all of these hold as well:
   - Its session recorded that order (section 10): the same symbol and side, and at least that quantity once scaled.
   - The API's own reading of the sizing day's close is within 1% of the one the session recorded. This refuses a share split since, whose quantity is wrong.
   - The close it is for is known, has not passed, and comes before the mandate ends.
@@ -244,7 +244,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **At the close** the sweeper executes it or ends it, once. It is cancelled if the deployment was stopped, the mandate's key was revoked or a kill switch covers it. It expires if no sweep ran within 15 minutes. From the close on nobody can cancel it: they could have seen the price.
   - **Afterwards** it is booked at the close the deployment's next session recorded, if the API reads the same within 1%, for both days and in the same currency. If no session recorded that close by the next one's deadline, the API books it at its own reading: a deployment stopped after the close runs no more sessions, and stopping it does not take the order back.
   - **It expires unfilled** if that close is more than 10% from the one it was sized at, or if after that deadline two attempts a minute apart still cannot confirm it.
-- **Whether a deployment has earned a canary** is read from its sessions, by [`canary.py`](../backend/services/canary.py) (`GET /api/research/strategy-deployments/{deployment_id}/canary`). Nothing can start one yet. It is ready when none of these holds:
+- **Whether a deployment has earned a canary** is read from its sessions, by [`canary.py`](../backend/services/canary.py) (`GET /api/research/strategy-deployments/{deployment_id}/canary`). It is ready when none of these holds:
   - **Its version:** the reasons above, except `instruments_not_determined`.
   - **Its record:** fewer than 20 sessions in a row on time (`too_few_sessions`). A late session starts the count again, and while one is overdue (`session_overdue`) none counts. A stopped deployment is `not_running`.
   - **What it trades,** as each of those sessions recorded it:
@@ -252,6 +252,12 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
     - prices in more than one unit (`mixed_currency`), pounds and pence included, because a strategy adds its prices up as they are;
     - a currency the paper account does not hold (`currency_not_supported`).
     - Sessions recorded before this release do not say, so they give `instruments_not_determined` until 20 later ones exist.
+- **Starting a canary (gate G4)** takes three steps, in [`canary_start.py`](../backend/services/canary_start.py) (migration 0040):
+  - **Its user asks for it,** with the most one buy may be worth, the most orders in a session and the days it may run. The deployment has to be ready. A new request replaces the one before.
+  - **An operator other than that user approves or refuses it,** once, within 30 days. With `CANARY_SELF_APPROVAL=true` a user may go on without an answer 24 hours after asking, but only while no other user is an operator.
+  - **Its user signs the mandate** for the account as it is then, and starts it. Readiness, the request and the approval are all checked again. In one transaction the shadow deployment stops (`canary_started`) and the canary starts, with the request's id as its own.
+  - **Its book starts flat** at the validated capital, and its sessions run as a shadow deployment's do, with the same triggers that stop one. It sells only what it bought itself.
+  - **It is stopped once it can place nothing more:** an hour after its mandate ended (`mandate_expired`), or when the key that signed it was revoked (`key_revoked`). What it holds stays in the account, for its user to sell.
 - **Browser session only**, as for approvals.
 
 ## 10. Shadow sessions

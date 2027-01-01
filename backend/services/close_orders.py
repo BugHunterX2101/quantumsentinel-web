@@ -143,6 +143,7 @@ def plan(db: Session, intent: strategy_mandates.Intent, req: schemas.OrderReques
     when = _schedule(markets, bars.market, intent.as_of)
     if when is None:
         raise HTTPException(403, f"no known session fills the orders of {intent.as_of}")
+    strategy_mandates.require_before(when[1])
     return Close(recorded, reference, bars.unit, *when)
 
 

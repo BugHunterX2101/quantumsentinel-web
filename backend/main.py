@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
+from .services import (canary_orders, close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
                        research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -344,7 +344,8 @@ _SHADOW_SCHEDULE_LOCK_KEY = 7_316_405_312_120
 def schedule_shadow_sessions_once() -> int:
     """One tick of the shadow-session scheduler, by at most one process at a
     time across the deployment, as ``sweep_open_orders_once``: whichever
-    takes the advisory lock first queues, and the rest skip this tick.
+    takes the advisory lock first queues, and the rest skip this tick. Then
+    it places the orders of the canaries' sessions (canary_orders.py).
     Returns how many sessions it queued."""
     with engine.connect() as lock:
         if not lock.execute(select(func.pg_try_advisory_lock(_SHADOW_SCHEDULE_LOCK_KEY))).scalar():
@@ -352,7 +353,9 @@ def schedule_shadow_sessions_once() -> int:
         try:
             db = SessionLocal()
             try:
-                return shadow_scheduler.schedule_once(db)
+                queued = shadow_scheduler.schedule_once(db)
+                canary_orders.place(db, _redis_client)
+                return queued
             finally:
                 db.close()
         finally:
@@ -2432,6 +2435,21 @@ def list_shadow_sessions(deployment_id: str, limit: int = Query(100, ge=1, le=50
     if strategy_deployments.get_for_user(db, user.id, deployment_id) is None:
         raise HTTPException(404, "Deployment not found")
     return shadow_runs.list_sessions(db, deployment_id, limit)
+
+
+@app.get("/api/research/strategy-deployments/{deployment_id}/orders")
+def list_canary_orders(deployment_id: str, limit: int = Query(20, ge=1, le=100),
+                       user: models.User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    """What became of the orders the last sessions of one of the caller's
+    canaries intended: the order each was placed as, or why it was not. And
+    what the canary holds next to what its sessions' book says. Both are empty
+    for a deployment in shadow, which places none."""
+    deployment = strategy_deployments.get_for_user(db, user.id, deployment_id)
+    if deployment is None:
+        raise HTTPException(404, "Deployment not found")
+    return canary_orders.report(db, deployment, limit)
+
 
 @app.get("/api/research/jobs")
 def list_research_jobs(limit: int = Query(20, ge=1, le=100),

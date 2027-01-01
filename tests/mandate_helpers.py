@@ -118,7 +118,7 @@ class Desk:
                 db.add(models.ShadowSession(
                     deployment_id=intent.deployment_id, user_id="u", strategy_version_id=VERSION,
                     seq=before.seq + 1 if before else 1, follows=before and before.seq,
-                    previous_as_of=before and before.as_of, as_of=intent.as_of, engine_version="2", end_state={},
+                    previous_as_of=before and before.as_of, as_of=intent.as_of, engine_version="2", end_state={"positions": []},
                     dataset_ids=["d"], bars_sha256="0" * 64, job_id="j", markets=["US"], labels=[],
                     provenance={"symbols": [{"symbol": s, "close": self.close(intent.as_of)} for s in SYMBOLS]},
                     risk={}, late=False, write_txid=1,

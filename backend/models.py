@@ -790,6 +790,24 @@ class ShadowOrder(Base):
     write_txid = Column(BigInteger, nullable=False)
 
 
+class CanaryRefusal(Base):
+    """Why an order that a canary's session intended was not placed at the
+    last attempt, ``tried_at`` (services/canary_orders.py). One row per
+    intended order, and none for one placed at the first. ``final``: it is not
+    tried again."""
+    __tablename__ = "canary_refusals"
+    __table_args__ = (ForeignKeyConstraint(["deployment_id", "as_of", "symbol"],
+                                           ["shadow_orders.deployment_id", "shadow_orders.as_of",
+                                            "shadow_orders.symbol"], name="fk_canary_refusals_order"),)
+
+    deployment_id = Column(String, primary_key=True)
+    as_of = Column(Date, primary_key=True)
+    symbol = Column(String(20), primary_key=True)
+    reason = Column(Text, nullable=False)
+    final = Column(Boolean, nullable=False)
+    tried_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class ResearchJob(Base):
     """A research computation queued by the API and run by a worker process.
 

@@ -525,6 +525,22 @@ def test_only_the_app_records_a_mandate_and_no_role_changes_one(provisioned):
         provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_mandates')
 
 
+def test_only_the_app_says_why_an_order_was_not_placed(provisioned):
+    roles = provisioned.roles
+    app = provisioned.connect(roles.app)
+    assert app.execute("SELECT count(*) FROM canary_refusals").fetchone() == (0,)
+    assert app.execute("UPDATE canary_refusals SET final = true").rowcount == 0
+    with pytest.raises(errors.InsufficientPrivilege):
+        app.execute("DELETE FROM canary_refusals")
+    for role in (roles.research_worker, roles.evaluator, roles.runtime):
+        connection = provisioned.connect(role)
+        for statement in ("SELECT 1 FROM canary_refusals", "INSERT INTO canary_refusals (symbol) VALUES ('x')"):
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    with pytest.raises(errors.InsufficientPrivilege):
+        provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".canary_refusals')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

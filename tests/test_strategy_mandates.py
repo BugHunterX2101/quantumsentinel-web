@@ -22,7 +22,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, paper_broker, redis_store,
+from backend.services import (auth_service, fx_rates, fx_sheets, order_entry, order_security, paper_broker, redis_store,
                               strategy_deployments, strategy_mandates, trading_service)
 from currency_helpers import sheet
 from mandate_helpers import AS_OF, CAPITAL, DAY, LIMITS, SCALE, VERSION, VERSION_2, VERSION_3, Desk, desk, now  # noqa: F401
@@ -700,6 +700,8 @@ def test_what_the_account_holds_counts_and_an_unusable_rate_refuses(desk, monkey
         for cap, most in ((0.5, "0.0495"), (0.02, "0.0198")):       # never above 4.5%, and below a lower cap
             monkeypatch.setattr(strategy_mandates, "PAPER_MAX_POSITION_FRACTION", cap)
             assert strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL).most == Decimal(most)
+        fx_sheets.record(db, sheet())       # an earlier rate for the euro: good for what is held, not for a start
+        db.commit()
         for unit, why in (("XAU", "not a currency the paper account holds"), ("EUR", "no usable exchange rate for EUR")):
             monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(EUR=None))
             with pytest.raises(strategy_mandates.MandateRefused, match=why):

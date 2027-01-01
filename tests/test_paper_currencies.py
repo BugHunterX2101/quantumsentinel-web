@@ -91,6 +91,7 @@ class TestThereAndBack:
 
     def test_the_holds_are_what_the_release_before_would_release(self, new):
         """Closing every open buy leaves nothing reserved, and no less."""
+        step(new, "upgrade", "head")        # the release that closes them reads columns later migrations add
         with sessionmaker(bind=new)() as s:
             for name, (side, *_, held) in ORDERS.items():
                 if side == "buy" and held is not None:

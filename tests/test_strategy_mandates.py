@@ -3,10 +3,7 @@
 (services/strategy_mandates.py, migration 0037), and the orders placed under
 it (order_entry.submit with an ``intent``).
 
-Nothing in the app can start a deployment that places orders yet: the
-database takes only the mode 'shadow'. These tests lift that in their own
-schema, and write the deployment without the validation and approval behind
-it, which test_strategy_deployments.py covers."""
+When and at what those orders fill is in test_close_orders.py."""
 import asyncio
 import dataclasses
 import datetime as dt
@@ -25,152 +22,10 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, security_service,
-                              signing_keys, strategy_deployments, strategy_mandates, trading_service)
+from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, strategy_deployments,
+                              strategy_mandates, trading_service)
 from currency_helpers import sheet
-
-VERSION, VERSION_2, VERSION_3 = ("qs-sv-sha256-v1:" + c * 64 for c in "abc")
-AS_OF = dt.date(2026, 12, 31)
-LIMITS = strategy_mandates.Limits("USD", Decimal(2000), 3)
-DAY = 86400
-
-
-def now():
-    return int(time.time())
-
-
-class Desk:
-    """A user with a key of their own, and a deployment of theirs."""
-
-    def __init__(self, engine):
-        self.make = sessionmaker(bind=engine)
-        with self.make() as db:
-            db.add_all([models.User(id="u", email="u@example.com", password_hash="x"),
-                        models.User(id="other", email="other@example.com", password_hash="x")])
-            db.commit()
-        self.key_id, self.private = self.key()
-        self.deployment_id = self.start()
-        self.intent = strategy_mandates.Intent(self.deployment_id, AS_OF)
-        self.close = 100.0                      # what a session sizes its orders at
-
-    def key(self, user_id="u"):
-        public, private, _ = pqc.dsa_keygen()
-        with self.make() as db:
-            row = models.KeyPair(user_id=user_id, algorithm="ML-DSA-65", public_key=pqc.b64(public), label="Laptop",
-                                 fingerprint=signing_keys.fingerprint(public))
-            db.add(row)
-            db.commit()
-            return row.id, private
-
-    def start(self, name="dep", version=VERSION, mode="canary"):
-        with self.make() as db:
-            db.execute(sa.text("SET LOCAL session_replication_role = replica"))     # past the rows behind it
-            db.execute(sa.text("INSERT INTO user_strategy_versions (user_id, version_id, created_at)"
-                               " VALUES ('u', :v, now())"), {"v": version})
-            db.execute(sa.text("INSERT INTO strategy_deployments (id, user_id, strategy_version_id, seq, action, mode,"
-                               " approval_id, approval_action, canary_eligible, canary_reasons, created_at, period,"
-                               " initial_capital) VALUES (:id, 'u', :v, 1, 'started', :mode, 'a', 'approved', true,"
-                               " '[]', now(), '1y', 100000)"), {"id": name, "v": version, "mode": mode})
-            db.commit()
-        return name
-
-    def sign(self, text, private=None):
-        return pqc.b64(pqc.dsa_sign(private or self.private, text.encode())[0])
-
-    def grant(self, limits=LIMITS, *, timestamp=None, expires_at=None, says=None, key_id=None, private=None,
-              deployment_id=None):
-        """``says`` is what is signed in place of the mandate."""
-        timestamp = now() if timestamp is None else timestamp
-        expires_at = timestamp + 30 * DAY if expires_at is None else expires_at
-        with self.make() as db:
-            deployment = db.get(models.StrategyDeployment, deployment_id or self.deployment_id)
-            text = says or strategy_mandates.statement("u", deployment.id, deployment.strategy_version_id, limits,
-                                                       timestamp, expires_at)
-            row = strategy_mandates.grant(db, deployment, limits, timestamp, expires_at, key_id or self.key_id,
-                                          self.sign(text, private))
-            db.commit()
-            return row.id
-
-    def record(self, text, **changes):
-        """A mandate row with ``text`` signed by the user, past ``grant``."""
-        with self.make() as db:
-            row = {"deployment_id": self.deployment_id, "user_id": "u", "strategy_version_id": VERSION,
-                   "deployment_action": "started", "statement": text, "signer_key_id": self.key_id,
-                   "signature": self.sign(text),
-                   "expires_at": dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=30), **changes}
-            db.add(models.StrategyMandate(**row))
-            db.commit()
-
-    def intends(self, asset="AAPL", side="buy", quantity=10, intent=None, ends_in=DAY):
-        """``intent``'s session, with an order of this kind, unless it has one for ``asset``."""
-        intent = intent or self.intent
-        with self.make() as db:
-            db.execute(sa.text("SET LOCAL session_replication_role = replica"))     # past the rows behind it
-            sessions = db.query(models.ShadowSession).filter_by(deployment_id=intent.deployment_id)
-            if not sessions.filter_by(as_of=intent.as_of).count():
-                before = sessions.order_by(models.ShadowSession.seq.desc()).first()
-                db.add(models.ShadowSession(
-                    deployment_id=intent.deployment_id, user_id="u", strategy_version_id=VERSION,
-                    seq=before.seq + 1 if before else 1, follows=before and before.seq,
-                    previous_as_of=before and before.as_of, as_of=intent.as_of, engine_version="2", end_state={},
-                    dataset_ids=["d"], bars_sha256="0" * 64, job_id="j", markets=["US"], labels=[], provenance={},
-                    risk={}, late=False, write_txid=1,
-                    deadline_at=dt.datetime.fromtimestamp(now() + ends_in, dt.timezone.utc)))
-            if not db.query(models.ShadowOrder).filter_by(deployment_id=intent.deployment_id, as_of=intent.as_of,
-                                                          symbol=asset).count():
-                db.add(models.ShadowOrder(deployment_id=intent.deployment_id, as_of=intent.as_of, symbol=asset,
-                                          quantity=quantity if side == "buy" else -quantity,
-                                          reference_close=self.close, write_txid=1))
-            db.commit()
-
-    def place(self, asset="AAPL", side="buy", quantity=10, user_id="u", intent=None, intended=True, **more):
-        """Place an order, one its session intended unless ``intended`` says otherwise."""
-        if intended:
-            self.intends(asset, side, quantity, intent)
-        with self.make() as db:
-            return order_entry.submit(db, user_id, schemas.OrderRequest(asset=asset, side=side, quantity=quantity,
-                                                                        **more), intent=intent or self.intent)
-
-    def stop(self):
-        with self.make() as db:
-            change = strategy_deployments.stop(db, "u", self.deployment_id)
-            db.commit()
-            return change.created
-
-    def revoke(self):
-        with self.make() as db:
-            return signing_keys.revoke(db, "u", self.key_id).is_active
-
-    def refused(self, status, text, **order):
-        """The order is refused and leaves nothing behind."""
-        before = self.state()
-        with pytest.raises(HTTPException) as refusal:
-            self.place(**order)
-        assert refusal.value.status_code == status and text in refusal.value.detail, refusal.value.detail
-        assert self.state() == before
-
-    def state(self):
-        """Orders, their records, retry keys and the cash reserved."""
-        with self.make() as db:
-            reserved = sa.func.coalesce(sa.func.sum(models.PaperBalance.reserved_micros), 0)
-            return (db.query(models.Trade).count(), db.query(models.OrderSecurityRecord).count(),
-                    db.query(models.IdempotencyRecord).count(), int(db.execute(sa.select(reserved)).scalar_one()))
-
-    def orders(self):
-        with self.make() as db:
-            return sorted((t.asset, float(t.quantity), t.status) for t in db.query(models.Trade))
-
-
-@pytest.fixture
-def desk(make_engine, monkeypatch):
-    monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
-    # This test's schema is new; the server's key may be registered in an earlier one only.
-    monkeypatch.setattr(security_service.server_identity, "_registered", False)
-    engine = make_engine(migrated=True)
-    with engine.begin() as conn:
-        conn.execute(sa.text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_fields"))
-    return Desk(engine)
-
+from mandate_helpers import AS_OF, DAY, LIMITS, VERSION, VERSION_2, VERSION_3, Desk, desk, now  # noqa: F401
 
 def _statement(**changes):
     return order_security.canonical_json({**json.loads(strategy_mandates.statement(
@@ -185,7 +40,8 @@ def test_an_order_under_a_mandate_is_signed_by_the_server_and_names_it(desk, mon
     monkeypatch.setattr(order_security, "ENVIRONMENT", "production")
     mandate_id = desk.grant()
     placed = desk.place()
-    assert (placed["status"], placed["filled_price"], placed["quantity"]) == ("FILLED", 100.0, 10)
+    assert (placed["status"], placed["filled_price"], placed["quantity"]) == ("ACCEPTED", None, 10)
+    assert placed["due_at"] == desk.due.isoformat()
     with desk.make() as db:
         record = db.query(models.OrderSecurityRecord).one()
         assert (record.trade_id, record.signature_mode) == (placed["order_id"], "server_mandate")
@@ -196,11 +52,12 @@ def test_an_order_under_a_mandate_is_signed_by_the_server_and_names_it(desk, mon
         assert pqc.dsa_verify(pqc.unb64(key.public_key), record.canonical_order.encode(), pqc.unb64(record.signature))
         said = json.loads(record.canonical_order)
         assert {k: said[k] for k in ("protocol", "order_id", "user_id", "asset", "side", "quantity", "order_type",
-                                     "deployment_id", "as_of", "mandate_id")} == {
+                                     "deployment_id", "as_of", "mandate_id", "fill_session", "expires_at")} == {
             "protocol": "QS-RUNTIME-ORDER-V1", "order_id": placed["order_id"], "user_id": "u", "asset": "AAPL",
-            "side": "BUY", "quantity": "10", "order_type": "MARKET", "deployment_id": "dep", "as_of": "2026-12-31",
-            "mandate_id": mandate_id}
-        assert db.query(models.AuditLog).filter_by(user_id="u", action="ORDER_FILLED").count() == 1
+            "side": "BUY", "quantity": "10", "order_type": "ON_CLOSE", "deployment_id": "dep", "as_of": "2026-12-31",
+            "mandate_id": mandate_id, "fill_session": "2027-01-01", "expires_at": int(desk.due.timestamp())}
+        assert record.expires_at == desk.due
+        assert db.query(models.AuditLog).filter_by(user_id="u", action="ORDER_ACCEPTED").count() == 1
 
 
 def test_the_same_intent_again_is_the_order_already_placed(desk, monkeypatch):
@@ -214,7 +71,7 @@ def test_the_same_intent_again_is_the_order_already_placed(desk, monkeypatch):
     assert desk.place() == placed
     desk.refused(409, "another order was placed for AAPL in the session of 2026-12-31", quantity=11)
     desk.refused(409, "another order was placed for AAPL", side="sell")
-    assert desk.orders() == [("AAPL", 10, "FILLED")]
+    assert desk.orders() == [("AAPL", 10, "ACCEPTED")]
 
 
 def test_an_order_whose_call_ended_after_it_was_stored_is_not_placed_again(desk, monkeypatch):
@@ -224,11 +81,11 @@ def test_an_order_whose_call_ended_after_it_was_stored_is_not_placed_again(desk,
         raise RuntimeError("the process ended")
 
     with monkeypatch.context() as patch:
-        patch.setattr(order_entry, "_carry_out", ended)
+        patch.setattr(order_entry, "record_outcome", ended)
         with pytest.raises(RuntimeError, match="the process ended"):
             desk.place()
-    assert desk.place()["status"] == "PENDING"
-    assert desk.orders() == [("AAPL", 10, "PENDING")]
+    assert desk.place()["status"] == "ACCEPTED"
+    assert desk.orders() == [("AAPL", 10, "ACCEPTED")]
 
 
 def test_another_session_symbol_or_deployment_is_another_order(desk):
@@ -255,23 +112,27 @@ def test_a_person_s_order_with_that_id_does_not_pass_for_it(desk):
 # --------------------------------------------------------------------------
 
 def test_an_order_past_the_signed_limits_is_refused(desk):
+    """What it is worth is the most it can cost: 110 a share."""
     desk.grant()
-    desk.refused(403, "the order is worth $2,000.10, above the 2000 USD the mandate allows", quantity=20.001)
-    assert desk.place(quantity=20)["status"] == "FILLED"                     # exactly at it
-    assert desk.place("MSFT", quantity=1)["status"] == "FILLED"
-    assert desk.place("NVDA", quantity=1)["status"] == "FILLED"
+    desk.refused(403, "the order is worth $2,200.11, above the 2200 USD the mandate allows", quantity=20.001)
+    assert desk.place(quantity=20)["status"] == "ACCEPTED"                     # exactly at it
+    assert desk.place("MSFT", quantity=1)["status"] == "ACCEPTED"
+    assert desk.place("NVDA", quantity=1)["status"] == "ACCEPTED"
     desk.refused(403, "the mandate allows 3 orders in a session", asset="TSLA", quantity=1)
     tomorrow = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=1))
-    assert desk.place("TSLA", quantity=1, intent=tomorrow)["status"] == "FILLED"
+    assert desk.place("TSLA", quantity=1, intent=tomorrow)["status"] == "ACCEPTED"
 
 
 def test_a_position_that_outgrew_the_limit_can_be_sold(desk, monkeypatch):
     desk.grant()
     desk.place(quantity=20)
+    desk.fills()
     monkeypatch.setattr(trading_service, "get_last_price", lambda _: 150.0)
-    desk.close = 150.0
-    tomorrow = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=1))
-    assert desk.place(side="sell", quantity=20, intent=tomorrow)["status"] == "FILLED"
+    later = AS_OF + dt.timedelta(days=5)
+    desk.closes[later] = 150.0
+    intent = strategy_mandates.Intent("dep", later)
+    desk.refused(403, "the order is worth $3,300.00, above the 2200 USD", asset="MSFT", quantity=20, intent=intent)
+    assert desk.place(side="sell", quantity=20, intent=intent)["status"] == "ACCEPTED"
 
 
 def test_an_order_in_another_currency_is_refused(desk):
@@ -284,18 +145,32 @@ def test_an_order_in_another_currency_is_refused(desk):
     (Desk.revoke, "the mandate is not signed by an active signing key")])
 def test_a_stop_or_a_revoked_key_ends_the_mandate(desk, ends, text):
     desk.grant()
-    assert desk.place()["status"] == "FILLED"
+    assert desk.place()["status"] == "ACCEPTED"
     ends(desk)
     desk.refused(403, text, asset="MSFT")
 
 
 def test_a_mandate_ends_when_it_says(desk, monkeypatch):
-    ends = now() + 60
+    """It has to last until the close an order is for."""
+    ends = int(desk.due.timestamp())
     desk.grant(expires_at=ends)
-    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends)
-    desk.refused(403, "the deployment's mandate has expired")
-    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends - 1)
-    assert desk.place()["status"] == "FILLED"
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy_mandates, "_now", lambda: ends)
+        desk.refused(403, "the deployment's mandate has expired")
+    desk.due += dt.timedelta(seconds=1)
+    desk.refused(403, f"the mandate ends before the close this order is for ({desk.due.isoformat()})")
+    desk.due -= dt.timedelta(seconds=1)
+    assert desk.place()["status"] == "ACCEPTED"
+
+
+def test_no_order_is_placed_for_a_close_that_has_passed(desk, monkeypatch):
+    desk.grant()
+    desk.place("MSFT")
+    due = int(desk.due.timestamp())
+    monkeypatch.setattr(strategy_mandates, "_now", lambda: due)
+    desk.refused(403, f"the close this order is for has passed ({desk.due.isoformat()})")
+    monkeypatch.setattr(strategy_mandates, "_now", lambda: due - 1)
+    assert desk.place()["status"] == "ACCEPTED"
 
 
 def test_only_a_canary_deployment_of_the_user_s_with_a_mandate_places_orders(desk):
@@ -347,7 +222,7 @@ def test_the_account_s_own_limits_still_hold(desk, monkeypatch):
     desk.grant(strategy_mandates.Limits("USD", Decimal(1_000_000), 10))
     desk.place("MSFT", quantity=1)                                  # the account is there
     desk.refused(400, "per-asset limit", quantity=500)
-    desk.refused(400, "sell quantity exceeds", side="sell")
+    desk.refused(400, "sell quantity exceeds", asset="NVDA", side="sell")
     monkeypatch.setattr(order_security, "_KILL_SWITCHES", {("user", "u")})
     desk.refused(423, "kill switch")
 
@@ -359,16 +234,18 @@ def test_the_account_s_own_limits_still_hold(desk, monkeypatch):
 def test_a_deployment_s_switch_stops_its_orders_and_no_others(desk, monkeypatch):
     desk.grant()
     desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    desk.place("MSFT")
+    desk.fills()
     placed = desk.place("MSFT")
     monkeypatch.setattr(order_security, "_KILL_SWITCHES", {("deployment", "dep")})
     desk.refused(423, "a kill switch covers this deployment's orders")
     desk.refused(423, "a kill switch covers this deployment's orders", asset="MSFT", side="sell", intent=TOMORROW)
     assert desk.place("MSFT") == placed                             # placed before: the same answer, no new order
-    assert desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))["status"] == "FILLED"
+    assert desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))["status"] == "ACCEPTED"
     with desk.make() as db:
         order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=1))
     monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
-    assert desk.place()["status"] == "FILLED"                       # what was refused can be placed later
+    assert desk.place()["status"] == "ACCEPTED"                       # what was refused can be placed later
 
 
 @pytest.mark.parametrize("switch", [("global", None), ("user", "u"), ("asset", "AAPL"), ("deployment", "dep"),
@@ -479,7 +356,7 @@ def test_a_deployment_s_user_and_an_operator_switch_it_and_nobody_else_learns_of
 # What its session did not intend
 # --------------------------------------------------------------------------
 
-TOMORROW = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=1))
+TOMORROW, AFTER = (strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=days)) for days in (1, 2))
 
 
 def test_only_what_the_session_recorded_is_placed(desk):
@@ -490,44 +367,16 @@ def test_only_what_the_session_recorded_is_placed(desk):
     desk.refused(403, "the session of 2027-01-01 intends no order for AAPL", intent=TOMORROW, intended=False)
     desk.refused(403, "intends to buy 10 AAPL, not to buy 10.001", quantity=10.001)
     desk.place("MSFT")
+    desk.fills()
     desk.intends("MSFT", "sell", 10, TOMORROW)
     desk.refused(403, "intends to sell 10 MSFT, not to buy 10", asset="MSFT", intent=TOMORROW)
-    assert desk.place(quantity=4)["status"] == "FILLED"              # less of it may be
+    assert desk.place(quantity=4)["status"] == "ACCEPTED"              # less of it may be
 
 
 def test_another_deployment_s_session_intends_nothing_for_this_one(desk):
     desk.grant()
     desk.intends(intent=strategy_mandates.Intent(desk.start("dep2", VERSION_2), AS_OF))
     desk.refused(403, "intends no order for AAPL", intended=False)
-
-
-def test_an_order_is_placed_before_its_session_s_deadline_or_not_at_all(desk, monkeypatch):
-    desk.grant()
-    desk.intends(ends_in=100)
-    desk.intends("MSFT")
-    ends = now() + 100
-    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends)
-    desk.refused(403, "the orders of the session of 2026-12-31 were due by")
-    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends - 5)
-    assert desk.place()["status"] == "FILLED"
-
-
-@pytest.mark.parametrize("side", ["buy", "sell"])
-def test_an_order_waits_for_no_price_far_from_the_one_it_was_sized_at(desk, monkeypatch, side):
-    """The second and the last are what a split two for one and one in two leave."""
-    desk.grant()
-    if side == "sell":
-        desk.place(quantity=10)
-    for price in (110.01, 50.0, 89.99, 200.0):
-        monkeypatch.setattr(trading_service, "get_last_price", lambda _, price=price: price)
-        desk.refused(403, f"AAPL is at {price:.10g}, more than 10% from the 100 the order was sized at", side=side,
-                     quantity=5, intent=TOMORROW)
-    for asset, price in (("AAPL", 110.0), ("MSFT", 90.0)):
-        if side == "sell" and asset == "MSFT":
-            monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
-            desk.place(asset, quantity=10)
-        monkeypatch.setattr(trading_service, "get_last_price", lambda _, price=price: price)
-        assert desk.place(asset, side, 5, intent=TOMORROW)["status"] == "FILLED"
 
 
 def test_a_deployment_sells_only_what_it_bought(desk):
@@ -540,27 +389,30 @@ def test_a_deployment_sells_only_what_it_bought(desk):
     desk.start("dep2", VERSION_2)
     desk.grant(deployment_id="dep2")
     desk.place(quantity=5, intent=strategy_mandates.Intent("dep2", AS_OF))
+    desk.fills()
     desk.intends(quantity=10)
     desk.refused(403, "the deployment holds 0 AAPL of its own", side="sell", intent=TOMORROW)
     desk.place(quantity=4)                                          # 6 were missed
-    desk.refused(403, "the deployment holds 4 AAPL of its own", side="sell", quantity=10, intent=TOMORROW)
-    assert desk.place(side="sell", quantity=3, intent=TOMORROW)["status"] == "FILLED"
-    after = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=2))
-    desk.refused(403, "the deployment holds 1 AAPL of its own", side="sell", quantity=2, intent=after)
-    assert desk.place(side="sell", quantity=1, intent=after)["status"] == "FILLED"
+    desk.refused(403, "the deployment holds 0 AAPL of its own", side="sell", quantity=3, intent=TOMORROW)
+    desk.fills()
+    desk.refused(403, "the deployment holds 4 AAPL of its own", side="sell", quantity=5, intent=AFTER)
+    assert desk.place(side="sell", quantity=3, intent=TOMORROW)["status"] == "ACCEPTED"
+    desk.refused(403, "the deployment holds 1 AAPL of its own", side="sell", quantity=2, intent=AFTER)
+    assert desk.place(side="sell", quantity=1, intent=AFTER)["status"] == "ACCEPTED"
 
 
 @pytest.mark.parametrize("side, status, left", [
-    ("buy", "PENDING", 0), ("buy", "REJECTED", 0), ("buy", "FILLED", 10),
+    ("buy", "PENDING", 0), ("buy", "ACCEPTED", 0), ("buy", "REJECTED", 0), ("buy", "FILLED", 10),
     ("sell", "PENDING", 4), ("sell", "ACCEPTED", 4), ("sell", "REJECTED", 10), ("sell", "FILLED", 4)])
 def test_what_a_deployment_holds_counts_open_sales_as_gone_and_open_buys_as_not_there(desk, side, status, left):
     mandate_id = desk.grant()
     placed = desk.place()
     if side == "sell":
+        desk.fills()
         placed = desk.place(side="sell", quantity=6, intent=TOMORROW)
     with desk.make() as db:
         db.execute(sa.update(models.Trade).where(models.Trade.id == placed["order_id"]).values(
-            status=status, holds={} if (side, status) == ("buy", "PENDING") else sa.null()))
+            status=status, holds={} if side == "buy" and status in ("PENDING", "ACCEPTED") else sa.null()))
         assert strategy_mandates.holding(db, mandate_id, "AAPL") == left
         assert strategy_mandates.holding(db, mandate_id, "MSFT") == 0
 
@@ -578,7 +430,7 @@ def test_a_user_s_deployments_share_one_limit_a_minute(desk, monkeypatch):
     desk.refused(429, "placed 2 orders in the last minute", asset="MSFT", intent=other)
     later = now() + 61
     monkeypatch.setattr(strategy_mandates, "_now", lambda: later)
-    assert desk.place("MSFT")["status"] == "FILLED"
+    assert desk.place("MSFT")["status"] == "ACCEPTED"
 
 
 def test_another_user_s_orders_do_not_count_towards_it(desk, monkeypatch):
@@ -591,7 +443,7 @@ def test_another_user_s_orders_do_not_count_towards_it(desk, monkeypatch):
         db.execute(sa.text("SET LOCAL session_replication_role = replica"))         # past the append-only trigger
         db.execute(sa.text("UPDATE strategy_mandates SET user_id = 'other' WHERE deployment_id = 'dep2'"))
         db.commit()
-    assert desk.place()["status"] == "FILLED"
+    assert desk.place()["status"] == "ACCEPTED"
 
 
 def test_a_deployment_s_order_is_a_market_order_with_nothing_of_a_client_s(desk):
@@ -677,7 +529,7 @@ def test_a_stop_or_a_revocation_waits_for_an_order_being_stored(desk, monkeypatc
     """So once either has been answered, no more orders are placed."""
     desk.grant()
     waited, answers, placed = _during(desk, monkeypatch, lambda: ends(desk))
-    assert waited and len(answers) == 1 and placed["status"] == "FILLED"
+    assert waited and len(answers) == 1 and placed["status"] == "ACCEPTED"
     desk.refused(403, text, asset="MSFT")
 
 
@@ -685,20 +537,21 @@ def test_two_orders_do_not_share_the_last_place_of_a_session(desk, monkeypatch):
     desk.grant(dataclasses.replace(LIMITS, max_orders_per_session=1))
     waited, answers, _ = _during(desk, monkeypatch, lambda: _answer(lambda: desk.place("MSFT")))
     assert waited and answers == [(403, "the mandate allows 1 orders in a session")]
-    assert desk.orders() == [("AAPL", 10, "FILLED")]
+    assert desk.orders() == [("AAPL", 10, "ACCEPTED")]
 
 
 def test_the_same_order_twice_at_once_is_placed_once(desk, monkeypatch):
     desk.grant()
     waited, answers, placed = _during(desk, monkeypatch, lambda: _answer(desk.place))
     assert waited and answers[0]["order_id"] == placed["order_id"]
-    assert desk.orders() == [("AAPL", 10, "FILLED")]
+    assert desk.orders() == [("AAPL", 10, "ACCEPTED")]
 
 
 def test_a_stop_while_exchange_rates_are_fetched_is_seen(desk, monkeypatch):
     """Taking the rates lets go of every lock, so the permission is asked again."""
     desk.grant(strategy_mandates.Limits("EUR", Decimal(2000), 3))
     monkeypatch.setattr(trading_service, "get_quote", lambda _: (100.0, "EUR"))
+    desk.unit = "EUR"
     monkeypatch.setattr(fx_rates, "current_sheet", sheet)
     checked = order_entry._check
 

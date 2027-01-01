@@ -223,11 +223,17 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - The API cannot read dataset blobs, so every start lists `instruments_not_determined`.
 - **Placing orders is not possible yet.** [`strategy_mandates.py`](../backend/services/strategy_mandates.py) (migration 0037) holds the mandate a user will sign for a canary: the currency, the most a buy may be worth, the most orders in a session, and an end at most 90 days away. Every order placed under it is checked against the signed text and stored with the mandate's id and its session. Nothing can start a canary: a deployment's only mode is `shadow`. An order is refused unless all of these hold as well:
   - Its session recorded that order (section 10): the same symbol and side, and at least that quantity.
-  - The session's deadline has not passed.
-  - The price is within 10% of the close the order was sized at. This also refuses a share split since, whose quantity is wrong.
+  - The API's own reading of the sizing day's close is within 1% of the one the session recorded. This refuses a share split since, whose quantity is wrong.
+  - The close it is for is known, has not passed, and comes before the mandate ends.
   - A sale is of shares the deployment bought itself under this mandate, less what its open sales already promise. The user's other shares are not its to sell.
   - The user's deployments placed fewer than 30 orders in the last minute (429 otherwise).
   - No kill switch covers it: global, the user's, the asset's or the deployment's own (423 otherwise).
+- **Such an order fills at a close, as the validated strategy does.** [`close_orders.py`](../backend/services/close_orders.py) (migration 0038, order type `on_close`, which no request can ask for):
+  - **Which close:** its own market's on the next day that all the deployment's markets trade. In a deployment of US shares and crypto, Friday's orders all fill on Monday.
+  - **Until then** it rests, with the cash for the sizing close plus 10% reserved. The mandate's limit and the 5% cap are held against that amount too. Its user can cancel it.
+  - **At the close** the sweeper executes it or ends it, once. It is cancelled if the deployment was stopped, the mandate's key was revoked or a kill switch covers it. It expires if no sweep ran within 15 minutes. From the close on nobody can cancel it: they could have seen the price.
+  - **Afterwards** it is booked at the close the deployment's next session recorded, if the API reads the same within 1%, for both days and in the same currency. If no session recorded that close by the next one's deadline, the API books it at its own reading: a deployment stopped after the close runs no more sessions, and stopping it does not take the order back.
+  - **It expires unfilled** if that close is more than 10% from the one it was sized at, or if after that deadline two attempts a minute apart still cannot confirm it.
 - **Whether a deployment has earned a canary** is read from its sessions, by [`canary.py`](../backend/services/canary.py) (`GET /api/research/strategy-deployments/{deployment_id}/canary`). Nothing can start one yet. It is ready when none of these holds:
   - **Its version:** the reasons above, except `instruments_not_determined`.
   - **Its record:** fewer than 20 sessions in a row on time (`too_few_sessions`). A late session starts the count again, and while one is overdue (`session_overdue`) none counts. A stopped deployment is `not_running`.

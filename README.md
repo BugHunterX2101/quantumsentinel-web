@@ -590,7 +590,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0037
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0038
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -605,6 +605,7 @@ quantumsentinel-web/
 │   └── services/
 │       │   Trading, accounts and security
 │       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
+│       ├── close_orders.py         Orders that fill at a later close: what a deployment places (not reachable yet)
 │       ├── order_entry.py          Places an order: checks, signature, cash reservation, paper fill
 │       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
 │       ├── signing_keys.py         The ML-DSA-65 public keys users enrol to sign orders

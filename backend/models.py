@@ -144,7 +144,7 @@ class Trade(Base):
     # What an open buy has reserved: millionths per balance, as {"USD": 1}.
     # NULL for every other order (ck_trades_holds), which reserves nothing.
     holds = Column(JSON(none_as_null=True), nullable=True)
-    order_type = Column(String, default="market")  # market | limit
+    order_type = Column(String, default="market")  # market | limit | stop | stop_limit | on_close
     limit_price = Column(Numeric, nullable=True)
     stop_price = Column(Numeric, nullable=True)
     time_in_force = Column(String, default="day")
@@ -154,6 +154,13 @@ class Trade(Base):
     pqc_signature = Column(Text, nullable=True)  # ML-DSA-65 signature (base64)
     submitted_at = Column(DateTime(timezone=True), default=utcnow)
     filled_at = Column(DateTime(timezone=True), nullable=True)
+    # An on_close order alone has these (services/close_orders.py, migration
+    # 0038's check): the session whose close fills it, when that close is,
+    # when it has to be known by, and when the order was found due and in force.
+    fill_session = Column(Date, nullable=True)
+    due_at = Column(DateTime(timezone=True), nullable=True)
+    book_by = Column(DateTime(timezone=True), nullable=True)
+    executed_at = Column(DateTime(timezone=True), nullable=True)
 
     user = relationship("User", back_populates="trades")
 

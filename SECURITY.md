@@ -234,14 +234,22 @@
   session and the time. The signature is checked again, and the limits are
   read from the signed text, in the transaction that stores each order.
   The order must also be one its session recorded in `shadow_orders`: the
-  same side, at most that quantity, before the session's deadline, and with
-  the price within 10% of the close it was sized at. A sale is only of
-  shares the deployment bought itself, and a user's deployments together
-  place at most 30 orders a minute (a few more if they arrive at the same
-  moment). Stopping the deployment or revoking the key ends it. The server
+  same side and at most that quantity. A sale is only of shares the
+  deployment bought itself, and a user's deployments together place at most
+  30 orders a minute (a few more if they arrive at the same moment).
+  Stopping the deployment or revoking the key ends it. The server
   signs the order, which names the mandate. No release can start such a
   deployment yet: the database takes only the mode `shadow`, and no request
   reaches this path.
+- Such an order fills at a later close (`close_orders.py`). Until then it can
+  be cancelled; after it nobody can, since they could have seen the price.
+  Whether it was stopped, its key revoked or a kill switch set is settled
+  once, by the first sweep after the close; an order no sweep found within
+  15 minutes expires. The close comes from the strategy runtime, so the API
+  reads it itself as well, with the one the order was sized at, and books
+  nothing that differs by more than 1% or lies more than 10% from it. A
+  deployment stopped after the close records none; its executed order is
+  then booked at the API's own reading, so stopping takes nothing back.
 - The strategy runtime, which runs the shadow sessions of started
   deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
   `positions`, `order_security_records` or the paper account's tables

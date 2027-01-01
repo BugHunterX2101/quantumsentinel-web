@@ -25,8 +25,8 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, signing_keys,
-                              strategy_deployments, strategy_mandates, trading_service)
+from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, security_service,
+                              signing_keys, strategy_deployments, strategy_mandates, trading_service)
 from currency_helpers import sheet
 
 VERSION, VERSION_2, VERSION_3 = ("qs-sv-sha256-v1:" + c * 64 for c in "abc")
@@ -164,6 +164,8 @@ class Desk:
 @pytest.fixture
 def desk(make_engine, monkeypatch):
     monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
+    # This test's schema is new; the server's key may be registered in an earlier one only.
+    monkeypatch.setattr(security_service.server_identity, "_registered", False)
     engine = make_engine(migrated=True)
     with engine.begin() as conn:
         conn.execute(sa.text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_fields"))
@@ -558,6 +560,19 @@ def test_a_user_s_deployments_share_one_limit_a_minute(desk, monkeypatch):
     later = now() + 61
     monkeypatch.setattr(strategy_mandates, "_now", lambda: later)
     assert desk.place("MSFT")["status"] == "FILLED"
+
+
+def test_another_user_s_orders_do_not_count_towards_it(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates, "MAX_ORDERS_PER_MINUTE", 1)
+    desk.grant()
+    desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))
+    desk.refused(429, "placed 1 orders in the last minute")
+    with desk.make() as db:
+        db.execute(sa.text("SET LOCAL session_replication_role = replica"))         # past the append-only trigger
+        db.execute(sa.text("UPDATE strategy_mandates SET user_id = 'other' WHERE deployment_id = 'dep2'"))
+        db.commit()
+    assert desk.place()["status"] == "FILLED"
 
 
 def test_a_deployment_s_order_is_a_market_order_with_nothing_of_a_client_s(desk):

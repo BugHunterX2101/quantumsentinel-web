@@ -112,7 +112,7 @@ def _status(db: Session, asked: models.CanaryRequest) -> dict:
     without an operator (None: never)."""
     decision = db.get(_Decision, asked.id, populate_existing=True)
     alone = (asked.created_at + SELF_APPROVAL_AFTER
-             if config.CANARY_SELF_APPROVAL and decision is None and not _another_operator(db, asked.user_id) else None)
+             if config.CANARY_SELF_APPROVAL and not _another_operator(db, asked.user_id) else None)
     newest = db.execute(select(_Request.id).where(_Request.deployment_id == asked.deployment_id)
                         .order_by(_Request.created_at.desc(), _Request.id.desc()).limit(1)).scalar_one()
     if db.get(_Deployment, asked.id) is not None:

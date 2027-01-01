@@ -181,6 +181,9 @@ def test_an_operator_sees_what_waits_and_nobody_else_does(client, db, ready, ope
     assert client.get(REQUESTS, headers=session(client, user)).json()["to_decide"] == []
     assert client.get(REQUESTS, headers=session(client, make_user(db, "stranger"))).json() == {
         "mine": [], "to_decide": []}
+    user.role = "admin"         # an operator does not see their own there
+    db.commit()
+    assert client.get(REQUESTS, headers=session(client, user)).json()["to_decide"] == []
     decide(client, operator, request_id)
     assert client.get(REQUESTS, headers=session(client, operator)).json()["to_decide"] == []
 
@@ -263,6 +266,25 @@ def test_what_changed_since_the_approval_stops_it(client, db, approved, monkeypa
 
 def _said(statement, **changes):
     return strategy_mandates.order_security.canonical_json({**json.loads(statement), **changes})
+
+
+def test_what_changes_while_it_starts_stops_it(client, db, approved, monkeypatch):
+    """The account is measured first, and the record asked again under the lock."""
+    user, shadow, request_id, key = approved
+    statement = terms(client, user, request_id).json()["statement"]
+    measured = strategy_mandates.allowance
+
+    def meanwhile(*args):
+        found = measured(*args)
+        monkeypatch.setattr(canary_start.canary, "readiness", lambda db, deployment: {
+            "ready": False, "reasons": ["session_overdue"], "price_unit": "USD"})
+        return found
+
+    monkeypatch.setattr(strategy_mandates, "allowance", meanwhile)
+    refused = begin(client, user, request_id, statement, key)
+    assert (refused.status_code, refused.json()["detail"]) == (
+        409, "this deployment has not earned a canary: session_overdue")
+    assert client.get(f"{URL}/{shadow['id']}", headers=session(client, user)).json()["running"] is True
 
 
 @pytest.mark.parametrize("says, why", [

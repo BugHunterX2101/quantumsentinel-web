@@ -50,6 +50,7 @@ class Desk:
         self.key_id, self.private = self.key()
         self.deployment_id = self.start()
         self.intent = strategy_mandates.Intent(self.deployment_id, AS_OF)
+        self.close = 100.0                      # what a session sizes its orders at
 
     def key(self, user_id="u"):
         public, private, _ = pqc.dsa_keygen()
@@ -99,7 +100,32 @@ class Desk:
             db.add(models.StrategyMandate(**row))
             db.commit()
 
-    def place(self, asset="AAPL", side="buy", quantity=10, user_id="u", intent=None, **more):
+    def intends(self, asset="AAPL", side="buy", quantity=10, intent=None, ends_in=DAY):
+        """``intent``'s session, with an order of this kind, unless it has one for ``asset``."""
+        intent = intent or self.intent
+        with self.make() as db:
+            db.execute(sa.text("SET LOCAL session_replication_role = replica"))     # past the rows behind it
+            sessions = db.query(models.ShadowSession).filter_by(deployment_id=intent.deployment_id)
+            if not sessions.filter_by(as_of=intent.as_of).count():
+                before = sessions.order_by(models.ShadowSession.seq.desc()).first()
+                db.add(models.ShadowSession(
+                    deployment_id=intent.deployment_id, user_id="u", strategy_version_id=VERSION,
+                    seq=before.seq + 1 if before else 1, follows=before and before.seq,
+                    previous_as_of=before and before.as_of, as_of=intent.as_of, engine_version="2", end_state={},
+                    dataset_ids=["d"], bars_sha256="0" * 64, job_id="j", markets=["US"], labels=[], provenance={},
+                    risk={}, late=False, write_txid=1,
+                    deadline_at=dt.datetime.fromtimestamp(now() + ends_in, dt.timezone.utc)))
+            if not db.query(models.ShadowOrder).filter_by(deployment_id=intent.deployment_id, as_of=intent.as_of,
+                                                          symbol=asset).count():
+                db.add(models.ShadowOrder(deployment_id=intent.deployment_id, as_of=intent.as_of, symbol=asset,
+                                          quantity=quantity if side == "buy" else -quantity,
+                                          reference_close=self.close, write_txid=1))
+            db.commit()
+
+    def place(self, asset="AAPL", side="buy", quantity=10, user_id="u", intent=None, intended=True, **more):
+        """Place an order, one its session intended unless ``intended`` says otherwise."""
+        if intended:
+            self.intends(asset, side, quantity, intent)
         with self.make() as db:
             return order_entry.submit(db, user_id, schemas.OrderRequest(asset=asset, side=side, quantity=quantity,
                                                                         **more), intent=intent or self.intent)
@@ -242,6 +268,7 @@ def test_a_position_that_outgrew_the_limit_can_be_sold(desk, monkeypatch):
     desk.grant()
     desk.place(quantity=20)
     monkeypatch.setattr(trading_service, "get_last_price", lambda _: 150.0)
+    desk.close = 150.0
     tomorrow = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=1))
     assert desk.place(side="sell", quantity=20, intent=tomorrow)["status"] == "FILLED"
 
@@ -322,6 +349,125 @@ def test_the_account_s_own_limits_still_hold(desk, monkeypatch):
     desk.refused(400, "sell quantity exceeds", side="sell")
     monkeypatch.setattr(order_security, "_KILL_SWITCHES", {("user", "u")})
     desk.refused(423, "kill switch")
+
+
+# --------------------------------------------------------------------------
+# What its session did not intend
+# --------------------------------------------------------------------------
+
+TOMORROW = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=1))
+
+
+def test_only_what_the_session_recorded_is_placed(desk):
+    desk.grant()
+    desk.refused(403, "the session of 2026-12-31 intends no order for AAPL", intended=False)
+    desk.intends(quantity=10)
+    desk.refused(403, "the session of 2026-12-31 intends no order for MSFT", asset="MSFT", intended=False)
+    desk.refused(403, "the session of 2027-01-01 intends no order for AAPL", intent=TOMORROW, intended=False)
+    desk.refused(403, "intends to buy 10 AAPL, not to buy 10.001", quantity=10.001)
+    desk.place("MSFT")
+    desk.intends("MSFT", "sell", 10, TOMORROW)
+    desk.refused(403, "intends to sell 10 MSFT, not to buy 10", asset="MSFT", intent=TOMORROW)
+    assert desk.place(quantity=4)["status"] == "FILLED"              # less of it may be
+
+
+def test_another_deployment_s_session_intends_nothing_for_this_one(desk):
+    desk.grant()
+    desk.intends(intent=strategy_mandates.Intent(desk.start("dep2", VERSION_2), AS_OF))
+    desk.refused(403, "intends no order for AAPL", intended=False)
+
+
+def test_an_order_is_placed_before_its_session_s_deadline_or_not_at_all(desk, monkeypatch):
+    desk.grant()
+    desk.intends(ends_in=100)
+    desk.intends("MSFT")
+    ends = now() + 100
+    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends)
+    desk.refused(403, "the orders of the session of 2026-12-31 were due by")
+    monkeypatch.setattr(strategy_mandates, "_now", lambda: ends - 5)
+    assert desk.place()["status"] == "FILLED"
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_an_order_waits_for_no_price_far_from_the_one_it_was_sized_at(desk, monkeypatch, side):
+    """The second and the last are what a split two for one and one in two leave."""
+    desk.grant()
+    if side == "sell":
+        desk.place(quantity=10)
+    for price in (110.01, 50.0, 89.99, 200.0):
+        monkeypatch.setattr(trading_service, "get_last_price", lambda _, price=price: price)
+        desk.refused(403, f"AAPL is at {price:.10g}, more than 10% from the 100 the order was sized at", side=side,
+                     quantity=5, intent=TOMORROW)
+    for asset, price in (("AAPL", 110.0), ("MSFT", 90.0)):
+        if side == "sell" and asset == "MSFT":
+            monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
+            desk.place(asset, quantity=10)
+        monkeypatch.setattr(trading_service, "get_last_price", lambda _, price=price: price)
+        assert desk.place(asset, side, 5, intent=TOMORROW)["status"] == "FILLED"
+
+
+def test_a_deployment_sells_only_what_it_bought(desk):
+    """Its session takes every earlier order for filled. One that was not
+    leaves it owning less than the session sells, and it has to be able to
+    sell that."""
+    desk.grant()
+    with desk.make() as db:                                         # the user's own shares, of the same asset
+        order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=30))
+    desk.start("dep2", VERSION_2)
+    desk.grant(deployment_id="dep2")
+    desk.place(quantity=5, intent=strategy_mandates.Intent("dep2", AS_OF))
+    desk.intends(quantity=10)
+    desk.refused(403, "the deployment holds 0 AAPL of its own", side="sell", intent=TOMORROW)
+    desk.place(quantity=4)                                          # 6 were missed
+    desk.refused(403, "the deployment holds 4 AAPL of its own", side="sell", quantity=10, intent=TOMORROW)
+    assert desk.place(side="sell", quantity=3, intent=TOMORROW)["status"] == "FILLED"
+    after = strategy_mandates.Intent("dep", AS_OF + dt.timedelta(days=2))
+    desk.refused(403, "the deployment holds 1 AAPL of its own", side="sell", quantity=2, intent=after)
+    assert desk.place(side="sell", quantity=1, intent=after)["status"] == "FILLED"
+
+
+@pytest.mark.parametrize("side, status, left", [
+    ("buy", "PENDING", 0), ("buy", "REJECTED", 0), ("buy", "FILLED", 10),
+    ("sell", "PENDING", 4), ("sell", "ACCEPTED", 4), ("sell", "REJECTED", 10), ("sell", "FILLED", 4)])
+def test_what_a_deployment_holds_counts_open_sales_as_gone_and_open_buys_as_not_there(desk, side, status, left):
+    mandate_id = desk.grant()
+    placed = desk.place()
+    if side == "sell":
+        placed = desk.place(side="sell", quantity=6, intent=TOMORROW)
+    with desk.make() as db:
+        db.execute(sa.update(models.Trade).where(models.Trade.id == placed["order_id"]).values(
+            status=status, holds={} if (side, status) == ("buy", "PENDING") else sa.null()))
+        assert strategy_mandates.holding(db, mandate_id, "AAPL") == left
+        assert strategy_mandates.holding(db, mandate_id, "MSFT") == 0
+
+
+def test_a_user_s_deployments_share_one_limit_a_minute(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates, "MAX_ORDERS_PER_MINUTE", 2)
+    desk.grant()
+    desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    with desk.make() as db:                                         # a person's own orders are not counted
+        order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=1))
+    desk.place()
+    other = strategy_mandates.Intent("dep2", AS_OF)
+    desk.place(intent=other)
+    desk.refused(429, "placed 2 orders in the last minute", asset="MSFT")
+    desk.refused(429, "placed 2 orders in the last minute", asset="MSFT", intent=other)
+    later = now() + 61
+    monkeypatch.setattr(strategy_mandates, "_now", lambda: later)
+    assert desk.place("MSFT")["status"] == "FILLED"
+
+
+def test_another_user_s_orders_do_not_count_towards_it(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates, "MAX_ORDERS_PER_MINUTE", 1)
+    desk.grant()
+    desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))
+    desk.refused(429, "placed 1 orders in the last minute")
+    with desk.make() as db:
+        db.execute(sa.text("SET LOCAL session_replication_role = replica"))         # past the append-only trigger
+        db.execute(sa.text("UPDATE strategy_mandates SET user_id = 'other' WHERE deployment_id = 'dep2'"))
+        db.commit()
+    assert desk.place()["status"] == "FILLED"
 
 
 def test_a_deployment_s_order_is_a_market_order_with_nothing_of_a_client_s(desk):

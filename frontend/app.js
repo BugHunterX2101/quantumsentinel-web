@@ -3197,9 +3197,9 @@ document.getElementById('proposals-all').addEventListener('change', () => loadPr
 document.getElementById('proposals-more').addEventListener('click', () => loadProposals(true));
 
 // ===========================================================================
-// Shadow deployments (Research view): what each of the user's deployments did,
-// session by session. Shadow places no order, and this panel only reads. Every
-// string from the API is shown with textContent only.
+// Deployments (Research view): what each of the user's deployments did, session
+// by session, and a canary's way from the request to its orders. Every string
+// from the API is shown with textContent only.
 // ===========================================================================
 // What stopped a deployment, and what qualifies a session;
 // tests/test_frontend_deployments.py pins both to the backend's.
@@ -3250,10 +3250,11 @@ async function loadDeployments() {
   if (!list) return;
   const gen = ++_deploymentsGen;  // only the newest request may write the list
   setChildren(list, [makeEl('div', { cls: 'empty-state', text: 'Loading deployments…' })]);
-  let rows, strategies;
+  let rows, strategies, canaries;
   try {
-    [rows, strategies] = await Promise.all([
+    [rows, canaries, strategies] = await Promise.all([
       api(`/api/research/strategy-deployments?limit=${DEPLOYMENT_ROWS}`, {}, { silent: true }),
+      api('/api/research/canary-requests', {}, { silent: true }),
       // Only describes the versions: without it, each is shown by its id.
       api('/api/research/strategies?limit=200', {}, { silent: true }).catch(() => []),
     ]);
@@ -3263,10 +3264,12 @@ async function loadDeployments() {
     return;
   }
   if (gen !== _deploymentsGen) return;
+  setChildren(document.getElementById('canary-decisions'), canaries.to_decide.map(canaryDecision));
   const stops = new Map(rows.filter((r) => r.stops).map((r) => [r.stops, r]));
   const versions = new Map(strategies.map((s) => [s.version_id, s]));
   const items = rows.filter((r) => r.action === 'started')
-    .map((d) => deploymentItem(d, stops.get(d.id), versions.get(d.strategy_version_id)));
+    .map((d) => deploymentItem(d, stops.get(d.id), versions.get(d.strategy_version_id),
+      canaries.mine.find((r) => r.deployment_id === d.id)));  // newest first
   if (!items.length) {
     items.push(makeEl('div', { cls: 'empty-state',
       text: 'No deployments yet. An approved strategy version runs in shadow once you start it.' }));
@@ -3278,7 +3281,7 @@ async function loadDeployments() {
 }
 
 // One deployment. Its sessions load when it is opened; a running one starts open.
-function deploymentItem(d, stop, version) {
+function deploymentItem(d, stop, version, request) {
   const spec = version && version.spec;
   const equity = makeEl('span', { cls: 'deployment-equity' });
   const sessions = makeEl('div');
@@ -3288,6 +3291,7 @@ function deploymentItem(d, stop, version) {
   const item = makeEl('details', { cls: 'proposal-item deployment-item', attrs: { 'data-deployment-id': d.id }, children: [
     makeEl('summary', { children: [makeEl('span', { cls: 'proposal-meta', children: [
       makeBadge(d.running ? 'running' : 'stopped', d.running ? 'proposal-ok' : 'proposal-other'),
+      makeBadge(d.mode, ''),
       makeEl('span', { cls: 'proposal-signal', text: spec
         ? `${proposalSignalText(spec.signal, spec.allow_short)} · ${spec.universe.symbols.join(', ')}`
         : d.strategy_version_id }),
@@ -3301,7 +3305,9 @@ function deploymentItem(d, stop, version) {
       makeEl('summary', { cls: 'proposal-source', text: 'What showed it' }),
       makeEl('pre', { cls: 'proposal-text deployment-evidence', attrs: { tabindex: '0' },
         text: JSON.stringify(stop.demotion, null, 2) })] }) : null,
+    d.running && d.mode === 'shadow' ? canarySection(d, spec, request) : null,
     sessions,
+    d.mode === 'canary' ? canaryOrders(d) : null,
   ] });
 
   let wanted = 0;  // how many sessions were last asked for; 0 also after a failure, so opening it again retries
@@ -3331,6 +3337,217 @@ function deploymentItem(d, stop, version) {
   item.addEventListener('toggle', () => { if (item.open && !wanted) load(SESSIONS_SHOWN); });
   item.open = d.running;  // also fires toggle
   return item;
+}
+
+// What keeps a deployment from a canary; tests/test_frontend_deployments.py
+// pins these to the backend's (services/canary.py, strategy_deployments.py).
+const CANARY_REASONS = {
+  too_few_sessions: 'It needs more sessions in a row that were recorded on time.',
+  session_overdue: 'A session is overdue.',
+  not_running: 'It is not running.',
+  instruments_not_determined: 'Not every session has recorded yet what its symbols are.',
+  instrument_not_tradeable: 'It follows something a paper account cannot hold: an index, a fund, a future or a currency pair.',
+  mixed_currency: 'Its prices are in more than one currency or unit.',
+  currency_not_supported: 'A paper account cannot hold its currency.',
+  shorting: 'Its strategy sells short, which a paper account cannot.',
+  validated_before_bar_checks: 'It was validated on data from before the checks on missing and extra bars.',
+};
+const CANARY_LIMITS = { orders: 50, days: 90 };  // the most the endpoint takes (schemas.CanaryRequestBody)
+
+const canaryUrl = (d, more = '') => `/api/research/strategy-deployments/${encodeURIComponent(d.id)}/canary${more}`;
+const canaryRequestUrl = (request, step) => `/api/research/canary-requests/${encodeURIComponent(request.id)}/${step}`;
+
+function canaryButton(text, cls = 'btn-secondary') {
+  return makeEl('button', { cls: `${cls} ripple-btn`, attrs: { type: 'button' }, children: [makeEl('span', { cls: 'btn-label', text })] });
+}
+
+// Run `act` on a click of `btn`, once at a time, and say in `outcome` what it returns or why it failed.
+function canaryAct(btn, outcome, loading, act) {
+  return async (event) => {
+    event.preventDefault();
+    if (btn.disabled) return;
+    setButtonLoading(btn, true, loading);
+    outcome.textContent = '';
+    try {
+      await act();
+    } catch (err) {
+      outcome.className = 'proposal-outcome error';
+      outcome.textContent = err.message;
+    } finally { setButtonLoading(btn, false); }
+  };
+}
+
+// A running shadow deployment's way to a canary. Loads when it is opened; an unfinished request starts open.
+function canarySection(d, spec, request) {
+  const body = makeEl('div', { children: [makeEl('div', { cls: 'empty-state', text: 'Loading…' })] });
+  const section = makeEl('details', { cls: 'proposal-accept-wrap canary-section', children: [
+    makeEl('summary', { text: 'Canary: place its orders on your paper account' }), body] });
+  let loaded = false;
+  section.addEventListener('toggle', async () => {
+    if (!section.open || loaded) return;
+    loaded = true;
+    try {
+      const ready = await api(canaryUrl(d), {}, { silent: true });
+      const size = ready.ready ? await api(canaryUrl(d, '/size'), {}, { silent: true }) : null;
+      setChildren(body, size ? canarySteps(d, spec, request, size) : [
+        makeEl('p', { cls: 'proposal-text', text: 'It has not earned a canary yet:' }),
+        makeEl('ul', { cls: 'proposal-text', children: ready.reasons.map((r) => makeEl('li', { text: CANARY_REASONS[r] || r })) }),
+        makeEl('p', { cls: 'proposal-source', text: `${ready.sessions_on_time} of ${ready.sessions_needed} sessions in a row on time` }),
+      ]);
+    } catch (err) {
+      loaded = false;     // opening it again retries
+      setChildren(body, [makeEl('p', { cls: 'proposal-text proposal-error', text: `Could not load: ${err.message}` })]);
+    }
+  });
+  section.open = Boolean(request && ['waiting', 'approved'].includes(request.status));
+  return section;
+}
+
+function canaryLimits(request, currency) {
+  return `at most ${moneyText(request.max_buy_value, currency)} in one buy, ${request.max_orders_per_session} `
+    + `${request.max_orders_per_session === 1 ? 'order' : 'orders'} in a session, for ${request.days} ${request.days === 1 ? 'day' : 'days'}`;
+}
+
+function canarySteps(d, spec, request, size) {
+  const open = request && ['waiting', 'approved'].includes(request.status);
+  const parts = [makeEl('p', { cls: 'proposal-text', text: `At today's size, its whole capital would be `
+    + `${moneyText(size.invested, size.currency)} of your account. Every order is scaled by the same factor, so the strategy's weights stay as validated.` })];
+  if (request && request.status !== 'started') {
+    const said = { waiting: 'You asked for a canary, and an operator has to approve it',
+      approved: request.decided_by_operator ? 'An operator approved your canary' : 'Nobody else is an operator here, so you can start your canary yourself',
+      refused: 'An operator refused your canary', expired: 'Your request for a canary is older than 30 days and no longer counts',
+      replaced: 'Your request for a canary was replaced by a later one' }[request.status];
+    parts.push(makeEl('p', { cls: 'proposal-text', text: `${said}: ${canaryLimits(request, size.currency)}.` }));
+    if (request.startable_alone_at) {
+      parts.push(makeEl('p', { cls: 'proposal-text', text: `Nobody else is an operator here, so you can start it yourself from ${deploymentTime(request.startable_alone_at)}.` }));
+    }
+  }
+  if (request && request.status === 'approved') {
+    const btn = canaryButton('Sign and Start…', 'btn-primary');
+    const outcome = makeEl('div', { cls: 'proposal-outcome', attrs: { 'aria-live': 'polite' } });
+    btn.addEventListener('click', canaryAct(btn, outcome, 'Starting…', () => startCanary(d, request)));
+    parts.push(makeEl('div', { cls: 'canary-actions', children: [btn] }), outcome);
+  }
+  const form = canaryForm(d, spec, size);
+  parts.push(open ? makeEl('details', { cls: 'proposal-accept-wrap', children: [
+    makeEl('summary', { text: 'Ask again with other limits' }), form] }) : form);
+  return parts;
+}
+
+function canaryForm(d, spec, size) {
+  const number = (value, max, step) => makeEl('input', { attrs: { type: 'number', min: step, step, value: String(value), required: '',
+    ...(max ? { max: String(max) } : {}) } });
+  // One buy is held against the close it was sized at plus 10%, and a session has at most one order a symbol.
+  const buy = number(Math.ceil(size.invested * 1.1), null, '0.01');
+  const orders = number(Math.min(CANARY_LIMITS.orders, spec ? spec.universe.symbols.length : 10), CANARY_LIMITS.orders, '1');
+  const days = number(30, CANARY_LIMITS.days, '1');
+  const btn = makeEl('button', { cls: 'btn-primary ripple-btn', attrs: { type: 'submit' }, children: [makeEl('span', { cls: 'btn-label', text: 'Ask for a Canary' })] });
+  const outcome = makeEl('div', { cls: 'proposal-outcome', attrs: { 'aria-live': 'polite' } });
+  const form = makeEl('form', { cls: 'proposal-accept', children: [
+    makeEl('div', { cls: 'row', children: [proposalField(`Most one buy may be worth (${size.currency})`, buy).el,
+      proposalField('Most orders in a session', orders).el, proposalField('Days it may run', days).el] }),
+    makeEl('p', { cls: 'hint proposal-note', text: 'An operator other than you has to approve it. Then you sign these limits with your own key, and it starts. '
+      + 'It takes over from this shadow deployment, with an empty book. You can stop it at any time.' }),
+    btn, outcome] });
+  form.addEventListener('submit', canaryAct(btn, outcome, 'Asking…', async () => {
+    await api(canaryUrl(d, '-requests'), { method: 'POST', body: JSON.stringify({
+      max_buy_value: buy.value, max_orders_per_session: Number(orders.value), days: Number(days.value) }) }, { silent: true });
+    toast('Canary asked for', 'It waits for an operator.', 'success');
+    loadDeployments();
+  }));
+  return form;
+}
+
+// The user signs what this page wrote from the request, and sees it first. The
+// server's text has to be the same to the letter, or nothing is signed.
+async function startCanary(d, request) {
+  const key = (await signingKeys()).here;
+  if (!key) throw new Error('This browser has no key of yours to sign with. Create one in the Security tab.');
+  const terms = await api(canaryRequestUrl(request, 'terms'), { cache: 'no-store' }, { silent: true });
+  const offered = JSON.parse(terms.statement);
+  const text = orderSigning.mandateText(state.user.user_id, request, offered);
+  if (text !== terms.statement || offered.expires_at - offered.timestamp > request.days * 86400) {
+    throw new Error('The server offered other terms than you asked for, so nothing was signed. Reload the page and try again.');
+  }
+  const capital = d.initial_capital * Number(offered.scale) / (PRICE_SUBUNITS.has(offered.price_unit) ? 100 : 1);
+  if (!await confirmAction('Sign and Start the Canary', `Its orders are placed on your paper account without asking you again, until ${deploymentTime(offered.expires_at * 1000)}: `
+    + `${canaryLimits(request, terms.currency)}. Each order is ${percentText(offered.scale)} of what the strategy intends, so its whole capital is ${moneyText(capital, terms.currency)}. `
+    + 'The shadow deployment stops. Revoking your key or stopping the canary ends it.')) return;
+  await api(canaryRequestUrl(request, 'start'), { method: 'POST', body: JSON.stringify({
+    statement: text, key_id: key.id, signature: await orderSigning.sign(key.private_key, text) }) }, { silent: true });
+  toast('Canary started', 'Its first session runs after the next close.', 'success');
+  loadDeployments();
+}
+
+// Another user's request, for an operator to answer.
+function canaryDecision(request) {
+  const { spec, readiness } = request;
+  const outcome = makeEl('div', { cls: 'proposal-outcome', attrs: { 'aria-live': 'polite' } });
+  const answer = (approved) => {
+    const btn = canaryButton(approved ? 'Approve' : 'Refuse', approved ? 'btn-primary' : 'btn-secondary');
+    btn.addEventListener('click', canaryAct(btn, outcome, approved ? 'Approving…' : 'Refusing…', async () => {
+      if (!await confirmAction(approved ? 'Approve the Canary' : 'Refuse the Canary', approved
+        ? `${request.user_email} can then start it and have its orders placed on their paper account: ${canaryLimits(request, readiness.currency || 'USD')}.`
+        : `${request.user_email} can ask again.`)) return;
+      await api(canaryRequestUrl(request, 'decision'), { method: 'POST', body: JSON.stringify({ approved }) }, { silent: true });
+      loadDeployments();
+    }));
+    return btn;
+  };
+  return makeEl('article', { cls: 'proposal-item', attrs: { 'data-canary-request': request.id }, children: [
+    makeEl('div', { cls: 'proposal-meta', children: [makeBadge('canary asked for', 'proposal-other'),
+      makeEl('span', { cls: 'proposal-signal', text: `${proposalSignalText(spec.signal, spec.allow_short)} · ${spec.universe.symbols.join(', ')}` }),
+      makeEl('span', { cls: 'proposal-when', text: deploymentTime(request.created_at) })] }),
+    makeEl('p', { cls: 'proposal-text', text: `${request.user_email} asks to place this strategy's orders on their paper account: ${canaryLimits(request, readiness.currency || 'USD')}.` }),
+    makeEl('p', { cls: 'proposal-source', text: [`${readiness.sessions_on_time} of ${readiness.sessions_needed} sessions in a row on time`,
+      ...readiness.reasons.map((r) => CANARY_REASONS[r] || r), `version ${request.strategy_version_id}`].join(' · ') }),
+    makeEl('div', { cls: 'canary-actions', children: [answer(true), answer(false)] }), outcome] });
+}
+
+function canaryOrderFate({ order, reason }) {
+  if (!order) return reason || 'not placed yet';
+  if (order.status === 'FILLED') return `filled at ${priceText(order.filled_price, order.price_unit)}`;
+  if (order.status === 'ACCEPTED') return `waits for the close, ${deploymentTime(order.due_at)}`;
+  return [order.status.toLowerCase(), reason].filter(Boolean).join(': ');
+}
+
+// What became of a canary's orders, and what it holds next to its strategy's book. Loads when it is opened.
+function canaryOrders(d) {
+  const body = makeEl('div');
+  const section = makeEl('details', { cls: 'proposal-accept-wrap canary-orders', children: [makeEl('summary', { text: 'Its orders on your account' }), body] });
+  const table = (label, heads, rows) => makeEl('div', { cls: 'money-table-wrap canary-orders-wrap', attrs: { tabindex: '0', role: 'region', 'aria-label': label },
+    children: [makeEl('table', { cls: 'money-table', children: [
+      makeEl('thead', { children: [makeEl('tr', { children: heads.map((text) => makeEl('th', { text, attrs: { scope: 'col' } })) })] }),
+      makeEl('tbody', { children: rows.map(([first, ...rest]) => makeEl('tr', { children: [
+        makeEl('th', { text: first, attrs: { scope: 'row' } }), ...rest.map((text) => makeEl('td', { text }))] })) })] })] });
+  section.addEventListener('toggle', async () => {
+    if (!section.open) return;
+    setChildren(body, [makeEl('div', { cls: 'empty-state', text: 'Loading…' })]);
+    try {
+      const said = await api(`/api/research/strategy-deployments/${encodeURIComponent(d.id)}/orders`, {}, { silent: true });
+      const orders = said.sessions.flatMap((s) => s.orders.map((o) => [s.as_of,
+        `${o.side === 'buy' ? 'Buy' : 'Sell'} ${quantityText(o.quantity)} ${o.symbol}`, canaryOrderFate(o)]));
+      const apart = said.holdings.some((h) => Math.abs(h.quantity - h.in_book) > 1e-6 * Math.max(h.quantity, h.in_book));
+      setChildren(body, [
+        orders.length ? table('Orders', ['Session', 'Order', 'What became of it'], orders) : makeEl('p', { cls: 'proposal-text', text: 'No orders in its last sessions.' }),
+        said.holdings.length ? table('Holdings', ['Symbol', 'It holds', 'In its strategy\'s book'],
+          said.holdings.map((h) => [h.symbol, quantityText(h.quantity), quantityText(h.in_book)])) : null,
+        apart ? makeEl('p', { cls: 'hint', text: 'The two differ when an order was not filled, and until the newest ones are. A sale that missed its close is not made good: what it still holds then is yours to sell.' }) : null,
+      ]);
+    } catch (err) {
+      setChildren(body, [makeEl('p', { cls: 'proposal-text proposal-error', text: `Could not load: ${err.message}` })]);
+    }
+  });
+  section.open = d.running;
+  if (!d.running) return section;
+  const btn = canaryButton('Stop This Canary');
+  const outcome = makeEl('div', { cls: 'proposal-outcome', attrs: { 'aria-live': 'polite' } });
+  btn.addEventListener('click', canaryAct(btn, outcome, 'Stopping…', async () => {
+    if (!await confirmAction('Stop the Canary', 'It places no more orders, and those that still wait are cancelled at their close. What it holds stays in your account, for you to sell.')) return;
+    await api(`/api/research/strategy-deployments/${encodeURIComponent(d.id)}/stop`, { method: 'POST' }, { silent: true });
+    loadDeployments();
+  }));
+  return makeEl('div', { children: [section, makeEl('div', { cls: 'canary-actions', children: [btn] }), outcome] });
 }
 
 function deploymentSessions(rows, capital) {

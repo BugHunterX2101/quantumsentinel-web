@@ -336,15 +336,16 @@
         <button type="button" class="btn-secondary hidden" id="proposals-more">Load older</button>
       </div>
 
-      <!-- Shadow deployments -->
+      <!-- Strategy deployments -->
       <div class="card" id="deployments-card" style="margin-bottom:20px;">
         <div class="proposals-head">
-          <h3>Shadow Deployments</h3>
+          <h3>Strategy Deployments</h3>
           <div class="proposals-controls">
             <button type="button" class="btn-secondary" id="deployments-refresh">Refresh</button>
           </div>
         </div>
-        <p class="hint">What your approved strategies would have done on live prices, session by session. Everything here is simulated: no order was placed. Each order is what the strategy intended for the close of the session after it.</p>
+        <p class="hint">What your approved strategies do on live prices, session by session. In shadow they place no orders: each one shown is what the strategy intended for the close of the session after it. A canary places them on your paper account, at a small scale.</p>
+        <div id="canary-decisions" class="proposals-list canary-decisions" aria-live="polite"></div>
         <div id="deployments-list" class="proposals-list" aria-live="polite"><div class="empty-state">Loading deployments…</div></div>
       </div>
 

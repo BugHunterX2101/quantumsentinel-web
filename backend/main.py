@@ -310,7 +310,7 @@ def sweep_open_orders_once() -> int:
             db = SessionLocal()
             try:
                 settled = 0
-                for trade, outcome in paper_broker.process_open_orders(db):
+                for trade, outcome in paper_broker.process_open_orders(db, _redis_client):
                     if outcome.status == "NOT_OPEN":
                         continue
                     order_entry.record_outcome(db, trade, outcome.reason)
@@ -3111,6 +3111,7 @@ async def manage_kill_switch(
 ):
     """Set or clear a trading kill switch.
 
+    It refuses new orders, and holds open ones unfilled until it is cleared.
     Platform-wide (`global`) and per-asset switches halt trading for every
     user, so they are restricted to configured operators. A `user`-scoped
     switch is self-service: anyone may halt their OWN trading, but targeting

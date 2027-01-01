@@ -113,20 +113,25 @@ def test_a_sale_waits_for_the_order_before_it_in_its_symbol_and_nothing_else_doe
     """What there is to sell is known only then. An order whose close nobody
     can confirm stays open for a whole session."""
     desk.grant()
+    desk.place("TSLA", quantity=2, intent=_intent(AS_OF - dt.timedelta(days=1)))
+    desk.fills()
     desk.intends("AAPL", quantity=10)
-    assert _place(desk) == 1
+    desk.intends("NVDA", quantity=1)
+    assert _place(desk) == 2
     desk.intends("AAPL", "sell", 10, _intent(NEXT))
-    desk.intends("MSFT", intent=_intent(NEXT))
-    assert _place(desk) == 1
-    assert _said(desk, limit=1) == {NEXT.isoformat(): {"AAPL": (None, None), "MSFT": ("ACCEPTED", None)}}
-    assert _refusals(desk) == []        # the sale was not even tried
-    with desk.make() as db:             # AAPL's first order only
+    desk.intends("TSLA", "sell", 2, _intent(NEXT))
+    desk.intends("NVDA", quantity=1, intent=_intent(NEXT))
+    assert _place(desk) == 2
+    assert _said(desk, limit=1) == {NEXT.isoformat(): {
+        "AAPL": (None, None), "NVDA": ("ACCEPTED", None), "TSLA": ("ACCEPTED", None)}}
+    assert _refusals(desk) == []        # AAPL's sale was not even tried
+    with desk.make() as db:             # only its own earlier order falls due
         db.execute(sa.update(models.Trade).where(models.Trade.asset == "AAPL").values(
             due_at=sa.func.clock_timestamp() - dt.timedelta(seconds=1)))
         db.commit()
     assert [(asset, status) for asset, status, _ in desk.sweep()] == [("AAPL", "FILLED")]
     assert _place(desk) == 1
-    assert desk.orders() == [("AAPL", 10, "ACCEPTED"), ("AAPL", 10, "FILLED"), ("MSFT", 10, "ACCEPTED")]
+    assert [o for o in desk.orders() if o[0] == "AAPL"] == [("AAPL", 10, "ACCEPTED"), ("AAPL", 10, "FILLED")]
 
 
 def test_a_person_s_open_order_holds_up_nothing(desk):
@@ -344,6 +349,7 @@ def test_what_it_holds_is_shown_next_to_its_book(desk):
     desk.place("AAPL", quantity=10)
     desk.place("TSLA", quantity=2)
     desk.fills()
+    desk.place("TSLA", quantity=1, intent=_intent(NEXT))        # open: not held yet
     with desk.make() as db:
         db.execute(sa.text("SET LOCAL session_replication_role = replica"))
         session = canary_orders.shadow_runs._latest(db, "dep")

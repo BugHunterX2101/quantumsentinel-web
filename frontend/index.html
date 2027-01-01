@@ -256,7 +256,7 @@
       <div class="trading-grid">
         <div class="card">
           <h3>Simulated Order Desk</h3>
-          <p class="hint" data-beginner>Paper order execution &mdash; no capital at risk. Each order is cryptographically signed with ML-DSA-65 before submission and recorded in the tamper-evident audit log. Long positions only &mdash; a Sell order can close up to your current holding; naked short selling isn't available on the Order Desk (the Research and Lab backtests support modelling short strategies separately).</p>
+          <p class="hint" data-beginner>Paper order execution &mdash; no capital at risk. Orders are recorded in the tamper-evident audit log, and signed with your own ML-DSA-65 key once this browser has one (Security tab). Long positions only &mdash; a Sell order can close up to your current holding; naked short selling isn't available on the Order Desk (the Research and Lab backtests support modelling short strategies separately).</p>
           <!-- Live price preview -->
           <div id="order-price-preview" class="hidden">
             <span id="order-price-label">Market price</span>
@@ -278,7 +278,7 @@
             </div>
             <button type="button" class="btn-secondary ripple-btn" id="order-preview-btn"><span class="btn-label">Preview Cost</span></button>
             <div id="order-check" class="order-check hidden" aria-live="polite"></div>
-            <button type="submit" class="btn-primary ripple-btn" id="order-submit-btn"><span class="btn-label">Sign with ML-DSA-65 &amp; Submit</span></button>
+            <button type="submit" class="btn-primary ripple-btn" id="order-submit-btn"><span class="btn-label">Submit Order</span></button>
             <div class="auth-error" id="order-error"></div>
           </form>
         </div>
@@ -920,8 +920,8 @@
         <div class="card">
           <h3>Cryptographic Key Health</h3>
           <div id="key-health"></div>
-          <button id="rotate-dsa" class="btn-danger ripple-btn" style="margin-top:14px"><span class="btn-label">Rotate ML-DSA-65 Signing Keys</span></button>
-          <button id="rotate-kem" class="btn-danger ripple-btn"><span class="btn-label">Rotate ML-KEM-768 KEM Keys</span></button>
+          <button id="rotate-dsa" class="btn-danger ripple-btn" style="margin-top:14px"><span class="btn-label">Rotate the Server's ML-DSA-65 Pair</span></button>
+          <button id="rotate-kem" class="btn-danger ripple-btn"><span class="btn-label">Rotate the Server's ML-KEM-768 Pair</span></button>
           <button id="compliance-export" class="btn-secondary ripple-btn"><span class="btn-label">Download Compliance Evidence</span></button>
         </div>
         <div class="card">
@@ -929,6 +929,20 @@
           <p class="hint" data-beginner>Research prototype of a hybrid key agreement: classical X25519 combined with post-quantum ML-KEM-768, run on the server. Your browser session itself is protected by TLS and HttpOnly cookies.</p>
           <div id="handshake-trace"></div>
           <button id="repin-server" class="btn-secondary ripple-btn" style="margin-top:14px"><span class="btn-label">Re-pin server identity</span></button>
+        </div>
+        <div class="card wide">
+          <h3>Your Order Signing Keys</h3>
+          <p class="hint" data-beginner>A key that signs your orders is made in this browser, and its private half never leaves it: the server can check your signature but cannot make it. Each browser or device has its own key.</p>
+          <p id="signing-key-state" class="signing-key-state" aria-live="polite"></p>
+          <form id="signing-key-form" class="money-form hidden">
+            <div class="row">
+              <label>Name of This Device<input type="text" id="signing-key-label" maxlength="80" autocomplete="off" required></label>
+              <label>Your Password<input type="password" id="signing-key-password" autocomplete="current-password" required></label>
+            </div>
+            <button type="submit" class="btn-primary ripple-btn" id="signing-key-create"><span class="btn-label">Create a Key in This Browser</span></button>
+          </form>
+          <div id="signing-key-outcome" class="proposal-outcome" aria-live="polite"></div>
+          <div id="signing-key-list" class="money-table-wrap"></div>
         </div>
         <div class="card wide">
           <h3>ML-DSA-65 Signed Audit Log</h3>
@@ -954,6 +968,7 @@
 <footer id="legal-notice" class="legal-notice"><span>QuantumSentinel by Vedit Agrawal</span> &middot; <span>Copyright (C) 2026</span> &middot; <a href="https://github.com/BugHunterX2101/quantumsentinel-web/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">AGPL-3.0-only</a> with the <a href="https://github.com/BugHunterX2101/quantumsentinel-web/blob/main/NOTICE" target="_blank" rel="noopener noreferrer">terms in NOTICE</a> &middot; <a href="https://github.com/BugHunterX2101/quantumsentinel-web" target="_blank" rel="noopener noreferrer">Source</a></footer>
 
 <script src="/assets/bg3d.js" defer></script>
+<script src="/assets/signing.js" defer></script>
 <script src="/assets/app.js" defer></script>
 </body>
 </html>

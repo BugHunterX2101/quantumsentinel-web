@@ -4,6 +4,7 @@
 These drive the real order route (backend.main.place_order) against an
 in-memory database with a controllable market price.
 """
+import datetime as dt
 import threading
 
 import pytest
@@ -631,6 +632,73 @@ class TestLifecycle:
         monkeypatch.setattr(main, "_redis_client", None)
         monkeypatch.setattr(order_security, "kill_switch_set", lambda _s, client=None: client is not None)
         assert main.sweep_open_orders_once() == 1
+
+    def test_an_order_whose_process_ended_is_rejected_and_its_cash_released(self, db, user, market, monkeypatch):
+        """It used to stay PENDING for ever: its cash was held, its shares
+        could not be sold again, and a cancel said to try again."""
+        monkeypatch.setattr(main, "SessionLocal", lambda: db)
+        monkeypatch.setattr(db, "close", lambda: None)
+        events = []
+        monkeypatch.setattr(order_entry.integration_service, "emit_webhooks",
+                            lambda _db, _user, event, sent: events.append((event, sent["order_id"])))
+        market["AAPL"] = 100.0
+        order(db, user, quantity=10)
+        rests = order(db, user, order_type="limit", limit_price=40.0, quantity=10)["order_id"]
+        before = account(db, user)
+        events.clear()
+
+        def ended(*_args, **_kwargs):
+            raise RuntimeError("the process ended")
+
+        sent = [{"quantity": 10}, {"side": "sell", "quantity": 10},
+                {"order_type": "limit", "limit_price": 90.0, "quantity": 10}]
+        with monkeypatch.context() as patch:
+            patch.setattr(paper_broker, "fill_order", ended)
+            patch.setattr(paper_broker, "accept_order", ended)
+            for fields in sent:
+                with pytest.raises(RuntimeError, match="the process ended"):
+                    order(db, user, **fields)
+        left = db.query(models.Trade).filter_by(status="PENDING").all()
+        assert len(left) == 3 and account(db, user)["reserved_cash"] == 2_300.0
+
+        def age(seconds):
+            for trade in (*left, db.get(models.Trade, rests)):
+                trade.submitted_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=seconds)
+            db.commit()
+
+        age(290)                                               # it may still be being placed
+        assert main.sweep_open_orders_once() == 0
+        age(310)
+        market["AAPL"] = 50.0                                  # the limit is marketable now, and is not filled
+        assert main.sweep_open_orders_once() == 3
+        assert {t.status for t in left} == {"REJECTED"}
+        assert db.get(models.Trade, rests).status == "ACCEPTED"  # as old, and still waiting for its price
+        market["AAPL"] = 100.0
+        assert account(db, user) == before
+        for trade in left:
+            entry = db.query(models.AuditLog).filter_by(resource_id=trade.id).one()
+            assert entry.action == "ORDER_REJECTED"
+            assert entry.metadata_json["reason"] == (
+                "the server stopped while placing this order; nothing was bought or sold")
+        assert sorted(events) == sorted(("order.rejected", t.id) for t in left)
+        assert main.sweep_open_orders_once() == 0
+        assert order(db, user, side="sell", quantity=10)["status"] == "FILLED"
+
+    @pytest.mark.parametrize("fields", [{}, {"order_type": "limit", "limit_price": 90.0}])
+    def test_a_request_that_goes_on_after_all_finds_its_order_rejected(self, db, user, market, monkeypatch, fields):
+        market["AAPL"] = 100.0
+        before = account(db, user)
+        simulate_fill = trading_service.simulate_fill
+
+        def after_a_long_pause(*args, **kwargs):
+            monkeypatch.setattr(paper_broker, "ABANDONED_AFTER", dt.timedelta(0))
+            assert [o.status for _t, o in paper_broker.reject_abandoned_orders(db)] == ["REJECTED"]
+            return simulate_fill(*args, **kwargs)
+
+        monkeypatch.setattr(trading_service, "simulate_fill", after_a_long_pause)
+        placed = order(db, user, quantity=10, **fields)
+        assert (placed["status"], placed["filled_price"]) == ("REJECTED", None)
+        assert account(db, user) == before
 
     def test_sweep_writes_audit_entries_for_fills(self, db, user, market, monkeypatch):
         monkeypatch.setattr(main, "SessionLocal", lambda: db)

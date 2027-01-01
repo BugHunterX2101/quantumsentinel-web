@@ -421,6 +421,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - Totals, profits and limits are in the home currency at the current rates. Cash can also be converted by hand, and a statement lists every movement.
   - The profit is split into price, currency and conversion cost, for the account and for each holding, and the parts add up. The account also says how much of it each currency carries.
   - An order can be previewed: what it would cost, which balances would pay and at what rate, or why it would be refused. Nothing is placed.
+  - The Portfolio tab shows all of this and has the settings, the conversions and the statement. The Order Desk has the preview.
   - Resting orders are swept every `ORDER_SWEEP_INTERVAL_SECONDS` (default 5).
 - **Orders:**
   - market, limit, stop and stop-limit;
@@ -446,6 +447,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - `POST /api/auth/logout-all` revokes every session.
 - **CSRF:** double-submit token on every state-changing request.
 - **Orders.**
+  - Users enrol the public half of an ML-DSA-65 key made on their own device (password and proof of possession; `/api/security/signing-keys`). The server never has the private half.
   - Production orders carry a canonical `QS-ORDER-V1` payload, the client's ML-DSA-65 signature, an `order_id`, a timestamp, an expiry, a nonce and an `Idempotency-Key`.
   - A reused nonce is rejected. A reused key returns the first result for the same payload and is rejected for a changed one.
   - Development uses visibly labelled server attestation instead.
@@ -585,7 +587,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0035
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0036
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -602,6 +604,7 @@ quantumsentinel-web/
 │       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
 │       ├── order_entry.py          Places an order: checks, signature, cash reservation, paper fill
 │       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
+│       ├── signing_keys.py         The ML-DSA-65 public keys users enrol to sign orders
 │       ├── paper_broker.py         Paper cash ledger, reservations, fills, order sweeper
 │       ├── trading_service.py      Market prices and the paper broker's fill rules
 │       ├── portfolio_service.py    Positions, P&L, VaR, Sharpe, drawdown

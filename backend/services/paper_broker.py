@@ -28,6 +28,9 @@ Order lifecycle (all transitions are compare-and-set on ``trades.status``)::
     PENDING --(not immediately marketable)--> ACCEPTED --(sweeper)--> FILLED
        |                                          |
        +--> FILLED / EXPIRED (IOC) / REJECTED     +--> CANCELLED / REJECTED
+
+An order is PENDING only while the request that places it runs. One whose
+process ended in between is rejected later (reject_abandoned_orders).
 """
 from __future__ import annotations
 
@@ -51,6 +54,8 @@ log = logging.getLogger(__name__)
 
 MICROS = Decimal(1_000_000)
 OPEN_STATUSES = ("PENDING", "ACCEPTED")
+# Far longer than placing an order takes.
+ABANDONED_AFTER = dt.timedelta(minutes=5)
 # What every account opens with, whatever its home currency becomes.
 OPENING_CURRENCY = fx_rates.DOLLAR
 _Account = models.PaperAccount
@@ -672,6 +677,23 @@ def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Tra
                 else:
                     outcomes.append((t, outcome))
     return outcomes
+
+
+def reject_abandoned_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
+    """Reject the orders whose process ended before it filled or rested them,
+    and release their cash. Called by the sweeper.
+
+    They are not filled or rested now: the price they were checked against is
+    gone, and whoever placed them never got an answer. Should the request
+    still run after all, its own transition finds the order closed
+    (_cas_status) and changes nothing.
+    """
+    abandoned = db.execute(
+        select(_Trade).where(_Trade.status == "PENDING", _Trade.submitted_at < _now() - ABANDONED_AFTER)
+        .order_by(_Trade.submitted_at)
+    ).scalars().all()
+    reason = "the server stopped while placing this order; nothing was bought or sold"
+    return [(t, FillOutcome("REJECTED", reason)) for t in abandoned if close_order(db, t, "REJECTED")]
 
 
 def _same_unit(currency: str | None):

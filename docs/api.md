@@ -156,7 +156,7 @@ All **User**.
 
 | Method | Endpoint | Auth | Notes |
 |---|---|---|---|
-| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. An order is paid in `currency`, the one its price is in; `price_unit` says what its prices count (`GBp` is pence, `null` an order from before units were recorded, booked in dollars at face value). A buy converts what that balance is missing from the account's other currencies: 400 for a currency the account cannot hold or too little cash, 409 for mixing currencies in one holding, 503 without a usable exchange rate. A resting buy whose rate is missing when it could fill stays open. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order; outside production the server attests instead and records `development_server` |
+| `POST` | `/api/trading/orders` | User | Market, limit, stop, stop-limit; `day`/`gtc`/`ioc`. `Idempotency-Key` makes retries safe. Risk gate before any fill. An order is paid in `currency`, the one its price is in; `price_unit` says what its prices count (`GBp` is pence, `null` an order from before units were recorded, booked in dollars at face value). A buy converts what that balance is missing from the account's other currencies: 400 for a currency the account cannot hold or too little cash, 409 for mixing currencies in one holding, 503 without a usable exchange rate. A resting buy whose rate is missing when it could fill stays open. In production the order needs a client ML-DSA-65 signature (`key_id` + `signature`) over the canonical order ([how to sign](#signing-orders)); outside production the server attests instead and records `development_server` |
 | `POST` | `/api/trading/orders/preview` | User | The same body, checked the same way, with nothing placed, reserved or signed: `amount` in `currency` and in the home currency; `cash`, what each balance would pay (negative) or get; and `conversions`, each with its `rate` before the spread and `rate_at`, when that rate was quoted. An order that would be refused gets that refusal, except for what is wrong with its signature. `note` says so if a sale's money could not be converted home now |
 | `GET` | `/api/trading/orders` | User | Order history |
 | `DELETE` | `/api/trading/orders/{order_id}` | User | Cancel a pending order |
@@ -195,7 +195,10 @@ All **User**.
 | `POST` | `/api/auth/logout-all` | User | Revoke every refresh family |
 | `POST` | `/api/auth/pqc-handshake` | User | Hybrid X25519 + ML-KEM-768; client nonce single-use for 300 s |
 | `GET` | `/api/security/health` | User | The caller's key ages and rotation status, server key age |
-| `POST` | `/api/security/rotate-keys` | User | New ML-KEM-768 or ML-DSA-65 key pair for the caller; old one revoked; audited and webhooked |
+| `POST` | `/api/security/rotate-keys` | User | New server-held ML-KEM-768 or ML-DSA-65 key pair for the caller; old one revoked; audited and webhooked. Keys the caller enrolled are not touched |
+| `GET` | `/api/security/signing-keys` | User | The keys the caller enrolled to sign orders, revoked ones too: `id`, `label`, `fingerprint`, `is_active` |
+| `POST` | `/api/security/signing-keys` | **Browser session** | Enrol a public key made on the caller's device: `public_key`, `label`, `timestamp`, `signature`, `password`. 400 for a wrong proof, 403 for a wrong password, 409 for a key enrolled before or an eleventh active one, 429 after five wrong passwords ([how to sign](#signing-orders)) |
+| `DELETE` | `/api/security/signing-keys/{id}` | User | Revoke one of the caller's keys, for good |
 | `GET` | `/api/security/server-keys` | User | Current and historical server signing-key fingerprints, and the pinned `TRUSTED_SERVER_DSA_FINGERPRINT` |
 | `GET` | `/api/security/audit-log` | User | The caller's audit events, each ML-DSA-65 signature verified (`?limit=`, default 50) |
 | `GET` | `/api/security/audit-chain` | **Operator** | Verify the hash chain: links since the last check, or all with `?full=true` |
@@ -220,3 +223,44 @@ All **User**.
 | `GET` | `/api/exchanges` | Public | Exchanges with market-hours status |
 | `GET` | `/api/algorithms` | Public | The PQC algorithm registry |
 | `GET` | `/docs`, `/redoc`, `/openapi.json` | Public | Generated API schema |
+
+## Signing orders
+
+In production every order carries the user's ML-DSA-65 signature. The key pair is made on the user's device, and only its public half is sent.
+
+**What is signed** is a JSON object as UTF-8 text: keys in alphabetical order, no spaces, characters outside ASCII as they are.
+
+- **To enrol a key:** `fingerprint` (SHA-256 of the 1,952 public key bytes, in hex), `protocol` (`QS-KEY-ENROLL-V1`), `timestamp` (Unix seconds, at most 5 minutes old) and `user_id`.
+- **To place an order:** the fields in the example below. `asset`, `side`, `order_type` and `time_in_force` are in upper case. Numbers are text: the shortest decimal that gives the same 64-bit float, without an exponent or trailing zeros (`"225.5"`, `"100"`, `"0.0000001"`). A price that is not set is `null`.
+
+`expires_at` is at most 5 minutes after `timestamp`. To repeat a request whose answer was lost, send the same body with the same `Idempotency-Key`: a new signature is another order.
+
+```python
+import base64, hashlib, json, secrets, time, uuid
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+key = MLDSA65PrivateKey.generate()                  # keep key.private_bytes_raw() safe on this device
+public = key.public_key().public_bytes_raw()
+
+def sign(said: dict) -> str:
+    text = json.dumps(said, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return base64.b64encode(key.sign(text.encode())).decode()
+
+def enrolment(user_id: str, password: str, label: str) -> dict:
+    """The body of POST /api/security/signing-keys; its answer has the key's id."""
+    said = {"protocol": "QS-KEY-ENROLL-V1", "user_id": user_id, "timestamp": int(time.time()),
+            "fingerprint": hashlib.sha256(public).hexdigest()}
+    return {"public_key": base64.b64encode(public).decode(), "label": label, "password": password,
+            "timestamp": said["timestamp"], "signature": sign(said)}
+
+def market_order(user_id: str, key_id: str, asset: str, side: str, quantity: int) -> dict:
+    """The body of POST /api/trading/orders or /api/sdk/orders."""
+    now = int(time.time())
+    envelope = {"order_id": str(uuid.uuid4()), "timestamp": now, "expires_at": now + 120,
+                "nonce": secrets.token_urlsafe(24)}
+    said = {**envelope, "protocol": "QS-ORDER-V1", "user_id": user_id, "asset": asset.upper(), "side": side.upper(),
+            "quantity": str(quantity), "order_type": "MARKET", "limit_price": None, "stop_price": None,
+            "time_in_force": "DAY"}
+    return {**envelope, "asset": asset, "side": side, "quantity": quantity, "order_type": "market",
+            "time_in_force": "day", "key_id": key_id, "signature": sign(said)}
+```

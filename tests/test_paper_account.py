@@ -12,7 +12,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
-from backend.services import order_entry, order_security, paper_broker, paper_funding, portfolio_service, trading_service
+from backend.services import (order_entry, order_security, paper_broker, paper_funding, portfolio_service, redis_store,
+                              trading_service)
 
 
 @pytest.fixture
@@ -503,6 +504,44 @@ class TestLifecycle:
         # A second sweep is a no-op: the fill is a compare-and-set.
         assert paper_broker.process_open_orders(db) == []
 
+    @pytest.mark.parametrize("scope", ["global", "user", "asset"])
+    def test_a_kill_switch_holds_resting_orders_until_it_is_cleared(self, db, user, market, monkeypatch, scope):
+        monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
+        market.update(AAPL=150.0, MSFT=150.0)
+        held = order(db, user, order_type="limit", limit_price=100.0, quantity=10)["order_id"]
+        other = order(db, user, asset="MSFT", order_type="limit", limit_price=100.0, quantity=10)["order_id"]
+        switch = (scope, {"global": None, "user": user.id, "asset": "AAPL"}[scope])
+        order_security.set_kill_switch(*switch)
+        order_security.set_kill_switch("user", "somebody-else")
+        market.update(AAPL=90.0, MSFT=90.0)
+        filled = [t.id for t, _o in paper_broker.process_open_orders(db)]
+        assert filled == ([other] if scope == "asset" else [])
+        assert db.get(models.Trade, held).status == "ACCEPTED"
+        order_security.set_kill_switch(*switch, False)
+        assert held in [t.id for t, _o in paper_broker.process_open_orders(db)]
+
+    def test_an_order_held_by_a_kill_switch_can_be_cancelled(self, db, user, market, monkeypatch):
+        monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
+        market["AAPL"] = 150.0
+        placed = order(db, user, order_type="limit", limit_price=100.0, quantity=10)
+        order_security.set_kill_switch("global")
+        market["AAPL"] = 90.0
+        assert paper_broker.process_open_orders(db) == []
+        assert main.cancel_order(placed["order_id"], user, db)["status"] == "CANCELLED"
+        assert account(db, user)["reserved_cash"] == 0.0
+
+    def test_production_fills_nothing_while_the_switches_cannot_be_read(self, db, user, market, monkeypatch):
+        """What it filled before that is still reported, for the audit log."""
+        market["AAPL"] = 150.0
+        first, second = (order(db, user, order_type="limit", limit_price=100.0, quantity=1)["order_id"] for _ in "ab")
+        market["AAPL"] = 90.0
+        answers = iter([False, None])
+        monkeypatch.setattr(order_security, "ENVIRONMENT", "production")
+        monkeypatch.setattr(redis_store, "any_kill_switch_active", lambda *_a: None)
+        monkeypatch.setattr(redis_store, "run_sync", lambda _read: next(answers))
+        assert [t.id for t, _o in paper_broker.process_open_orders(db, object())] == [first]
+        assert db.get(models.Trade, second).status == "ACCEPTED"
+
     def test_sweeper_skips_assets_without_market_data(self, db, user, market):
         market["AAPL"] = 150.0
         placed = order(db, user, order_type="limit", limit_price=100.0, quantity=10)
@@ -579,6 +618,19 @@ class TestLifecycle:
             assert main.sweep_open_orders_once() == 0          # another sweeper holds the tick
             other_process.execute(select(func.pg_advisory_unlock(main._SWEEP_LOCK_KEY)))
             other_process.commit()
+        assert main.sweep_open_orders_once() == 1
+
+    def test_the_sweep_goes_by_the_switches_of_every_process(self, db, user, market, monkeypatch):
+        monkeypatch.setattr(main, "SessionLocal", lambda: db)
+        monkeypatch.setattr(db, "close", lambda: None)
+        market["AAPL"] = 150.0
+        order(db, user, order_type="limit", limit_price=100.0, quantity=10)
+        market["AAPL"] = 95.0
+        monkeypatch.setattr(main, "_redis_client", object())
+        monkeypatch.setattr(order_security, "kill_switch_set", lambda _s, client=None: client is main._redis_client)
+        assert main.sweep_open_orders_once() == 0
+        monkeypatch.setattr(main, "_redis_client", None)
+        monkeypatch.setattr(order_security, "kill_switch_set", lambda _s, client=None: client is not None)
         assert main.sweep_open_orders_once() == 1
 
     def test_an_order_whose_process_ended_is_rejected_and_its_cash_released(self, db, user, market, monkeypatch):

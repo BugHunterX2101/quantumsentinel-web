@@ -179,7 +179,7 @@ def test_the_refusals_are_the_backend_s(monkeypatch, make_engine):
     db.commit()
     order = schemas.OrderRequest(asset="AAPL", side="buy", quantity=1)
 
-    def answer(quote, key="refusal_12345"):
+    def answer(quote, key="refusal_12345"):  # gitleaks:allow - a made-up idempotency key
         monkeypatch.setattr(trading_service, "get_quote", quote)
         with pytest.raises(HTTPException) as refused:
             order_entry.submit(db, user.id, order, key)

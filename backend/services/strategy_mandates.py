@@ -186,8 +186,8 @@ def placed(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest)
         return None
     record = db.execute(select(models.OrderSecurityRecord).where(
         models.OrderSecurityRecord.trade_id == trade.id)).scalar_one_or_none()
-    if (trade.user_id != user_id or record is None or record.mandate_id is None
-            or record.request_hash != request_hash(intent, req)):
+    # A person's order never has this hash: it covers what the order is for.
+    if trade.user_id != user_id or record is None or record.request_hash != request_hash(intent, req):
         raise HTTPException(409, f"another order was placed for {req.asset} in the session of {intent.as_of}")
     return trade
 

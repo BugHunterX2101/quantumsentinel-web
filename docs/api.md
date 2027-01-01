@@ -200,7 +200,7 @@ All **User**.
 | `GET` | `/api/security/audit-log` | User | The caller's audit events, each ML-DSA-65 signature verified (`?limit=`, default 50) |
 | `GET` | `/api/security/audit-chain` | **Operator** | Verify the hash chain: links since the last check, or all with `?full=true` |
 | `GET` | `/api/security/compliance-report` | User | FIPS 203/204 evidence bundle for the caller; states it is not a certification |
-| `POST` | `/api/risk/kill-switch` | User / **Operator** | `user` scope is self-service for the caller's own trading; `global`, `asset` and other users need Operator. Audited |
+| `POST` | `/api/risk/kill-switch` | User / **Operator** | `user` scope is self-service for the caller's own trading; `global`, `asset` and other users need Operator. `asset` names its asset in `identifier`, `global` takes none. 422 for a switch that would stop nothing, 503 when it could not be saved. Audited |
 | `GET` | `/api/risk/kill-switch` | User | Active switches; non-operators see only those that affect them |
 | `GET` `POST` | `/api/integrations/api-keys` | User | List / create a key with `read` and/or `trade` scope. Creation returns the raw `api_key`, its `id` (the `X-QS-Key-ID`) and the `hmac_secret`, once; only a hash and an encrypted secret are stored |
 | `DELETE` | `/api/integrations/api-keys/{key_id}` | User | Revoke, audited |

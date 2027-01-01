@@ -4,6 +4,7 @@ state, server identity pin, WebSocket session controls, CORS/CSP, vendored JS.""
 import asyncio
 import hashlib
 import hmac as hmac_mod
+import threading
 import time
 from pathlib import Path
 
@@ -198,6 +199,104 @@ class _BrokenRedis:
     async def scan_iter(self, *_a):
         raise ConnectionError("redis down")
         yield  # pragma: no cover
+
+    async def set(self, *_a, **_k):
+        raise ConnectionError("redis down")
+
+    async def delete(self, *_a):
+        raise ConnectionError("redis down")
+
+
+class _Redis:
+    """The Redis two processes share, as far as kill switches use it."""
+
+    def __init__(self):
+        self.keys = set()
+
+    async def exists(self, key):
+        return int(key in self.keys)
+
+    async def set(self, key, _value):
+        self.keys.add(key)
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+
+@pytest.fixture
+def app_loop():
+    """An event loop in a thread of its own, as the app's is to a sync route."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+    redis_store.set_app_loop(loop)
+    yield loop
+    redis_store.set_app_loop(None)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join()
+    loop.close()
+
+
+class TestSharedKillSwitches:
+    ORDER = dict(user_id="u1", asset="AAPL", side="buy", quantity=1, price=10, held_quantity=0,
+                 account_equity=100_000, current_gross_exposure=0)
+    EACH = [("global", None), ("user", "u1"), ("asset", "AAPL")]
+
+    @pytest.fixture(autouse=True)
+    def own_process(self, monkeypatch, app_loop):
+        monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
+        monkeypatch.setattr(redis_store, "_mem_kill_switches", set())
+
+    @pytest.mark.parametrize("scope,identifier", EACH)
+    def test_one_set_here_and_cleared_in_another_process_is_cleared(self, scope, identifier):
+        shared = _Redis()
+        asyncio.run(order_security.set_kill_switch_async(shared, scope, identifier, True))
+        with pytest.raises(HTTPException) as exc:
+            order_security.assert_risk_gate(**self.ORDER, redis_client=shared)
+        assert exc.value.status_code == 423
+        shared.keys.clear()                     # what the other process did
+        order_security.assert_risk_gate(**self.ORDER, redis_client=shared)
+
+    @pytest.mark.parametrize("scope,identifier", EACH)
+    def test_one_set_in_another_process_stops_orders_here(self, scope, identifier):
+        shared = _Redis()
+        asyncio.run(redis_store.set_kill_switch(shared, scope, identifier, True))
+        assert not order_security._KILL_SWITCHES
+        with pytest.raises(HTTPException) as exc:
+            order_security.assert_risk_gate(**self.ORDER, redis_client=shared)
+        assert exc.value.status_code == 423
+
+    def test_another_users_and_assets_switches_stop_nothing_here(self):
+        shared = _Redis()
+        for scope, identifier in (("user", "u2"), ("asset", "MSFT")):
+            asyncio.run(redis_store.set_kill_switch(shared, scope, identifier, True))
+        order_security.assert_risk_gate(**self.ORDER, redis_client=shared)
+
+    def test_production_does_not_go_by_its_own_record(self, monkeypatch):
+        import backend.config as config
+        monkeypatch.setattr(config, "ENVIRONMENT", "production")
+        monkeypatch.setattr(order_security, "ENVIRONMENT", "production")
+        with pytest.raises(HTTPException) as exc:
+            order_security.assert_risk_gate(**self.ORDER, redis_client=_BrokenRedis())
+        assert exc.value.status_code == 503
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_one_redis_did_not_take_is_not_reported_as_done(self, monkeypatch, enabled):
+        """Clearing one used to answer success with the switch still set."""
+        import backend.config as config
+        monkeypatch.setattr(config, "ENVIRONMENT", "production")
+        order_security._KILL_SWITCHES.update({("global", None)} if not enabled else set())
+        before = set(order_security._KILL_SWITCHES)
+        with pytest.raises(redis_store.RiskStateUnavailable):
+            asyncio.run(order_security.set_kill_switch_async(_BrokenRedis(), "global", None, enabled))
+        assert order_security._KILL_SWITCHES == before
+
+    def test_development_without_its_redis_keeps_its_own_record(self):
+        broken = _BrokenRedis()
+        for enabled in (True, False):
+            asyncio.run(order_security.set_kill_switch_async(broken, "user", "u1", enabled))
+            assert order_security.kill_switch_set([("user", "u1")], broken) is enabled
+            assert order_security.kill_switch_set([("user", "u1")]) is enabled
 
 
 class TestFailClosed:

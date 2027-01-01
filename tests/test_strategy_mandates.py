@@ -22,10 +22,10 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, strategy_deployments,
-                              strategy_mandates, trading_service)
+from backend.services import (auth_service, fx_rates, order_entry, order_security, paper_broker, redis_store,
+                              strategy_deployments, strategy_mandates, trading_service)
 from currency_helpers import sheet
-from mandate_helpers import AS_OF, DAY, LIMITS, VERSION, VERSION_2, VERSION_3, Desk, desk, now  # noqa: F401
+from mandate_helpers import AS_OF, CAPITAL, DAY, LIMITS, SCALE, VERSION, VERSION_2, VERSION_3, Desk, desk, now  # noqa: F401
 
 def _statement(**changes):
     return order_security.canonical_json({**json.loads(strategy_mandates.statement(
@@ -136,8 +136,30 @@ def test_a_position_that_outgrew_the_limit_can_be_sold(desk, monkeypatch):
 
 
 def test_an_order_in_another_currency_is_refused(desk):
-    desk.grant(dataclasses.replace(LIMITS, currency="EUR"))
-    desk.refused(403, "the mandate is for orders in EUR, not in USD")
+    desk.grant(dataclasses.replace(LIMITS, price_unit="EUR"))
+    desk.refused(403, "the mandate is for prices in EUR, not in USD")
+
+
+def test_an_order_is_its_session_s_at_the_signed_scale(desk):
+    """Both ways, and rounded down to a billionth of a share."""
+    third = dataclasses.replace(LIMITS, scale=Decimal("0.0333333"))
+    desk.grant(third)
+    desk.intends(quantity=7 * float(SCALE))                         # the session recorded 7
+    assert strategy_mandates.scaled(7, third.scale) == Decimal("0.2333331")
+    desk.refused(403, "intends to buy 7 AAPL, 0.2333331 at the mandate's scale, not 0.233333101",
+                 quantity=0.233333101, intended=False)
+    assert desk.place(quantity=0.2333331, intended=False)["status"] == "ACCEPTED"
+    desk.fills()
+    desk.intends("AAPL", "sell", 6 * float(SCALE), TOMORROW)
+    desk.refused(403, "intends to sell 6 AAPL, 0.1999998 at the mandate's scale, not 0.1999999", side="sell",
+                 quantity=0.1999999, intent=TOMORROW, intended=False)
+    assert desk.place(side="sell", quantity=0.1999998, intent=TOMORROW, intended=False)["status"] == "ACCEPTED"
+
+
+def test_a_scaled_quantity_is_rounded_down_to_nothing():
+    assert strategy_mandates.scaled(1 / 3, Decimal("0.5")) == Decimal("0.166666666")
+    assert strategy_mandates.scaled(0.00001, Decimal("0.00001")) == 0
+    assert strategy_mandates.scaled(1000, Decimal("4.5")) == 4500    # a strategy validated with little
 
 
 @pytest.mark.parametrize("ends, text", [
@@ -190,6 +212,8 @@ def test_only_a_canary_deployment_of_the_user_s_with_a_mandate_places_orders(des
     ({"strategy_version_id": VERSION_2}, "something else"),
     ({"protocol": "QS-KEY-ENROLL-V1"}, "something else"),
     ({"max_sell_value": "1"}, "something else"),                    # a limit this release would not hold to
+    ({"scale": "NaN"}, "cannot be read"),
+    ({"scale": "all"}, "cannot be read"),
     ({"max_buy_value": "a lot"}, "cannot be read")])
 def test_what_the_user_signed_has_to_be_this_mandate(desk, changes, said):
     desk.record(_statement(**changes))
@@ -198,7 +222,7 @@ def test_what_the_user_signed_has_to_be_this_mandate(desk, changes, said):
 
 def test_the_limits_are_the_signed_ones_or_none(desk):
     """Whoever can write the table still cannot widen a mandate."""
-    desk.record(_statement(max_buy_value="1000000"), signature=desk.sign(_statement()))
+    desk.record(_statement(scale="1"), signature=desk.sign(_statement()))
     desk.refused(403, "not signed by an active signing key")
 
 
@@ -219,7 +243,7 @@ def test_neither_another_user_s_key_nor_the_server_s_signs_a_mandate(desk):
 
 
 def test_the_account_s_own_limits_still_hold(desk, monkeypatch):
-    desk.grant(strategy_mandates.Limits("USD", Decimal(1_000_000), 10))
+    desk.grant(dataclasses.replace(LIMITS, max_buy_value=Decimal(1_000_000), max_orders_per_session=10))
     desk.place("MSFT", quantity=1)                                  # the account is there
     desk.refused(400, "per-asset limit", quantity=500)
     desk.refused(400, "sell quantity exceeds", asset="NVDA", side="sell")
@@ -365,11 +389,11 @@ def test_only_what_the_session_recorded_is_placed(desk):
     desk.intends(quantity=10)
     desk.refused(403, "the session of 2026-12-31 intends no order for MSFT", asset="MSFT", intended=False)
     desk.refused(403, "the session of 2027-01-01 intends no order for AAPL", intent=TOMORROW, intended=False)
-    desk.refused(403, "intends to buy 10 AAPL, not to buy 10.001", quantity=10.001)
+    desk.refused(403, "intends to buy 40 AAPL, 10 at the mandate's scale, not 10.001", quantity=10.001)
     desk.place("MSFT")
     desk.fills()
     desk.intends("MSFT", "sell", 10, TOMORROW)
-    desk.refused(403, "intends to sell 10 MSFT, not to buy 10", asset="MSFT", intent=TOMORROW)
+    desk.refused(403, "intends to sell MSFT, not to buy it", asset="MSFT", intent=TOMORROW)
     assert desk.place(quantity=4)["status"] == "ACCEPTED"              # less of it may be
 
 
@@ -549,7 +573,7 @@ def test_the_same_order_twice_at_once_is_placed_once(desk, monkeypatch):
 
 def test_a_stop_while_exchange_rates_are_fetched_is_seen(desk, monkeypatch):
     """Taking the rates lets go of every lock, so the permission is asked again."""
-    desk.grant(strategy_mandates.Limits("EUR", Decimal(2000), 3))
+    desk.grant(dataclasses.replace(LIMITS, price_unit="EUR"))
     monkeypatch.setattr(trading_service, "get_quote", lambda _: (100.0, "EUR"))
     desk.unit = "EUR"
     monkeypatch.setattr(fx_rates, "current_sheet", sheet)
@@ -577,7 +601,15 @@ def test_a_stop_while_exchange_rates_are_fetched_is_seen(desk, monkeypatch):
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("changes, text", [
-    ({"currency": "XXX"}, "not a currency an account can hold"),
+    ({"price_unit": "XXX"}, "not a currency an account can hold"),
+    ({"scale": Decimal(0)}, "scale must be above zero"),
+    ({"scale": Decimal("NaN")}, "scale must be above zero"),
+    ({"scale": Decimal("Infinity")}, "scale must be above zero"),
+    ({"scale": Decimal("0.2500001")}, "scale is above 0.25, the most this account allows now"),
+    ({"home_currency": "EUR"}, "the account's home currency is USD, not EUR"),
+    ({"home_rate": Decimal("1.011")}, "one USD is worth 1 USD now, not 1.011"),
+    ({"home_rate": Decimal("0.989")}, "one USD is worth 1 USD now, not 0.989"),
+    ({"home_rate": Decimal("NaN")}, "one USD is worth 1 USD now, not NaN"),
     ({"max_buy_value": Decimal(0)}, "max_buy_value must be above zero"),
     ({"max_buy_value": Decimal("NaN")}, "max_buy_value must be above zero"),
     ({"max_buy_value": Decimal("Infinity")}, "max_buy_value must be above zero"),
@@ -616,6 +648,51 @@ def test_a_mandate_is_for_one_running_canary_deployment(desk):
         db.commit()
     with pytest.raises(strategy_mandates.MandateRefused, match="only a canary deployment that runs"):
         desk.grant(deployment_id="dep2")
+
+
+@pytest.mark.parametrize("changes", [{"version_id": VERSION_2}, {"price_unit": "USX"}, {"capital": 1000.0}])
+def test_an_allowance_is_for_one_version_unit_and_capital(desk, changes):
+    allowed = strategy_mandates.Allowance(VERSION, "USD", CAPITAL, "USD", Decimal(1), Decimal(100_000), SCALE)
+    with pytest.raises(ValueError, match="measured for something else"):
+        desk.grant(allowed=dataclasses.replace(allowed, **changes))
+    desk.grant(allowed=allowed)
+
+
+@pytest.mark.parametrize("unit, capital, leverage, home, worth, most", [
+    # The account opened with 100,000 dollars. Expected by hand: 4,500 / leverage dollars of the strategy's capital.
+    ("USD", 100_000.0, 1.0, "USD", "1", "0.045"),
+    ("USD", 100_000.0, 2.0, "USD", "1", "0.0225"),
+    ("USD", 100_000.0, 0.5, "USD", "1", "0.09"),
+    ("USD", 1_000.0, 1.0, "USD", "1", "4.5"),
+    ("JPY", 10_000_000.0, 1.0, "USD", "0.00625", "0.072"),          # 62,500 dollars of yen
+    ("GBp", 100_000.0, 1.0, "USD", "1.25", "3.6"),                  # 1,250 dollars: pence, not pounds
+    ("USD", 100_000.0, 1.0, "JPY", "160", "0.045"),
+    ("GBp", 100_000.0, 2.0, "JPY", "200", "1.8")])
+def test_a_strategy_gets_at_most_its_share_of_the_account(desk, monkeypatch, unit, capital, leverage, home, worth, most):
+    monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(JPY="160", GBP="0.8"))
+    monkeypatch.setattr(strategy_mandates.strategy_registry, "spec_of",
+                        lambda _: SimpleNamespace(leverage_limit_bps=int(leverage * 10_000)))
+    with desk.make() as db:
+        paper_broker.change_terms(db, "u", {"home_currency": home})
+        db.commit()
+        found = strategy_mandates.allowance(db, "u", VERSION, unit, capital)
+    assert (found.version_id, found.price_unit, found.capital, found.home_currency) == (VERSION, unit, capital, home)
+    assert (found.home_rate, found.most) == (Decimal(worth), pytest.approx(Decimal(most)))
+    assert found.proposed == pytest.approx(found.most * Decimal("0.99"), rel=Decimal("0.00001"))
+    assert found.proposed <= found.most * Decimal("0.99") and len(found.proposed.as_tuple().digits) <= 6
+
+
+def test_what_the_account_holds_counts_and_an_unusable_rate_refuses(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates.strategy_registry, "spec_of", lambda _: SimpleNamespace(leverage_limit_bps=10_000))
+    with desk.make() as db:
+        order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=40))
+    monkeypatch.setattr(trading_service, "get_last_price", lambda _: 350.0)        # 10,000 dollars up
+    with desk.make() as db:
+        assert strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL).equity == 110_000
+        for unit, why in (("XAU", "not a currency the paper account holds"), ("EUR", "no usable exchange rate for EUR")):
+            monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(EUR=None))
+            with pytest.raises(strategy_mandates.MandateRefused, match=why):
+                strategy_mandates.allowance(db, "u", VERSION, unit, CAPITAL)
 
 
 # --------------------------------------------------------------------------

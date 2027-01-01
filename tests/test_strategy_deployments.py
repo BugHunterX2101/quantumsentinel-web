@@ -238,10 +238,8 @@ def test_only_the_owner_starts_or_stops(client, db, market, monkeypatch):
 
 @pytest.mark.parametrize("changes, expected", [
     ({"risk_limits.max_position_bps": 500}, []),
-    ({"risk_limits.max_position_bps": 501}, ["position_over_5pct"]),
-    ({"allow_short": True, "risk_limits.max_position_bps": 500}, ["shorting"]),
-    ({"leverage_limit_bps": 10_001, "risk_limits.max_position_bps": 500}, ["gross_over_1x"]),
-    ({"allow_short": True, "leverage_limit_bps": 20_000}, ["gross_over_1x", "position_over_5pct", "shorting"]),
+    ({"risk_limits.max_position_bps": 2_500, "leverage_limit_bps": 20_000}, []),   # its orders are scaled to the account
+    ({"allow_short": True}, ["shorting"]),
 ])
 def test_canary_reasons_come_from_the_spec_and_the_data_path(client, db, market, monkeypatch, changes, expected):
     _, _, approval = approved(client, db, monkeypatch)

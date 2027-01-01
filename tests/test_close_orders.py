@@ -2,6 +2,7 @@
 """Orders that fill at a later close (services/close_orders.py, migration
 0038): what deployments place. What a mandate allows is in
 test_strategy_mandates.py."""
+import dataclasses
 import datetime as dt
 import threading
 from decimal import Decimal
@@ -16,7 +17,7 @@ from backend import main, models, schemas
 from backend.services import (close_orders, dataset_providers, fx_rates, market_data, order_entry, order_security,
                               paper_broker, strategy_mandates, trading_service)
 from currency_helpers import sheet
-from mandate_helpers import AS_OF, VERSION_2, Desk, desk  # noqa: F401
+from mandate_helpers import AS_OF, LIMITS, VERSION_2, Desk, desk  # noqa: F401
 
 READ, SCHEDULE = close_orders._read, close_orders._schedule        # the real ones: ``desk`` replaces them
 NEXT = AS_OF + dt.timedelta(days=1)
@@ -121,7 +122,7 @@ def test_an_order_is_placed_while_its_market_is_closed(desk, monkeypatch):
 
 
 def test_an_order_is_held_to_the_account_s_limits_at_the_top_of_the_collar(desk):
-    desk.grant(strategy_mandates.Limits("USD", Decimal(1_000_000), 10))
+    desk.grant(dataclasses.replace(LIMITS, max_buy_value=Decimal(1_000_000), max_orders_per_session=10))
     desk.refused(400, "per-asset limit", quantity=46)               # 4,600 now, 5,060 at the most
     assert desk.place(quantity=45)["status"] == "ACCEPTED"
 
@@ -268,7 +269,7 @@ def test_an_order_waits_for_an_exchange_rate(desk, monkeypatch):
     desk.unit = "EUR"
     monkeypatch.setattr(trading_service, "get_quote", lambda _: trading_service.Quote(100.0, "EUR"))
     monkeypatch.setattr(fx_rates, "current_sheet", sheet)
-    desk.grant(strategy_mandates.Limits("EUR", Decimal(2200), 3))
+    desk.grant(dataclasses.replace(LIMITS, price_unit="EUR"))
     desk.place("SAP.DE")
     with monkeypatch.context() as patch:
         patch.setattr(fx_rates, "current_sheet", lambda: sheet(EUR=None))

@@ -24,8 +24,22 @@ until that transaction ends:
 * a sale is of shares the deployment bought itself, not of the user's others.
 
 Its session also intended it (``intended``): the recorded order
-(models.ShadowOrder) is for this side and at least this quantity. Those rows
-never change, so this is asked before the transaction.
+(models.ShadowOrder) is for this side, and ``scaled`` by the mandate's factor
+it is at least this quantity. Those rows never change, so they are read before
+the transaction, and compared once the mandate is verified.
+
+The factor is what makes a strategy fit its user's account. A session sizes
+its orders for the capital the version was validated with, and every one is
+placed at the same ``scale``, so the strategy's weights stay as validated. At
+the start the strategy gets at most MAX_SHARE of the account, divided by the
+leverage its spec allows: all of it in one asset is then still under the
+account's 5% cap at the top of the price collar, and the account's own cash
+pays for all of it. ``allowance`` measures the account for that, and ``grant``
+holds the signed scale to it. Nothing moves the scale afterwards.
+
+A strategy adds its prices up as they are, so its capital is counted in what
+they are: 100,000 in a strategy on pence is 1,000 pounds. The mandate names
+that unit, and the exchange rate the capital was converted at.
 
 The signed limits are on what adds risk. ``max_buy_value`` is not asked of a
 sale: a position that grew past it could never be closed.
@@ -58,7 +72,7 @@ import datetime as dt
 import hashlib
 import json
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, func, or_, select
@@ -66,7 +80,8 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..crypto import pqc
-from . import fx_rates, order_security, paper_broker, security_service, signing_keys, strategy_deployments
+from . import (fx_rates, fx_sheets, order_security, paper_broker, portfolio_service, security_service, signing_keys,
+               strategy_deployments, strategy_registry)
 
 PROTOCOL = "QS-MANDATE-V1"
 ORDER_PROTOCOL = "QS-RUNTIME-ORDER-V1"
@@ -75,9 +90,15 @@ CANARY = "canary"
 MAX_DAYS = 90
 MAX_ORDERS_PER_SESSION = 1000
 MAX_ORDERS_PER_MINUTE = 30
+MAX_SHARE = Decimal("0.045")            # of the account's equity, at a leverage of one
+# What ``allowance`` proposes is this much below the most, so that prices may
+# move a little before the user has signed it.
+HEADROOM = Decimal("0.99")
+MAX_RATE_MOVE = Decimal("0.01")         # between the signed exchange rate and the one of now
+_SHARES = Decimal(1).scaleb(-9)         # the finest part of a share a scaled order has
 HALTED = "a kill switch covers this deployment's orders"
-FIELDS = frozenset({"protocol", "user_id", "deployment_id", "strategy_version_id", "currency", "max_buy_value",
-                    "max_orders_per_session", "timestamp", "expires_at"})
+FIELDS = frozenset({"protocol", "user_id", "deployment_id", "strategy_version_id", "price_unit", "max_buy_value",
+                    "max_orders_per_session", "scale", "home_currency", "home_rate", "timestamp", "expires_at"})
 
 
 class MandateRefused(ValueError):
@@ -86,9 +107,34 @@ class MandateRefused(ValueError):
 
 @dataclass(frozen=True)
 class Limits:
-    currency: str                   # the only one its orders may be in
-    max_buy_value: Decimal          # of one order, in that currency
+    price_unit: str                 # what its prices and its capital are counted in (fx_rates.UNITS), and its orders
+    max_buy_value: Decimal          # of one order, in that unit's currency
     max_orders_per_session: int
+    scale: Decimal                  # of each quantity its sessions intend
+    home_currency: str              # the account's, at the start
+    home_rate: Decimal              # what one of the unit's currency was worth in it
+
+    @property
+    def currency(self) -> str:
+        return fx_rates.unit(self.price_unit).currency
+
+
+@dataclass(frozen=True)
+class Allowance:
+    """How large a strategy may be in its user's account, measured now."""
+    version_id: str
+    price_unit: str
+    capital: float                  # it was validated with, in that unit
+    home_currency: str
+    home_rate: Decimal              # what one of the strategy's currency is worth in it
+    equity: Decimal                 # of the account, in its home currency
+    most: Decimal                   # the largest scale
+
+    @property
+    def proposed(self) -> Decimal:
+        """A scale to sign: HEADROOM below the most, in six digits."""
+        wanted = self.most * HEADROOM
+        return wanted.quantize(Decimal(1).scaleb(wanted.adjusted() - 5), ROUND_DOWN)
 
 
 @dataclass(frozen=True)
@@ -112,9 +158,37 @@ def statement(user_id: str, deployment_id: str, version_id: str, limits: Limits,
     """What the user signs."""
     return order_security.canonical_json({
         "protocol": PROTOCOL, "user_id": user_id, "deployment_id": deployment_id, "strategy_version_id": version_id,
-        "currency": limits.currency, "max_buy_value": order_security._decimal(limits.max_buy_value),
-        "max_orders_per_session": limits.max_orders_per_session, "timestamp": timestamp, "expires_at": expires_at,
+        "price_unit": limits.price_unit, "max_buy_value": order_security._decimal(limits.max_buy_value),
+        "max_orders_per_session": limits.max_orders_per_session, "scale": order_security._decimal(limits.scale),
+        "home_currency": limits.home_currency, "home_rate": order_security._decimal(limits.home_rate),
+        "timestamp": timestamp, "expires_at": expires_at,
     })
+
+
+def allowance(db: Session, user_id: str, version_id: str, price_unit: str, capital: float) -> Allowance:
+    """How large the version, priced in ``price_unit`` and validated with
+    ``capital`` of it, may be in the user's account. It reads prices and may
+    take a sheet of exchange rates, which ends the transaction: ask before
+    the one that grants. Raises MandateRefused."""
+    leverage = Decimal(strategy_registry.spec_of(db.get(models.StrategyVersion, version_id)).leverage_limit_bps) / 10_000
+    try:
+        unit = fx_rates.unit(price_unit)
+        rates = fx_sheets.home_rates(db, user_id)
+        worth = rates.checked(unit.currency)
+        positions = portfolio_service.get_positions_with_pnl(db, user_id, rates)
+        equity = Decimal(str(paper_broker.account_snapshot(db, user_id, positions, rates)["equity"]))
+    except (fx_rates.UnsupportedCurrency, fx_rates.RateUnavailable) as exc:
+        raise MandateRefused(str(exc)) from exc
+    if equity <= 0:
+        raise MandateRefused("the account is worth nothing")
+    most = equity * MAX_SHARE / (leverage * unit.to_major(Decimal(str(capital))) * worth)
+    return Allowance(version_id, price_unit, capital, rates.home, worth, equity, most)
+
+
+def scaled(quantity: float, scale: Decimal) -> Decimal:
+    """``quantity`` shares of a session's order at ``scale``, rounded down.
+    Nothing is left of an order too small for it: it is not placed."""
+    return (Decimal(str(quantity)) * scale).quantize(_SHARES, ROUND_DOWN)
 
 
 def _now() -> int:
@@ -135,12 +209,26 @@ def _signed(db: Session, user_id: str, key_id: str, text: str, signature: str) -
         return False
 
 
-def grant(db: Session, deployment: models.StrategyDeployment, limits: Limits, timestamp: int, expires_at: int,
-          key_id: str, signature: str) -> models.StrategyMandate:
+def grant(db: Session, deployment: models.StrategyDeployment, limits: Limits, allowed: Allowance, timestamp: int,
+          expires_at: int, key_id: str, signature: str) -> models.StrategyMandate:
     """Record the mandate ``deployment``'s user signed for it, in the caller's
-    transaction: the one that started it. Raises MandateRefused."""
-    if limits.currency not in fx_rates.CURRENCIES:
-        raise MandateRefused(f"{limits.currency} is not a currency an account can hold")
+    transaction: the one that started it. ``allowed`` is what ``allowance``
+    found just before. Raises MandateRefused."""
+    if (allowed.version_id, allowed.price_unit, allowed.capital) != (
+            deployment.strategy_version_id, limits.price_unit, deployment.initial_capital):
+        raise ValueError("the allowance was measured for something else")
+    if limits.price_unit not in fx_rates.UNITS:
+        raise MandateRefused(f"{limits.price_unit} is not a currency an account can hold")
+    if not limits.scale.is_finite() or limits.scale <= 0:
+        raise MandateRefused("scale must be above zero")
+    if limits.scale > allowed.most:
+        raise MandateRefused(f"scale is above {allowed.most:.6g}, the most this account allows now")
+    if limits.home_currency != allowed.home_currency:
+        raise MandateRefused(f"the account's home currency is {allowed.home_currency}, not {limits.home_currency}")
+    if not (limits.home_rate.is_finite()
+            and abs(limits.home_rate - allowed.home_rate) <= MAX_RATE_MOVE * allowed.home_rate):
+        raise MandateRefused(f"one {limits.currency} is worth {allowed.home_rate:.6g} {allowed.home_currency} now, "
+                             f"not {limits.home_rate:.6g}")
     if not limits.max_buy_value.is_finite() or limits.max_buy_value <= 0:
         raise MandateRefused("max_buy_value must be above zero")
     if not 1 <= limits.max_orders_per_session <= MAX_ORDERS_PER_SESSION:
@@ -177,7 +265,10 @@ def _signed_limits(db: Session, mandate: models.StrategyMandate) -> tuple[Limits
             or said["strategy_version_id"] != mandate.strategy_version_id):
         raise HTTPException(403, "the mandate is for something else")
     try:
-        limits = Limits(said["currency"], Decimal(said["max_buy_value"]), int(said["max_orders_per_session"]))
+        limits = Limits(said["price_unit"], Decimal(said["max_buy_value"]), int(said["max_orders_per_session"]),
+                        Decimal(said["scale"]), said["home_currency"], Decimal(said["home_rate"]))
+        if not limits.scale.is_finite():
+            raise ValueError("scale")
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise HTTPException(403, "the mandate's limits cannot be read") from exc
     return limits, said["expires_at"]
@@ -211,9 +302,10 @@ def placed(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest)
     return trade
 
 
-def intended(db: Session, intent: Intent, req: schemas.OrderRequest) -> tuple[float, list[str]]:
-    """The close the order was sized at and the markets of ``intent``'s
-    session. Refuses an order that is not the one the session recorded."""
+def intended(db: Session, intent: Intent, req: schemas.OrderRequest) -> tuple[float, float, list[str]]:
+    """The quantity ``intent``'s session recorded for ``req``'s symbol, before
+    any scaling, the close it was sized at and the session's markets. Refuses
+    an order the session did not record, or recorded for the other side."""
     orders, sessions = models.ShadowOrder, models.ShadowSession
     found = db.execute(select(orders.quantity, orders.reference_close, sessions.markets).join(
         sessions, and_(sessions.deployment_id == orders.deployment_id, sessions.as_of == orders.as_of)).where(
@@ -223,10 +315,9 @@ def intended(db: Session, intent: Intent, req: schemas.OrderRequest) -> tuple[fl
         raise HTTPException(403, f"the session of {intent.as_of} intends no order for {req.asset}")
     quantity, reference, markets = found
     side = "buy" if quantity > 0 else "sell"
-    if side != req.side or req.quantity > abs(quantity) * (1 + 1e-9):
-        raise HTTPException(403, f"the session of {intent.as_of} intends to {side} {abs(quantity):.10g} {req.asset}, "
-                                 f"not to {req.side} {req.quantity:.10g}")
-    return reference, list(markets)
+    if side != req.side:
+        raise HTTPException(403, f"the session of {intent.as_of} intends to {side} {req.asset}, not to {req.side} it")
+    return abs(quantity), reference, list(markets)
 
 
 def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
@@ -241,11 +332,12 @@ def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
             and_(trades.side == "sell", trades.status.in_(paper_broker.OPEN_STATUSES))))).scalar_one()
 
 
-def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, cost: int, currency: str,
-           due_at: dt.datetime, redis_client) -> models.StrategyMandate:
+def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, recorded: float, cost: int,
+           price_unit: str | None, due_at: dt.datetime, redis_client) -> models.StrategyMandate:
     """The mandate ``req`` may be placed under now, for the close at
-    ``due_at`` and worth at most ``cost`` millionths of ``currency``. It holds
-    until this transaction ends; the caller stores the order in it.
+    ``due_at``. Its session ``recorded`` that quantity (``intended``), and it
+    is worth at most ``cost`` millionths of ``price_unit``'s currency. It
+    holds until this transaction ends; the caller stores the order in it.
     ``redis_client`` is the app's own, None without Redis. Raises
     HTTPException or AlreadyPlaced."""
     deployment = db.get(models.StrategyDeployment, intent.deployment_id)
@@ -270,11 +362,15 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
         raise HTTPException(403, f"the close this order is for has passed ({due_at.isoformat()})")
     if due_at.timestamp() > expires_at:
         raise HTTPException(403, f"the mandate ends before the close this order is for ({due_at.isoformat()})")
-    if currency != limits.currency:
-        raise HTTPException(403, f"the mandate is for orders in {limits.currency}, not in {currency}")
+    if price_unit != limits.price_unit:
+        raise HTTPException(403, f"the mandate is for prices in {limits.price_unit}, not in {price_unit}")
+    most = scaled(recorded, limits.scale)
+    if Decimal(str(req.quantity)) > most:
+        raise HTTPException(403, f"the session of {intent.as_of} intends to {req.side} {recorded:.10g} {req.asset}, "
+                                 f"{most.normalize():f} at the mandate's scale, not {req.quantity:.10g}")
     if req.side == "buy" and cost > limits.max_buy_value * 1_000_000:
-        raise HTTPException(403, f"the order is worth {paper_broker.money(cost, currency)}, above the "
-                                 f"{limits.max_buy_value} {currency} the mandate allows")
+        raise HTTPException(403, f"the order is worth {paper_broker.money(cost, limits.currency)}, above the "
+                                 f"{limits.max_buy_value} {limits.currency} the mandate allows")
     sent = db.execute(select(func.count()).select_from(models.OrderSecurityRecord).where(
         models.OrderSecurityRecord.mandate_id == mandate.id,
         models.OrderSecurityRecord.mandate_as_of == intent.as_of)).scalar_one()

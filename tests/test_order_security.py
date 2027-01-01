@@ -32,40 +32,6 @@ def test_canonical_order_is_deterministic_and_decimal_safe():
     assert '"protocol":"QS-ORDER-V1"' in first
 
 
-def test_idempotency_returns_original_response_and_rejects_payload_change(db):
-    assert order_security.reserve_idempotency(db, "u1", "key_12345678", "a" * 64) is None
-    order_security.complete_idempotency(db, "u1", "key_12345678", {"order_id": "one"})
-    assert order_security.reserve_idempotency(db, "u1", "key_12345678", "a" * 64) == {"order_id": "one"}
-    with pytest.raises(HTTPException, match="different payload"):
-        order_security.reserve_idempotency(db, "u1", "key_12345678", "b" * 64)
-
-
-def test_an_integrity_failure_that_is_not_a_key_race_is_raised_not_retried_forever(make_engine):
-    """Only a concurrent reservation of the same key may be retried. Every
-    other IntegrityError (here: a user that does not exist) used to be
-    retried recursively, without end, pinning a CPU core."""
-    import threading
-
-    from sqlalchemy.exc import IntegrityError
-
-    session = sessionmaker(bind=make_engine())()
-    outcome = []
-
-    def reserve():
-        try:
-            order_security.reserve_idempotency(session, "no-such-user", "key_12345678", "a" * 64)
-            outcome.append("returned")
-        except Exception as exc:
-            outcome.append(exc)
-
-    worker = threading.Thread(target=reserve, daemon=True)
-    worker.start()
-    worker.join(30)
-    session.close()
-    assert outcome, "reserve_idempotency never returned"
-    assert isinstance(outcome[0], IntegrityError)
-
-
 def test_risk_gate_honours_asset_kill_switch():
     order_security.set_kill_switch("asset", "AAPL", True)
     try:

@@ -222,6 +222,28 @@ def test_an_attempt_is_spent_once_per_holdout(db, market, monkeypatch):
         holdout_evaluation.queue(db, validation, "1y", CAPITAL)
 
 
+def test_a_verdict_of_another_engine_version_is_refused_before_the_attempt_is_spent(db, market, monkeypatch):
+    """Its grade could not be deployed, and if the engine now computes other
+    returns the run would fail after the attempt is spent."""
+    from backend.services import event_simulator
+
+    user, _, _, validation = candidate(db, monkeypatch)
+    with monkeypatch.context() as released:
+        released.setattr(event_simulator, "ENGINE_VERSION", "qs-event-engine-next")
+        with pytest.raises(holdout_evaluation.HoldoutEvaluationError, match="validated on the engine"):
+            holdout_evaluation.queue(db, validation, "1y", CAPITAL)
+        # Queued before the release, or around the check: the evaluator refuses it.
+        job = research_jobs.enqueue(db, user.id, "final_evaluation",
+                                    {"validation": validation, "period": "1y", "initial_capital": CAPITAL})
+        done = run(db, job.id)
+        assert (done["status"], done["error"]["status_code"]) == ("failed", 422), done
+        assert "qs-event-engine-next" in done["error"]["detail"]
+        assert rows(db, models.HoldoutAttempt) == []
+    # Nothing was spent: on its own engine the version still gets its grade.
+    assert grade_it(db, validation)["status"] == "succeeded"
+    assert len(rows(db, models.HoldoutAttempt)) == 1
+
+
 def test_only_a_passing_verdict_with_the_evaluations_period_and_capital_is_queued(db, market, monkeypatch):
     user, _, view, failing = candidate(db, monkeypatch, passing=False)
     with pytest.raises(holdout_evaluation.HoldoutEvaluationError, match="did not pass"):

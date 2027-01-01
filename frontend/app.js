@@ -240,6 +240,17 @@ function priceText(value, unit) {
     ? `${price.toLocaleString('en-US', digits)} ${unit}`
     : price.toLocaleString('en-US', { style: 'currency', currency: unit || 'USD', ...digits });
 }
+// Money of the paper account. A gain gets its sign, and what rounds to nothing gets none.
+const moneyText = (value, currency, opts = {}) =>
+  Number(value).toLocaleString('en-US', { style: 'currency', currency, ...opts });
+const gainText = (value, currency) => moneyText(value, currency, { signDisplay: 'exceptZero' });
+const quantityText = (value) => Number(value).toLocaleString('en-US', { maximumFractionDigits: 8 });
+const rateText = (value) => Number(value).toLocaleString('en-US', { maximumSignificantDigits: 6 });
+const percentText = (fraction) => `${Number((Number(fraction) * 100).toFixed(4))}%`;
+
+const newIdempotencyKey = () => (window.crypto?.randomUUID
+  ? crypto.randomUUID()
+  : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
 /**
  * safeSetHTML — Full DOM API rewrite helper.
@@ -1994,6 +2005,86 @@ document.getElementById('order-type').addEventListener('change', (e) => {
   document.getElementById('stop-price-wrap').classList.toggle('hidden', !['stop', 'stop_limit'].includes(type));
 });
 
+/** The order the form describes, or null with the reason in ``errEl``. */
+function readOrderForm(errEl) {
+  const orderType = document.getElementById('order-type').value;
+  const body = {
+    asset: document.getElementById('order-asset').value,
+    side: document.getElementById('order-side').value,
+    quantity: parseFloat(document.getElementById('order-qty').value) || 0,
+    order_type: orderType,
+    time_in_force: document.getElementById('order-tif').value,
+    limit_price: ['limit', 'stop_limit'].includes(orderType)
+      ? parseFloat(document.getElementById('order-limit-price').value) : null,
+    stop_price: ['stop', 'stop_limit'].includes(orderType)
+      ? parseFloat(document.getElementById('order-stop-price').value) : null,
+  };
+  // F1: validate numeric inputs before sending to server
+  if (!body.asset) { errEl.textContent = 'Asset is required.'; return null; }
+  if (!isFinite(body.quantity) || body.quantity <= 0) {
+    errEl.textContent = 'Please enter a valid positive quantity.'; return null;
+  }
+  if (['limit','stop_limit'].includes(body.order_type) && (!isFinite(body.limit_price) || body.limit_price <= 0)) {
+    errEl.textContent = 'Please enter a valid limit price > 0.'; return null;
+  }
+  if (['stop','stop_limit'].includes(body.order_type) && (!isFinite(body.stop_price) || body.stop_price <= 0)) {
+    errEl.textContent = 'Please enter a valid stop price > 0.'; return null;
+  }
+  return body;
+}
+
+// ── What an order would cost, before it is sent (R7-B2-7) ───────
+let _previewAsk = 0;  // an answer to anything but the last question is not shown
+
+function clearOrderPreview() {
+  _previewAsk += 1;
+  const panel = document.getElementById('order-check');
+  panel.classList.add('hidden');
+  setChildren(panel, []);
+}
+
+function orderPreviewLines(p) {
+  const line = (label, value, detail) => makeEl('div', { cls: 'order-check-line', children: [
+    makeEl('dt', { text: label }),
+    makeEl('dd', { children: [makeEl('div', { text: value }), detail ? makeEl('small', { text: detail }) : null] })] });
+  const own = p.order_type === 'market' ? 'last price' : 'the order\u2019s own price';
+  const amount = moneyText(p.amount, p.currency)
+    + (p.home_currency === p.currency ? '' : ` (${moneyText(p.home_amount, p.home_currency)})`);
+  const moves = p.cash.map((c) => moneyText(Math.abs(c.amount), c.currency)).join(' and ');
+  return [
+    line(p.side === 'buy' ? 'Buy' : 'Sell', `${quantityText(p.quantity)} ${p.asset} at ${priceText(p.price, p.price_unit)}`, own),
+    line('Amount', amount),
+    ...p.conversions.map((c) => line('Converts',
+      `${moneyText(c.amount, c.from_currency)} into ${moneyText(c.received, c.to_currency)}`,
+      `1 ${c.from_currency} = ${rateText(c.rate)} ${c.to_currency}, quoted ${deploymentTime(c.rate_at)}, less a spread of ${percentText(p.fx_spread)}`)),
+    line(p.side === 'buy' ? 'Takes' : 'Brings in', moves),
+    p.market_open ? null : line('Market', 'Closed now', 'The order would wait until it opens.'),
+    p.note ? line('Note', p.note) : null,
+  ];
+}
+
+document.getElementById('order-preview-btn').addEventListener('click', async (e) => {
+  const errEl = document.getElementById('order-error');
+  errEl.textContent = '';
+  clearOrderPreview();
+  const body = readOrderForm(errEl);
+  if (!body) return;
+  const ask = _previewAsk;
+  const btn = e.currentTarget;
+  const panel = document.getElementById('order-check');
+  setButtonLoading(btn, true, 'Checking\u2026');
+  try {
+    const p = await api('/api/trading/orders/preview', { method: 'POST', body: JSON.stringify(body) }, { silent: true });
+    if (ask !== _previewAsk) return;
+    setChildren(panel, [makeEl('dl', { children: orderPreviewLines(p) })]);
+    panel.classList.remove('hidden');
+  } catch (err) {
+    if (ask === _previewAsk) errEl.textContent = err.message;
+  } finally { setButtonLoading(btn, false); }
+});
+// What the preview said is about another order once the form changes.
+['input', 'change'].forEach((kind) => document.getElementById('order-form').addEventListener(kind, clearOrderPreview));
+
 // Closes a proven gap: two structurally-identical concurrent order POSTs
 // (rapid double-click, a network-level retry, or a raw script bypassing the
 // DOM entirely) previously both executed as separate real trades — the
@@ -2009,40 +2100,17 @@ document.getElementById('order-form').addEventListener('submit', async (e) => {
   const errEl = document.getElementById('order-error');
   const btn = document.getElementById('order-submit-btn');
   errEl.textContent = '';
-  const orderType = document.getElementById('order-type').value;
-  const body = {
-    asset: document.getElementById('order-asset').value,
-    side: document.getElementById('order-side').value,
-    quantity: parseFloat(document.getElementById('order-qty').value) || 0,
-    order_type: orderType,
-    time_in_force: document.getElementById('order-tif').value,
-    limit_price: ['limit', 'stop_limit'].includes(orderType)
-      ? parseFloat(document.getElementById('order-limit-price').value) : null,
-    stop_price: ['stop', 'stop_limit'].includes(orderType)
-      ? parseFloat(document.getElementById('order-stop-price').value) : null,
-  };
-  // F1: validate numeric inputs before sending to server
-  if (!body.asset) { errEl.textContent = 'Asset is required.'; return; }
-  if (!isFinite(body.quantity) || body.quantity <= 0) {
-    errEl.textContent = 'Please enter a valid positive quantity.'; return;
-  }
-  if (['limit','stop_limit'].includes(body.order_type) && (!isFinite(body.limit_price) || body.limit_price <= 0)) {
-    errEl.textContent = 'Please enter a valid limit price > 0.'; return;
-  }
-  if (['stop','stop_limit'].includes(body.order_type) && (!isFinite(body.stop_price) || body.stop_price <= 0)) {
-    errEl.textContent = 'Please enter a valid stop price > 0.'; return;
-  }
+  const body = readOrderForm(errEl);
+  if (!body) return;
   _orderSubmitInFlight = true;
   setButtonLoading(btn, true, 'Signing with ML-DSA-65…');
   try {
-    const idempotencyKey = window.crypto?.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const order = await api('/api/trading/orders', {
       method: 'POST',
-      headers: { 'Idempotency-Key': idempotencyKey },
+      headers: { 'Idempotency-Key': newIdempotencyKey() },
       body: JSON.stringify(body),
     }, { silent: true });
+    clearOrderPreview();
     await refreshOrders();
     toast(
       order.status === 'FILLED' ? 'Order filled' : 'Order submitted',
@@ -2158,7 +2226,7 @@ async function loadPortfolio(isPoll) {
   `;
   // The server counts them all in the account's home currency.
   const home = account?.currency || positions[0]?.home_currency || 'USD';
-  const homeText = (v, opts = {}, currency = home) => Number(v).toLocaleString('en-US', { style: 'currency', currency, ...opts });
+  const homeText = (v, opts = {}, currency = home) => moneyText(v, currency, opts);
   if (account) {
     document.getElementById('m-cash').textContent = homeText(account.cash);
     const bp = document.getElementById('m-buying-power');
@@ -2220,7 +2288,212 @@ async function loadPortfolio(isPoll) {
   }).join('') || '<div class="empty-state">No open positions.</div>';
 
   animateEquityCurve(metrics.equity_curve || []);
+  if (account) showPaperAccount(account);
+  loadProfitParts(isPoll);
+  loadStatement({ isPoll });
 }
+
+// ── Paper account in its currencies (R7-B2-7) ───────────────────
+// What an account can hold and count in, as fx_rates.CURRENCIES has it.
+const PAPER_CURRENCIES = [
+  'USD', 'EUR', 'GBP', 'JPY', 'HKD', 'INR', 'AUD', 'CAD', 'CHF', 'CNY', 'SEK', 'NOK', 'DKK',
+  'PLN', 'SGD', 'KRW', 'NZD', 'ZAR', 'MXN', 'ILS', 'THB', 'TRY', 'HUF', 'CZK', 'PHP', 'MYR',
+];
+const CURRENCY_NAMES = new Intl.DisplayNames(['en'], { type: 'currency' });
+const STATEMENT_PAGE = 50;
+
+/** A table whose first column names each row. A cell is text, or { text, cls, title }. */
+function moneyTable(columns, rows, total) {
+  const line = (cells) => makeEl('tr', { children: cells.map((cell, i) => {
+    const { text, cls = '', title } = typeof cell === 'object' ? cell : { text: cell };
+    return makeEl(i ? 'td' : 'th', { text, cls: `${columns[i][1]} ${cls}`.trim(),
+      attrs: { ...(i ? {} : { scope: 'row' }), ...(title ? { title } : {}) } });
+  }) });
+  return makeEl('table', { cls: 'money-table', children: [
+    makeEl('thead', { children: [makeEl('tr', { children: columns.map(([text, cls]) =>
+      makeEl('th', { text, cls, attrs: { scope: 'col' } })) })] }),
+    makeEl('tbody', { children: rows.map(line) }),
+    total ? makeEl('tfoot', { children: [line(total)] }) : null] });
+}
+
+/** Offer ``codes`` in a select, and keep what is chosen in it if it is still there. */
+function offerCurrencies(select, codes, chosen, first) {
+  const wanted = [...(first ? [''] : []), ...codes];
+  if (wanted.join() !== [...select.options].map((o) => o.value).join()) {
+    const kept = select.value || chosen;
+    setChildren(select, wanted.map((code) => makeEl('option', {
+      text: code ? `${code} \u00b7 ${CURRENCY_NAMES.of(code)}` : first, attrs: { value: code } })));
+    select.value = wanted.includes(kept) ? kept : wanted[0];
+  }
+}
+
+let _paperBalances = {};      // the last known ones, by currency
+let _paperTermsShown = null;  // the settings as they were put into the form
+
+function showPaperAccount(account) {
+  const home = account.currency;
+  _paperBalances = Object.fromEntries(account.balances.map((b) => [b.currency, b]));
+  const shares = Object.fromEntries(account.by_currency.map((c) => [c.currency, c]));
+  const codes = [...new Set([...account.balances.filter((b) => b.cash || b.reserved_cash).map((b) => b.currency),
+    ...account.by_currency.map((c) => c.currency)])];
+  setChildren(document.getElementById('currency-list'), [codes.length
+    ? moneyTable([['Currency', ''], ['Cash', 'num'], ['Free', 'num'], [`Shares, in ${home}`, 'num'], ['Of account', 'num']],
+      codes.map((code) => [
+        { text: code, title: CURRENCY_NAMES.of(code) },
+        moneyText(_paperBalances[code]?.cash || 0, code),
+        moneyText(_paperBalances[code]?.available_cash || 0, code),
+        moneyText(shares[code]?.positions || 0, home),
+        `${((shares[code]?.share_of_equity || 0) * 100).toFixed(1)}%`,
+      ]))
+    : makeEl('div', { cls: 'empty-state', text: 'This account is empty.' })]);
+  offerCurrencies(document.getElementById('convert-from'), Object.keys(_paperBalances), home);
+  offerCurrencies(document.getElementById('convert-to'), PAPER_CURRENCIES, home === 'USD' ? 'EUR' : home);
+  offerCurrencies(document.getElementById('statement-currency'), Object.keys(_paperBalances), '', 'All currencies');
+  showFreeCash();
+  // Not over what someone is changing.
+  const form = document.getElementById('paper-settings-form');
+  if (!form.dataset.edited) showPaperTerms(account);
+}
+
+function showPaperTerms({ currency, after_sale: afterSale, fx_spread: spread }) {
+  _paperTermsShown = { home_currency: currency, after_sale: afterSale, fx_spread: String(Number((spread * 100).toFixed(4))) };
+  const home = document.getElementById('paper-home');
+  offerCurrencies(home, PAPER_CURRENCIES, currency);
+  home.value = currency;
+  document.getElementById('paper-after-sale').value = afterSale;
+  document.getElementById('paper-spread').value = _paperTermsShown.fx_spread;
+}
+
+function showFreeCash() {
+  const code = document.getElementById('convert-from').value;
+  document.getElementById('convert-free').textContent = code
+    ? `Free: ${moneyText(_paperBalances[code]?.available_cash || 0, code)}` : '';
+}
+
+function showOutcome(id, text, kind) {
+  const el = document.getElementById(id);
+  el.className = `proposal-outcome ${kind}`;
+  el.textContent = text;
+}
+
+document.getElementById('paper-settings-form').addEventListener('input', (e) => { e.currentTarget.dataset.edited = '1'; });
+document.getElementById('paper-settings-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (!_paperTermsShown) return;
+  const spread = document.getElementById('paper-spread').value.trim();
+  const now = { home_currency: document.getElementById('paper-home').value,
+    after_sale: document.getElementById('paper-after-sale').value, fx_spread: spread };
+  // Only what was changed here: something else may have changed the rest since.
+  const changes = Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== _paperTermsShown[k]));
+  if (!Object.keys(changes).length) { showOutcome('paper-settings-outcome', 'Nothing to change.', ''); return; }
+  if ('fx_spread' in changes) changes.fx_spread = spread === '' ? null : (Number(spread) / 100).toFixed(6);
+  const btn = document.getElementById('paper-settings-save');
+  setButtonLoading(btn, true, 'Saving\u2026');
+  try {
+    const terms = await api('/api/portfolio/account', { method: 'PATCH', body: JSON.stringify(changes) }, { silent: true });
+    delete form.dataset.edited;
+    showPaperTerms({ currency: terms.home_currency, ...terms });
+    showOutcome('paper-settings-outcome', `Saved. Spread: ${percentText(terms.fx_spread)}.`, 'ok');
+    loadPortfolio(true);
+  } catch (err) { showOutcome('paper-settings-outcome', err.message, 'error'); } finally { setButtonLoading(btn, false); }
+});
+
+document.getElementById('convert-from').addEventListener('change', showFreeCash);
+document.getElementById('convert-all').addEventListener('click', () => {
+  const free = _paperBalances[document.getElementById('convert-from').value]?.available_cash;
+  document.getElementById('convert-amount').value = free ? String(free) : '';
+});
+
+let _conversionAttempt = null;  // { body, key } of one that has not been answered with a conversion
+document.getElementById('convert-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const amount = document.getElementById('convert-amount');
+  const body = JSON.stringify({ from_currency: document.getElementById('convert-from').value,
+    to_currency: document.getElementById('convert-to').value, amount: amount.value });
+  // The same request again, after an answer that never came, must not convert twice.
+  if (_conversionAttempt?.body !== body) _conversionAttempt = { body, key: newIdempotencyKey() };
+  const btn = document.getElementById('convert-submit');
+  setButtonLoading(btn, true, 'Converting\u2026');
+  try {
+    const made = await api('/api/portfolio/conversions',
+      { method: 'POST', headers: { 'Idempotency-Key': _conversionAttempt.key }, body }, { silent: true });
+    _conversionAttempt = null;
+    amount.value = '';
+    showOutcome('convert-outcome', `Converted ${moneyText(made.amount, made.from_currency)} into ${moneyText(made.received, made.to_currency)}. `
+      + `1 ${made.from_currency} = ${rateText(made.rate)} ${made.to_currency} before the spread, quoted ${deploymentTime(made.rate_at)}.`, 'ok');
+    loadPortfolio(true);
+    loadStatement();
+  } catch (err) { showOutcome('convert-outcome', err.message, 'error'); } finally { setButtonLoading(btn, false); }
+});
+
+async function loadProfitParts(isPoll) {
+  const box = document.getElementById('profit-parts');
+  let p;
+  try {
+    p = await api('/api/portfolio/profit', {}, { silent: true });
+  } catch (err) {
+    if (!isPoll) setChildren(box, [makeEl('div', { cls: 'empty-state', text: `Could not load the profit: ${err.message}` })]);
+    return;
+  }
+  const gain = (value) => ({ text: gainText(value, p.home_currency), cls: value > 0 ? 'pnl-pos' : value < 0 ? 'pnl-neg' : '' });
+  const parts = (row) => [row.price, row.currency_move, row.conversion_cost, row.total].map(gain);
+  const rows = p.holdings.map((h) => [h.quantity ? h.asset : `${h.asset} (sold)`, ...parts(h)]);
+  if (['currency_move', 'conversion_cost'].some((part) => p.cash[part])) rows.push(['Cash', ...parts(p.cash)]);
+  if (p.opening_difference) rows.push(['Opening cash', '', '', '', gain(p.opening_difference)]);
+  setChildren(box, rows.length
+    ? [moneyTable([['', ''], ['Price', 'num'], ['Currency', 'num'], ['Conversion cost', 'num'], ['Total', 'num']],
+      rows, ['Account', ...parts(p)]),
+    p.prices_stale || p.rates_stale ? makeEl('p', { cls: 'hint',
+      text: 'Some prices or exchange rates are the last known ones, not current.' }) : null]
+    : [makeEl('div', { cls: 'empty-state', text: 'No profit or loss yet. It starts with the first trade.' })]);
+}
+
+let _statement = { entries: [], next: null, ask: 0, busy: false };
+
+function statementText(e) {
+  if (e.reason === 'opening') return 'Opening balance';
+  if (!e.trade) return 'Conversion by hand';
+  const trade = `${e.trade.side === 'buy' ? 'Buy' : 'Sell'} ${quantityText(e.trade.quantity)} ${e.trade.asset}`;
+  return e.reason === 'convert' ? `Conversion: ${trade}` : `${trade} at ${priceText(e.trade.filled_price, e.trade.price_unit)}`;
+}
+
+async function loadStatement({ older = false, isPoll = false } = {}) {
+  // A poll neither overtakes a question being answered nor takes away older pages.
+  if (isPoll && (_statement.busy || _statement.entries.length > STATEMENT_PAGE)) return;
+  const box = document.getElementById('statement-list');
+  const more = document.getElementById('statement-older');
+  const currency = document.getElementById('statement-currency').value;
+  const query = new URLSearchParams({ limit: STATEMENT_PAGE });
+  if (currency) query.set('currency', currency);
+  if (older) query.set('before', _statement.next);
+  const ask = _statement.ask += 1;
+  _statement.busy = true;
+  more.disabled = true;
+  try {
+    const page = await api(`/api/portfolio/statement?${query}`, {}, { silent: true });
+    if (ask !== _statement.ask) return;
+    _statement.entries = older ? [..._statement.entries, ...page.entries] : page.entries;
+    _statement.next = page.next_before;
+    setChildren(box, [_statement.entries.length
+      ? moneyTable([['When', ''], ['What', ''], ['Amount', 'num'], ['Balance', 'num'], ['Rate per US dollar', 'num']],
+        _statement.entries.map((e) => [deploymentTime(e.at), statementText(e),
+          gainText(e.amount, e.currency), moneyText(e.balance, e.currency),
+          e.rate && e.currency !== 'USD'
+            ? { text: rateText(e.rate.per_dollar), title: `Quoted ${deploymentTime(e.rate.at)}` } : '\u2014']))
+      : makeEl('div', { cls: 'empty-state', text: 'No movements.' })]);
+    more.classList.toggle('hidden', !_statement.next);
+  } catch (err) {
+    if (ask === _statement.ask && !isPoll) {
+      if (older) toast('Statement', `Could not load older movements: ${err.message}`, 'error');
+      else setChildren(box, [makeEl('div', { cls: 'empty-state', text: `Could not load the statement: ${err.message}` })]);
+    }
+  } finally {
+    if (ask === _statement.ask) { _statement.busy = false; more.disabled = false; }
+  }
+}
+document.getElementById('statement-currency').addEventListener('change', () => loadStatement());
+document.getElementById('statement-older').addEventListener('click', () => loadStatement({ older: true }));
 
 document.getElementById('portfolio-export').addEventListener('click', async () => {
   const btn = document.getElementById('portfolio-export');

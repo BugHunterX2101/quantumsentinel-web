@@ -164,8 +164,11 @@ async def delete_key(redis_client, key: str) -> None:
         try:
             await redis_client.delete(key)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning("Redis DELETE failed for %s: %s", key, exc)
+            from ..config import ENVIRONMENT
+            if ENVIRONMENT == "production":
+                raise
     with _mem_lock:
         _mem_kv.pop(key, None)
 
@@ -198,16 +201,15 @@ def _kill_key(scope: str, identifier: str | None) -> str:
 
 async def set_kill_switch(redis_client, scope: str, identifier: str | None = None,
                            enabled: bool = True) -> None:
-    """Set or clear a kill switch."""
+    """Set or clear a kill switch. Raises RiskStateUnavailable in production
+    when Redis did not take it."""
     key = _kill_key(scope, identifier)
-    if enabled:
-        await set_key(redis_client, key, "1")
-        with _mem_lock:
-            _mem_kill_switches.add(key)
-    else:
-        await delete_key(redis_client, key)
-        with _mem_lock:
-            _mem_kill_switches.discard(key)
+    try:
+        await (set_key(redis_client, key, "1") if enabled else delete_key(redis_client, key))
+    except Exception as exc:
+        raise RiskStateUnavailable("the kill switch could not be saved") from exc
+    with _mem_lock:
+        (_mem_kill_switches.add if enabled else _mem_kill_switches.discard)(key)
 
 
 async def is_kill_switch_active(redis_client, scope: str,
@@ -225,6 +227,14 @@ async def is_kill_switch_active(redis_client, scope: str,
             _log.warning("Redis kill-switch read failed; using in-memory state (dev): %s", exc)
     with _mem_lock:
         return key in _mem_kill_switches
+
+
+async def any_kill_switch_active(redis_client, switches: list[tuple[str, str | None]]) -> bool:
+    """Whether any of ``switches``, each a scope and an identifier, is active."""
+    for scope, identifier in switches:
+        if await is_kill_switch_active(redis_client, scope, identifier):
+            return True
+    return False
 
 
 async def list_kill_switches(redis_client) -> list[dict]:

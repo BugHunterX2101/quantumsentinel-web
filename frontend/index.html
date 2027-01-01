@@ -276,6 +276,8 @@
               <label id="limit-price-wrap" class="hidden">Limit Price<input type="number" id="order-limit-price" step="0.01"></label>
               <label id="stop-price-wrap" class="hidden">Stop Price<input type="number" id="order-stop-price" step="0.01"></label>
             </div>
+            <button type="button" class="btn-secondary ripple-btn" id="order-preview-btn"><span class="btn-label">Preview Cost</span></button>
+            <div id="order-check" class="order-check hidden" aria-live="polite"></div>
             <button type="submit" class="btn-primary ripple-btn" id="order-submit-btn"><span class="btn-label">Sign with ML-DSA-65 &amp; Submit</span></button>
             <div class="auth-error" id="order-error"></div>
           </form>
@@ -870,6 +872,44 @@
         <div class="card">
           <h3>Equity Curve</h3>
           <canvas id="equity-canvas" width="560" height="240"></canvas>
+        </div>
+        <div class="card wide">
+          <h3>Where the Profit Comes From</h3>
+          <p class="hint" data-beginner>Price is what the shares gained in their own currency. Currency is what exchange rates did to the money. Conversion cost is the spread paid.</p>
+          <div id="profit-parts" class="money-table-wrap" tabindex="0" role="region" aria-label="Profit in its parts"></div>
+        </div>
+        <div class="card">
+          <h3>Cash by Currency</h3>
+          <p class="hint" data-beginner>A buy spends the share&rsquo;s own currency first and converts only what is missing.</p>
+          <div id="currency-list" class="money-table-wrap" tabindex="0" role="region" aria-label="Cash and shares by currency"></div>
+          <form id="convert-form" class="money-form">
+            <div class="row">
+              <label>From<select id="convert-from" required></select></label>
+              <label>To<select id="convert-to" required></select></label>
+            </div>
+            <label>Amount<input type="number" id="convert-amount" placeholder="0.00" min="0.000001" step="0.000001" required aria-describedby="convert-free"></label>
+            <div class="money-form-free"><span id="convert-free"></span><button type="button" class="btn-secondary" id="convert-all">Use all</button></div>
+            <button type="submit" class="btn-primary ripple-btn" id="convert-submit"><span class="btn-label">Convert Cash</span></button>
+            <div id="convert-outcome" class="proposal-outcome" aria-live="polite"></div>
+          </form>
+        </div>
+        <div class="card">
+          <h3>Account Settings</h3>
+          <p class="hint" data-beginner>Changing these moves no money and resets nothing.</p>
+          <form id="paper-settings-form">
+            <label>Home currency<select id="paper-home" required></select></label>
+            <label>After a sale<select id="paper-after-sale"><option value="keep">Keep its currency</option><option value="convert">Convert to the home currency</option></select></label>
+            <label>Conversion spread, %<input type="number" id="paper-spread" min="0" max="5" step="0.0001" placeholder="Server default" aria-describedby="paper-spread-hint"></label>
+            <p class="hint" id="paper-spread-hint">Leave the spread empty for the server&rsquo;s default.</p>
+            <button type="submit" class="btn-primary ripple-btn" id="paper-settings-save"><span class="btn-label">Save Settings</span></button>
+            <div id="paper-settings-outcome" class="proposal-outcome" aria-live="polite"></div>
+          </form>
+        </div>
+        <div class="card wide">
+          <h3>Statement</h3>
+          <form class="money-filter"><label>Currency<select id="statement-currency"><option value="">All currencies</option></select></label></form>
+          <div id="statement-list" class="money-table-wrap" tabindex="0" role="region" aria-label="Movements of cash"></div>
+          <button type="button" class="btn-secondary hidden" id="statement-older">Show older movements</button>
         </div>
       </div>
     </section>

@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import random
 import hashlib
+from bisect import bisect_left, insort
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
@@ -337,7 +338,12 @@ def generate_synthetic_l2(
     """
     rng = random.Random(seed)
     events: list[BookEvent] = []
-    book: dict[TradeSide, dict[int, float]] = {TradeSide.BUY: {}, TradeSide.SELL: {}}
+    bids: dict[int, float] = {}       # resting size by price in ticks
+    asks: dict[int, float] = {}
+    bid_ticks: list[int] = []         # the same prices, sorted
+    ask_ticks: list[int] = []
+    BUY, SELL = TradeSide.BUY, TradeSide.SELL
+    ADD, CANCEL, MODIFY, TRADE = BookEventType.ADD, BookEventType.CANCEL, BookEventType.MODIFY, BookEventType.TRADE
     decimals = max(0, -Decimal(str(tick_size)).normalize().as_tuple().exponent)
     seq = 0
 
@@ -367,103 +373,111 @@ def generate_synthetic_l2(
             ts = round(ts_start + frac * 86400.0 * 0.27, 6)   # ~6.5 trading hours
             path = bar_open + (bar_close - bar_open) * frac
             target = min(high_t, max(low_t, to_ticks(path) + int(round(rng.gauss(0, spread_ticks * 0.5)))))
-            bids, asks = book[TradeSide.BUY], book[TradeSide.SELL]
-            best_bid = max(bids) if bids else None
-            best_ask = min(asks) if asks else None
+            best_bid = bid_ticks[-1] if bid_ticks else None
+            best_ask = ask_ticks[0] if ask_ticks else None
 
             if best_bid is None or best_ask is None:
                 # Replenish an empty side first, anchored so it cannot cross.
-                side = TradeSide.BUY if best_bid is None else TradeSide.SELL
+                side = BUY if best_bid is None else SELL
                 half = max(1, spread_ticks // 2)
-                if side == TradeSide.BUY:
+                if side is BUY:
                     ticks = target - half if best_ask is None else min(target - half, best_ask - 1)
                 else:
                     ticks = target + half if best_bid is None else max(target + half, best_bid + 1)
                 ticks = max(1, ticks)
-                etype, size = BookEventType.ADD, depth_size()
-                book[side][ticks] = book[side].get(ticks, 0.0) + size
+                etype, size = ADD, depth_size()
+                side_book, prices = (bids, bid_ticks) if side is BUY else (asks, ask_ticks)
+                if ticks not in side_book:
+                    insort(prices, ticks)
+                side_book[ticks] = side_book.get(ticks, 0.0) + size
             else:
-                etype = rng.choices(
-                    [BookEventType.ADD, BookEventType.CANCEL, BookEventType.MODIFY, BookEventType.TRADE],
-                    weights=[40, 25, 15, 20],
-                )[0]
+                # 40% ADD, 25% CANCEL, 15% MODIFY, 20% TRADE
+                draw = rng.random() * 100.0
+                etype = ADD if draw < 40 else CANCEL if draw < 65 else MODIFY if draw < 80 else TRADE
                 drift = target - (best_bid + best_ask) / 2.0
                 lean = max(-0.45, min(0.45, drift / (2.0 * spread_ticks)))
                 # When the mid lags the bar's path by more than a spread,
                 # flow on the path's side becomes urgent: aggressors clear the
                 # whole best level and quotes improve inside the spread.
                 urgent = abs(drift) > spread_ticks
-                toward = TradeSide.BUY if drift > 0 else TradeSide.SELL
-                in_the_way = TradeSide.SELL if toward == TradeSide.BUY else TradeSide.BUY
-                if etype == BookEventType.TRADE:
-                    side = TradeSide.BUY if rng.random() < 0.5 + lean else TradeSide.SELL
-                    passive = TradeSide.SELL if side == TradeSide.BUY else TradeSide.BUY
-                    ticks = best_ask if side == TradeSide.BUY else best_bid
-                    available = book[passive][ticks]
-                    if urgent and side == toward:
+                toward = BUY if drift > 0 else SELL
+                in_the_way = SELL if toward is BUY else BUY
+                if etype is TRADE:
+                    side = BUY if rng.random() < 0.5 + lean else SELL
+                    passive, resting = (SELL, asks) if side is BUY else (BUY, bids)
+                    ticks = best_ask if side is BUY else best_bid
+                    available = resting[ticks]
+                    if urgent and side is toward:
                         size = round(available, 2)
                     else:
                         size = round(min(available, max(1.0, rng.expovariate(1.0 / trade_scale))), 2)
-                    if len(book[passive]) == 1:
+                    if len(resting) == 1:
                         size = _keep_side_alive(size, available)
                     if size <= 0:
                         # Nothing tradable without emptying the side: replenish it instead.
-                        etype, side, size = BookEventType.ADD, passive, depth_size()
-                        book[passive][ticks] = available + size
+                        etype, side, size = ADD, passive, depth_size()
+                        resting[ticks] = available + size
                     else:
                         remaining = round(available - size, 2)
                         if remaining <= 0:
-                            del book[passive][ticks]
+                            del resting[ticks]
+                            if side is BUY:
+                                del ask_ticks[0]
+                            else:
+                                del bid_ticks[-1]
                         else:
-                            book[passive][ticks] = remaining
-                elif etype == BookEventType.ADD:
-                    if urgent and len(book[in_the_way]) == 1:
+                            resting[ticks] = remaining
+                elif etype is ADD:
+                    if urgent and len(bids if in_the_way is BUY else asks) == 1:
                         # Re-quote the blocking side near the path first, so its
                         # stale last level can be cleared without emptying it.
                         side = in_the_way
                     else:
-                        side = TradeSide.BUY if rng.random() < 0.5 + lean else TradeSide.SELL
+                        side = BUY if rng.random() < 0.5 + lean else SELL
                     gap = best_ask - best_bid
                     offset = min(levels - 1, int(rng.expovariate(0.5)))
                     half = max(1, spread_ticks // 2)
-                    if urgent and side == toward:
+                    if urgent and side is toward:
                         # Quote toward the path, as far as the far side allows.
-                        ticks = (min(best_ask - 1, target - half) if side == TradeSide.BUY
+                        ticks = (min(best_ask - 1, target - half) if side is BUY
                                  else max(best_bid + 1, target + half))
-                        if (side == TradeSide.BUY and ticks <= best_bid) or (side == TradeSide.SELL and ticks >= best_ask):
-                            ticks = best_bid if side == TradeSide.BUY else best_ask
+                        if (side is BUY and ticks <= best_bid) or (side is SELL and ticks >= best_ask):
+                            ticks = best_bid if side is BUY else best_ask
                     elif urgent:
                         # The side in the way re-quotes at the path, not at its stale best.
-                        ticks = (min(best_bid - offset, target - half) if side == TradeSide.BUY
+                        ticks = (min(best_bid - offset, target - half) if side is BUY
                                  else max(best_ask + offset, target + half))
                     elif gap > 1 and rng.random() < 0.3:
                         # Improve the quote inside the spread, never crossing it.
-                        ticks = best_bid + 1 if side == TradeSide.BUY else best_ask - 1
+                        ticks = best_bid + 1 if side is BUY else best_ask - 1
                     else:
-                        ticks = best_bid - offset if side == TradeSide.BUY else best_ask + offset
+                        ticks = best_bid - offset if side is BUY else best_ask + offset
                     ticks = max(1, ticks)
                     size = depth_size()
-                    book[side][ticks] = book[side].get(ticks, 0.0) + size
+                    side_book, prices = (bids, bid_ticks) if side is BUY else (asks, ask_ticks)
+                    if ticks not in side_book:
+                        insort(prices, ticks)
+                    side_book[ticks] = side_book.get(ticks, 0.0) + size
                 else:
                     if urgent and rng.random() < 0.5 + abs(lean):
                         side = in_the_way
                     else:
-                        side = TradeSide.BUY if rng.random() < 0.5 else TradeSide.SELL
-                    side_book = book[side]
-                    choices = sorted(side_book)
-                    if urgent and side == in_the_way:
-                        ticks = max(choices) if side == TradeSide.BUY else min(choices)
+                        side = BUY if rng.random() < 0.5 else SELL
+                    side_book, prices = (bids, bid_ticks) if side is BUY else (asks, ask_ticks)
+                    if urgent and side is in_the_way:
+                        ticks = prices[-1] if side is BUY else prices[0]
                     else:
-                        ticks = rng.choices(choices, weights=[side_book[t] for t in choices])[0]
+                        ticks = rng.choices(prices, weights=[side_book[t] for t in prices])[0]
                     level_size = side_book[ticks]
-                    if etype == BookEventType.CANCEL:
-                        low = 1.0 if urgent and side == in_the_way else 0.2
+                    if etype is CANCEL:
+                        low = 1.0 if urgent and side is in_the_way else 0.2
                         size = round(min(level_size, max(0.01, level_size * rng.uniform(low, 1.0))), 2)
                         if len(side_book) == 1:
                             size = _keep_side_alive(size, level_size)
                         remaining = round(level_size - size, 2)
                         if remaining <= 0:
                             del side_book[ticks]
+                            del prices[bisect_left(prices, ticks)]
                         else:
                             side_book[ticks] = remaining
                     else:

@@ -19,7 +19,9 @@ only the research evaluator runs it, as ``qs_evaluator``, under three rules:
   dataset family and holdout start, so a version is graded again only after
   ``set-holdout`` moves the start later.
 * It grades only a candidate chosen without the holdout. The verdict's
-  signed manifest must name the current holdout start. The job process
+  signed manifest must name the current holdout start and this release's
+  engine version: a grade on another engine could not be deployed, and the
+  re-run below could fail after the attempt is spent. The job process
   first re-runs the evaluation cut at that start, and it must reproduce the
   evaluation's return series exactly. Only then does it run the strategy on
   the uncut data, from the evaluation's own first session through the end
@@ -175,7 +177,8 @@ def _candidate(db: Session, user_id: str, validation_job_id: str, period: str, i
     """The passing verdict, its evaluation, the version's spec, its dataset
     family and that family's holdout start, after every check that needs no
     holdout data. Raises HoldoutEvaluationError with a message safe to show."""
-    from . import dataset_holdouts, strategy_registry, strategy_validation, trial_matrix, validation_manifest
+    from . import (dataset_holdouts, event_simulator, strategy_registry, strategy_validation, trial_matrix,
+                   validation_manifest)
 
     validation = strategy_validation.get_for_user(db, user_id, validation_job_id)
     if validation is None:
@@ -209,6 +212,10 @@ def _candidate(db: Session, user_id: str, validation_job_id: str, period: str, i
     if manifest.get("dataset_holdout_start") != start.isoformat():
         raise HoldoutEvaluationError(f"The validation was reached under another holdout start than the current "
                                      f"one of {family} ({start.isoformat()}); validate the evaluation again")
+    if manifest.get("engine_version") != event_simulator.ENGINE_VERSION:
+        raise HoldoutEvaluationError(f"The strategy was validated on the engine {manifest.get('engine_version')}, and "
+                                     f"this release runs {event_simulator.ENGINE_VERSION}; run its backtest and "
+                                     f"validate it again")
     return validation, evaluation, spec, family, start
 
 

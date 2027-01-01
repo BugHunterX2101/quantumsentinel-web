@@ -452,7 +452,8 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - Users enrol the public half of an ML-DSA-65 key made on their own device (password and proof of possession; `/api/security/signing-keys`). The server never has the private half.
   - Production orders carry a canonical `QS-ORDER-V1` payload, the client's ML-DSA-65 signature, an `order_id`, a timestamp, an expiry, a nonce and an `Idempotency-Key`.
   - A reused nonce is rejected. A reused key returns the first result for the same payload and is rejected for a changed one.
-  - Development uses visibly labelled server attestation instead.
+  - The web page makes its own key (Security tab) and signs with it, in a browser whose Web Crypto has ML-DSA-65: Chrome and Edge are tested.
+  - In development an order without a signature gets a visibly labelled server attestation instead.
 - **Audit chain.**
   - Each entry is ML-DSA signed and hash-chained.
   - `GET /api/security/audit-chain` verifies the links added since its last check; `?full=true` verifies every link.
@@ -668,6 +669,7 @@ quantumsentinel-web/
 │       └── latency_model.py · execution_analytics.py               Latency presets, shortfall, adverse selection
 ├── frontend/                       Single-page app, no build step
 │   ├── index.html · app.js · styles.css
+│   ├── signing.js                  The browser's own ML-DSA-65 key: enrolment and signed orders
 │   ├── bg3d.js                     three.js background
 │   └── vendor/                     three.js 0.161.0 (MIT)
 ├── cpp/
@@ -702,7 +704,7 @@ docker compose up -d postgres
 TEST_DATABASE_URL=postgresql+psycopg://quantumsentinel:quantumsentinel@localhost:5432/quantumsentinel_test pytest tests/ -q
 
 python -m compileall -q backend tests          # compile every module
-node --check frontend/app.js                    # JavaScript syntax
+node --check frontend/app.js && node --check frontend/signing.js    # JavaScript syntax
 docker compose up --build -d && curl http://localhost:8000/health/ready
 ```
 

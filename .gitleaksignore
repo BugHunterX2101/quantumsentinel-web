@@ -3,3 +3,5 @@
 # The qualification key's version label and a fake test key in the gate commit, before they carried gitleaks:allow markers.
 a8e16b5b83e62901e333336bac7e772c9e683b6b:backend/ai/qualifications.py:generic-api-key:58
 a8e16b5b83e62901e333336bac7e772c9e683b6b:tests/test_qualify.py:generic-api-key:192
+# A made-up idempotency key in a test, before it carried a gitleaks:allow marker.
+fb656a9e67ffe0ba620f443a31288a516ff1db74:tests/test_frontend_signing.py:generic-api-key:182

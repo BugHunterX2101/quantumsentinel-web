@@ -415,7 +415,7 @@ class TestVersionedAssets:
     (the stat-test answering 202) must not leave browsers running the old
     app.js against it."""
 
-    ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "app.js")
+    ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "signing.js", "app.js")
 
     @staticmethod
     def version(path):

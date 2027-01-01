@@ -7,6 +7,7 @@ what it fills in test_close_orders.py."""
 import dataclasses
 import datetime as dt
 import logging
+from decimal import Decimal
 
 import pytest
 import sqlalchemy as sa
@@ -305,18 +306,15 @@ def test_one_round_starts_no_order_once_its_time_is_up(desk, monkeypatch):
     assert _place(desk) == 1
 
 
-def test_a_revoked_key_s_mandate_places_nothing_and_says_so(desk):
+def test_a_canary_whose_key_was_revoked_places_nothing_and_is_stopped(desk):
     desk.grant()
     desk.intends("AAPL")
     desk.revoke()
     assert _place(desk) == 0
-    ((symbol, reason, final),) = _refusals(desk)
-    assert symbol == "AAPL" and "key" in reason and not final
+    assert desk.orders() == [] and _refusals(desk) == []
+    with desk.make() as db:
+        assert db.query(models.StrategyDeployment.stop_reason).filter_by(action="stopped").all() == [("key_revoked",)]
 
-
-# --------------------------------------------------------------------------
-# What became of them
-# --------------------------------------------------------------------------
 
 def test_the_report_says_why_an_order_ended_unfilled(desk, monkeypatch):
     desk.grant()
@@ -410,9 +408,8 @@ def test_the_scheduler_places_them(desk, monkeypatch):
 
 def test_the_release_before_runs_without_the_reasons(desk):
     from tests.test_paper_settings import step
-    desk.grant()
+    desk.grant(dataclasses.replace(LIMITS, max_buy_value=Decimal(1)))
     desk.intends("AAPL")
-    desk.revoke()
     _place(desk)
     assert len(_refusals(desk)) == 1
     engine = desk.before_canaries()

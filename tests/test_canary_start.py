@@ -14,8 +14,10 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from backend import config, models
 from backend.crypto import pqc
-from backend.services import canary_orders, canary_start, signing_keys, strategy_deployments, strategy_mandates
+from backend.services import (canary_orders, canary_start, close_orders, signing_keys, strategy_deployments,
+                              strategy_mandates)
 from test_canary import LAST, record, started  # noqa: F401
+from test_shadow_runs import orders, quotes, run, sessions  # noqa: F401
 from test_strategy_approvals import bearer, client, session  # noqa: F401
 from test_strategy_deployments import URL, start, stop
 from test_trial_evaluations import Session, db, make_user, market  # noqa: F401
@@ -301,6 +303,48 @@ def test_a_person_does_it_in_a_browser(client, ready):
                        (f"{REQUESTS}/r/start", {"statement": "{}", "key_id": "k" * 8, "signature": "s" * 16})):
         client.cookies.clear()
         assert client.post(path, json=body, headers=bearer(user)).status_code == 401
+
+
+# --------------------------------------------------------------------------
+# From the signature to shares in the account
+# --------------------------------------------------------------------------
+
+def test_what_its_first_session_orders_is_bought_at_the_next_close(client, db, approved, market, monkeypatch):
+    """Nothing here is written past the app but the clock: the session runs
+    on the runtime, and its order is due long ago."""
+    user, _, request_id, key = approved
+    statement = terms(client, user, request_id).json()["statement"]
+    begin(client, user, request_id, statement, key)
+    assert run(db, request_id, "2024-02-21")["status"] == "succeeded"       # as in test_shadow_runs: it buys BBB
+    (intended,) = orders(db)
+    due = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+    monkeypatch.setattr(close_orders, "_schedule", lambda _markets, _market, as_of: (
+        as_of + dt.timedelta(days=1), due, due + dt.timedelta(days=1)))
+
+    assert canary_orders.place(db) == 1
+    trade = db.execute(sa.select(models.Trade)).scalar_one()
+    scaled = float(strategy_mandates.scaled(intended.quantity, strategy_mandates.read_limits(statement).scale))
+    assert (trade.user_id, trade.asset, trade.status, trade.fill_session) == (
+        user.id, "BBB", "ACCEPTED", dt.date(2024, 2, 22))
+    assert float(trade.quantity) == pytest.approx(scaled) and 0 < scaled < intended.quantity / 20
+
+    db.execute(sa.update(models.Trade).values(due_at=dt.datetime.now(dt.timezone.utc)))
+    db.commit()
+    assert [outcome.status for _, outcome in close_orders.execute(db)] == []        # executed, not booked yet
+    assert close_orders.book(db) == []
+    assert run(db, request_id, "2024-02-22")["status"] == "succeeded"
+    (booked, _), = close_orders.book(db)
+    db.expire_all()
+    closes = {(s.as_of, e["symbol"]): e["close"] for s in sessions(db)
+              if s.deployment_id == request_id for e in s.provenance["symbols"]}
+    assert (booked.status, float(booked.filled_price)) == ("FILLED", pytest.approx(closes[dt.date(2024, 2, 22), "BBB"]))
+
+    said = client.get(f"{URL}/{request_id}/orders", headers=session(client, user)).json()
+    (held,) = said["holdings"]
+    assert held["symbol"] == "BBB" and held["quantity"] == pytest.approx(held["in_book"]) == pytest.approx(scaled)
+    first = said["sessions"][-1]
+    assert (first["as_of"], first["orders"][0]["order"]["status"], first["orders"][0]["reason"]) == (
+        "2024-02-21", "FILLED", None)
 
 
 # --------------------------------------------------------------------------

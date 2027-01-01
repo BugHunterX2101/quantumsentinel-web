@@ -23,12 +23,14 @@ endpoint functions directly against an in-memory SQLite user, bypassing
 Depends() injection.
 """
 import asyncio
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
 from backend import models, schemas
-from backend.services import auth_service, order_security
+from backend.services import auth_service, order_security, redis_store
 
 
 @pytest.fixture
@@ -43,6 +45,27 @@ def _clear_switches():
     order_security._KILL_SWITCHES.clear()
     yield
     order_security._KILL_SWITCHES.clear()
+
+
+class _SwitchRedis:
+    """Redis as far as kill switches use it."""
+
+    def __init__(self):
+        self.keys = set()
+
+    async def exists(self, key):
+        return int(key in self.keys)
+
+    async def set(self, key, _value):
+        self.keys.add(key)
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+    async def scan_iter(self, pattern):
+        for key in sorted(self.keys):
+            if key.startswith(pattern.rstrip("*")):
+                yield key
 
 
 class _FakeRequest:
@@ -228,6 +251,96 @@ class TestKillSwitchAuthorization:
         # Clearing one is always possible: its user may be gone.
         asyncio.run(main.manage_kill_switch(
             schemas.KillSwitchRequest(scope="user", identifier="gone", enabled=False), user=admin, db=db))
+
+    @pytest.fixture(params=[False, True], ids=["alone", "redis"])
+    def switch(self, request, db, monkeypatch):
+        """Sets or clears a switch as its route does, with and without Redis."""
+        from backend import main
+
+        monkeypatch.setattr(redis_store, "_mem_kill_switches", set())
+        monkeypatch.setattr(main, "_redis_client", _SwitchRedis() if request.param else None)
+
+        def send(caller, enabled, identifier=None):
+            try:
+                return asyncio.run(main.manage_kill_switch(schemas.KillSwitchRequest(
+                    scope="user", identifier=identifier, enabled=enabled), user=caller, db=db))
+            finally:
+                if request.param:                   # as if another process had done it
+                    order_security._KILL_SWITCHES.clear()
+                    redis_store._mem_kill_switches.clear()
+
+        def listed(caller):
+            found = asyncio.run(main.list_kill_switches_endpoint(user=caller))["kill_switches"]
+            return sorted((s["scope"], s["identifier"], s["set_by"]) for s in found)
+
+        def halted(user):
+            order = dict(user_id=user.id, asset="AAPL", side="buy", quantity=1, price=10, held_quantity=0,
+                         account_equity=100_000, current_gross_exposure=0)
+            answers = []
+            for gate in (order_security.assert_risk_gate, order_security.assert_risk_gate_async):
+                try:
+                    found = gate(**order, redis_client=main._redis_client)
+                    if found is not None:
+                        asyncio.run(found)
+                    answers.append(False)
+                except main.HTTPException as exc:
+                    assert exc.status_code == 423
+                    answers.append(True)
+            assert answers[0] == answers[1]
+            return answers[0]
+
+        # The sync gate asks Redis through the app's event loop, which a test has none of.
+        monkeypatch.setattr(redis_store, "run_sync", asyncio.run)
+        return SimpleNamespace(send=send, listed=listed, halted=halted)
+
+    def _operator_and_user(self, db):
+        operator, user = _make_user(db, "ops@example.com"), _make_user(db)
+        operator.role = "risk_admin"
+        db.commit()
+        return operator, user
+
+    def test_only_an_operator_clears_an_operators_halt(self, db, switch):
+        operator, user = self._operator_and_user(db)
+        switch.send(operator, True, user.id)
+        assert switch.halted(user) and not switch.halted(operator)
+        assert switch.listed(user) == [("user", user.id, "operator")]
+        with pytest.raises(HTTPException) as exc:
+            switch.send(user, False)
+        assert exc.value.status_code == 403
+        assert switch.halted(user)
+        switch.send(operator, False, user.id)
+        assert not switch.halted(user) and switch.listed(operator) == []
+
+    def test_a_users_own_switch_stays_theirs_to_clear(self, db, switch):
+        operator, user = self._operator_and_user(db)
+        switch.send(user, True)
+        assert switch.halted(user) and switch.listed(user) == [("user", user.id, "user")]
+        switch.send(user, False)
+        assert not switch.halted(user)
+        switch.send(operator, True)                 # an operator's own trading is theirs as well
+        assert switch.listed(operator) == [("user", operator.id, "user")]
+
+    def test_an_operator_clears_both(self, db, switch):
+        operator, user = self._operator_and_user(db)
+        switch.send(user, True)
+        switch.send(operator, True, user.id)
+        switch.send(user, True)                     # again: it must not make the halt the user's
+        assert switch.listed(user) == [("user", user.id, "operator"), ("user", user.id, "user")]
+        with pytest.raises(HTTPException):
+            switch.send(user, False)
+        switch.send(operator, False, user.id)
+        assert not switch.halted(user) and switch.listed(operator) == []
+
+    def test_another_users_halt_by_an_operator_is_not_listed(self, db, switch):
+        operator, user = self._operator_and_user(db)
+        other = _make_user(db, "other@example.com")
+        switch.send(operator, True, other.id)
+        assert switch.listed(user) == []
+        assert switch.listed(operator) == [("user", other.id, "operator")]
+
+    def test_the_halts_own_name_is_no_scope_of_the_route(self):
+        with pytest.raises(ValueError):
+            schemas.KillSwitchRequest(scope=order_security.OPERATOR_HALT, identifier="u")
 
     def test_listing_hides_other_users_switches(self, db, monkeypatch):
         """A user-scoped entry discloses another account's id."""

@@ -455,6 +455,19 @@ def test_a_user_s_deployments_share_one_limit_a_minute(desk, monkeypatch):
     assert desk.place("MSFT")["status"] == "FILLED"
 
 
+def test_another_user_s_orders_do_not_count_towards_it(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates, "MAX_ORDERS_PER_MINUTE", 1)
+    desk.grant()
+    desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))
+    desk.refused(429, "placed 1 orders in the last minute")
+    with desk.make() as db:
+        db.execute(sa.text("SET LOCAL session_replication_role = replica"))         # past the append-only trigger
+        db.execute(sa.text("UPDATE strategy_mandates SET user_id = 'other' WHERE deployment_id = 'dep2'"))
+        db.commit()
+    assert desk.place()["status"] == "FILLED"
+
+
 def test_a_deployment_s_order_is_a_market_order_with_nothing_of_a_client_s(desk):
     desk.grant()
     desk.refused(400, "market orders only", order_type="limit", limit_price=100)

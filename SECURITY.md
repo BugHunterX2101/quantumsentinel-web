@@ -131,6 +131,9 @@
   consistency and audit-logged for compliance. Every process goes by Redis
   alone, so a switch set through one and cleared through another is cleared
   everywhere. In production an order is refused while Redis cannot be read.
+  A switch covers everything, one user, one asset or one strategy deployment.
+  A deployment's order is checked against all four again in the transaction
+  that stores it.
 
 ## Frontend security
 

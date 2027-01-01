@@ -227,6 +227,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - The price is within 10% of the close the order was sized at. This also refuses a share split since, whose quantity is wrong.
   - A sale is of shares the deployment bought itself under this mandate, less what its open sales already promise. The user's other shares are not its to sell.
   - The user's deployments placed fewer than 30 orders in the last minute (429 otherwise).
+  - No kill switch covers it: global, the user's, the asset's or the deployment's own (423 otherwise).
 - **Browser session only**, as for approvals.
 
 ## 10. Shadow sessions

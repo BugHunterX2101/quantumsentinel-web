@@ -7,6 +7,7 @@ Nothing in the app can start a deployment that places orders yet: the
 database takes only the mode 'shadow'. These tests lift that in their own
 schema, and write the deployment without the validation and approval behind
 it, which test_strategy_deployments.py covers."""
+import asyncio
 import dataclasses
 import datetime as dt
 import json
@@ -24,7 +25,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, signing_keys,
+from backend.services import (auth_service, fx_rates, order_entry, order_security, redis_store, signing_keys,
                               strategy_deployments, strategy_mandates, trading_service)
 from currency_helpers import sheet
 
@@ -347,6 +348,110 @@ def test_the_account_s_own_limits_still_hold(desk, monkeypatch):
     desk.refused(400, "sell quantity exceeds", side="sell")
     monkeypatch.setattr(order_security, "_KILL_SWITCHES", {("user", "u")})
     desk.refused(423, "kill switch")
+
+
+# --------------------------------------------------------------------------
+# Kill switches
+# --------------------------------------------------------------------------
+
+def test_a_deployment_s_switch_stops_its_orders_and_no_others(desk, monkeypatch):
+    desk.grant()
+    desk.grant(deployment_id=desk.start("dep2", VERSION_2))
+    placed = desk.place("MSFT")
+    monkeypatch.setattr(order_security, "_KILL_SWITCHES", {("deployment", "dep")})
+    desk.refused(423, "a kill switch covers this deployment's orders")
+    desk.refused(423, "a kill switch covers this deployment's orders", asset="MSFT", side="sell", intent=TOMORROW)
+    assert desk.place("MSFT") == placed                             # placed before: the same answer, no new order
+    assert desk.place(intent=strategy_mandates.Intent("dep2", AS_OF))["status"] == "FILLED"
+    with desk.make() as db:
+        order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=1))
+    monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
+    assert desk.place()["status"] == "FILLED"                       # what was refused can be placed later
+
+
+@pytest.mark.parametrize("switch", [("global", None), ("user", "u"), ("asset", "AAPL"), ("deployment", "dep")])
+def test_a_switch_set_while_an_order_is_checked_stops_it(desk, monkeypatch, switch):
+    """Its price and its rates are fetched in between."""
+    desk.grant()
+    desk.place("MSFT")
+    switches, check = set(), order_entry._check
+    monkeypatch.setattr(order_security, "_KILL_SWITCHES", switches)
+
+    def checked(*args):
+        found = check(*args)
+        switches.add(switch)
+        return found
+    monkeypatch.setattr(order_entry, "_check", checked)
+    desk.refused(423, "a kill switch covers this deployment's orders")
+
+
+def test_every_switch_is_read_from_the_app_s_redis(desk, monkeypatch):
+    desk.grant()
+    desk.intends()
+    redis, asked = object(), []
+    monkeypatch.setattr(order_security, "kill_switch_set", lambda _, client=None: asked.append(client))
+    with desk.make() as db:
+        order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=10), intent=desk.intent,
+                           redis_client=redis)
+    assert asked == [redis, redis]
+
+
+class _Redis:
+    """As much of Redis as the switches use."""
+
+    def __init__(self):
+        self.keys = set()
+
+    async def set(self, key, _value):
+        self.keys.add(key)
+
+    async def delete(self, key):
+        self.keys.discard(key)
+
+    async def scan_iter(self, pattern):
+        for key in sorted(self.keys):
+            assert key.startswith(pattern.rstrip("*"))
+            yield key
+
+
+@pytest.mark.parametrize("redis", [None, _Redis], ids=["no-redis", "redis"])
+def test_a_deployment_s_user_and_an_operator_switch_it_and_nobody_else_learns_of_it(desk, monkeypatch, redis):
+    monkeypatch.setattr(order_security, "_KILL_SWITCHES", set())
+    monkeypatch.setattr(redis_store, "_mem_kill_switches", set())
+    monkeypatch.setattr(main, "_redis_client", redis and redis())
+
+    def switch(user_id, identifier="dep", enabled=True):
+        with desk.make() as db:
+            return asyncio.run(main.manage_kill_switch(
+                schemas.KillSwitchRequest(scope="deployment", identifier=identifier, enabled=enabled),
+                user=db.get(models.User, user_id), db=db))
+
+    def listed(user_id):
+        with desk.make() as db:
+            found = asyncio.run(main.list_kill_switches_endpoint(user=db.get(models.User, user_id), db=db))
+            return sorted((s["scope"], s["identifier"]) for s in found["kill_switches"])
+
+    with desk.make() as db:
+        db.add(models.User(id="ops", email="ops@example.com", password_hash="x", role="risk_admin"))
+        db.commit()
+    for user_id, identifier in (("other", "dep"), ("u", "nothing"), ("ops", "nothing")):
+        for enabled in (True, False):
+            with pytest.raises(HTTPException) as refusal:
+                switch(user_id, identifier, enabled)
+            assert (refusal.value.status_code, refusal.value.detail) == (404, "no such deployment")
+    assert switch("u") == {"scope": "deployment", "identifier": "dep", "enabled": True}
+    assert listed("u") == listed("ops") == [("deployment", "dep")]
+    assert listed("other") == []
+    switch("ops", enabled=False)
+    assert listed("u") == []
+    switch("ops")
+    desk.stop()
+    with desk.make() as db:                                         # the row of a stop runs nothing
+        stop = db.query(models.StrategyDeployment).filter_by(action="stopped").one().id
+    with pytest.raises(HTTPException, match="no such deployment"):
+        switch("u", stop)
+    switch("u", enabled=False)
+    assert listed("ops") == []
 
 
 # --------------------------------------------------------------------------

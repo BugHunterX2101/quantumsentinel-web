@@ -30,6 +30,7 @@ PROTOCOL = "QS-ORDER-V1"
 MAX_ENVELOPE_TTL_SECONDS = 300
 _GENESIS_HASH = "0" * 64
 
+KILL_SCOPES = ("global", "user", "asset", "deployment")
 # This process's own record of the switches, for when there is no Redis to ask
 # (development). Redis has the switches of every process.
 _KILL_SWITCHES: set[tuple[str, str | None]] = set()
@@ -259,8 +260,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
                                  enabled: bool = True) -> None:
     """Set or clear a kill switch (async, Redis-backed)."""
     from . import redis_store
-    if scope not in {"global", "user", "asset"}:
-        raise ValueError("scope must be global, user, or asset")
+    if scope not in KILL_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(KILL_SCOPES)}")
     normalized_id = identifier.upper() if scope == "asset" and identifier else identifier
     await redis_store.set_kill_switch(redis_client, scope, normalized_id, enabled)
     # Also update in-memory for sync fallback
@@ -273,8 +274,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
 
 def set_kill_switch(scope: str, identifier: str | None = None, enabled: bool = True) -> None:
     """Set or clear a kill switch (sync, in-memory only — for dev/tests)."""
-    if scope not in {"global", "user", "asset"}:
-        raise ValueError("scope must be global, user, or asset")
+    if scope not in KILL_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(KILL_SCOPES)}")
     value = (scope, identifier.upper() if scope == "asset" and identifier else identifier)
     if enabled:
         _KILL_SWITCHES.add(value)

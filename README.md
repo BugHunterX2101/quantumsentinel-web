@@ -428,7 +428,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - market, limit, stop and stop-limit;
   - time in force: `day`, `gtc`, `ioc`.
 - **Risk gate:**
-  - global, per-user and per-asset kill switches, kept in Redis;
+  - global, per-user, per-asset and per-deployment kill switches, kept in Redis;
   - a per-asset cap of `PAPER_MAX_POSITION_FRACTION` of equity (default 5%);
   - no sell beyond the paper position;
   - a leverage limit.

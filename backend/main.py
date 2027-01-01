@@ -3164,7 +3164,8 @@ async def manage_kill_switch(
     Platform-wide (`global`) and per-asset switches halt trading for every
     user, so they are restricted to configured operators. A `user`-scoped
     switch is self-service: anyone may halt their OWN trading, but targeting
-    another account is an operator action.
+    another account is an operator action. A `deployment` switch halts the
+    orders of one strategy deployment, for its user or an operator to set.
     """
     scope, identifier, enabled = body.scope, body.identifier, body.enabled
     if scope == "user":
@@ -3174,6 +3175,11 @@ async def manage_kill_switch(
             raise HTTPException(403, "not permitted to set a kill switch for another user")
         if enabled and db.get(models.User, identifier) is None:
             raise HTTPException(404, "no such user")
+    elif scope == "deployment":
+        deployment = db.get(models.StrategyDeployment, identifier)
+        if deployment is None or deployment.action != strategy_deployments.STARTED or (
+                deployment.user_id != user.id and not _is_admin(user)):
+            raise HTTPException(404, "no such deployment")
     elif not _is_admin(user):
         raise HTTPException(403, f"{scope} kill switches require operator privileges")
     if _redis_client:
@@ -3187,12 +3193,13 @@ async def manage_kill_switch(
 
 
 @app.get("/api/risk/kill-switch")
-async def list_kill_switches_endpoint(user: models.User = Depends(get_current_user)):
+async def list_kill_switches_endpoint(user: models.User = Depends(get_current_user),
+                                      db: Session = Depends(get_db)):
     """List active kill switches.
 
-    Non-operators see only switches that affect them (global, their own
-    asset-agnostic user switch); the raw list is withheld because a
-    `user`-scoped entry discloses another account's id.
+    Non-operators see only switches that affect them: the global one, those
+    for assets, and their own and their deployments'. The others disclose the
+    ids of other accounts and of what those run.
     """
     if _redis_client:
         from .services import redis_store
@@ -3200,10 +3207,11 @@ async def list_kill_switches_endpoint(user: models.User = Depends(get_current_us
     else:
         switches = [{"scope": s, "identifier": i} for s, i in order_security._KILL_SWITCHES]
     if not _is_admin(user):
-        switches = [
-            s for s in switches
-            if s.get("scope") != "user" or s.get("identifier") == user.id
-        ]
+        named = [s["identifier"] for s in switches if s["scope"] == "deployment"]
+        theirs = {("user", user.id)} | {("deployment", i) for i in db.scalars(select(models.StrategyDeployment.id).where(
+            models.StrategyDeployment.user_id == user.id, models.StrategyDeployment.id.in_(named)))}
+        switches = [s for s in switches
+                    if s["scope"] not in ("user", "deployment") or (s["scope"], s["identifier"]) in theirs]
     return {"kill_switches": switches}
 
 

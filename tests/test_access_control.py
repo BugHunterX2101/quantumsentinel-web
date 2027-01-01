@@ -205,6 +205,7 @@ class TestKillSwitchAuthorization:
 
     @pytest.mark.parametrize("body", [
         {"scope": "global", "identifier": "all"}, {"scope": "asset"}, {"scope": "asset", "identifier": " "},
+        {"scope": "deployment"}, {"scope": "deployment", "identifier": ""},
         {"scope": "asset", "identifier": "AAPL, MSFT"}, {"scope": "global", "enabled": "false"},
         {"scope": "global", "enable": False}, {"scope": "account"}])
     def test_a_switch_that_would_stop_nothing_or_not_what_was_meant_is_refused(self, body):
@@ -238,7 +239,7 @@ class TestKillSwitchAuthorization:
         order_security._KILL_SWITCHES.add(("user", user.id))
         order_security._KILL_SWITCHES.add(("global", None))
 
-        result = asyncio.run(main.list_kill_switches_endpoint(user=user))
+        result = asyncio.run(main.list_kill_switches_endpoint(user=user, db=db))
         identifiers = {s["identifier"] for s in result["kill_switches"]}
         assert "someone-elses-id" not in identifiers
         assert user.id in identifiers

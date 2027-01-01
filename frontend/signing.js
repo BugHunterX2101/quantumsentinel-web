@@ -44,6 +44,26 @@ const orderSigning = (() => {
     time_in_force: order.time_in_force.toUpperCase(),
   });
 
+  /**
+   * The mandate for the request `asked`, a canary: its limits as asked for, in
+   * the rest of the terms the server offers (`offered`: the scale, the rate it
+   * was worked out at and the time).
+   */
+  const mandateText = (userId, asked, offered) => canonicalText({
+    protocol: 'QS-MANDATE-V1',
+    user_id: userId,
+    deployment_id: asked.id,
+    strategy_version_id: asked.strategy_version_id,
+    max_buy_value: decimalText(asked.max_buy_value),
+    max_orders_per_session: asked.max_orders_per_session,
+    price_unit: offered.price_unit,
+    scale: offered.scale,
+    home_currency: offered.home_currency,
+    home_rate: offered.home_rate,
+    timestamp: offered.timestamp,
+    expires_at: offered.expires_at,
+  });
+
   const sign = async (privateKey, text) =>
     base64(await crypto.subtle.sign(ALGORITHM, privateKey, new TextEncoder().encode(text)));
 
@@ -66,7 +86,7 @@ const orderSigning = (() => {
   const makeKey = () => crypto.subtle.generateKey(ALGORITHM, false, ['sign', 'verify']);
 
   return {
-    decimalText, enrolmentText, orderText,
+    decimalText, enrolmentText, orderText, mandateText, sign,
 
     /** Whether this browser can make and keep such a key. */
     async supported() {

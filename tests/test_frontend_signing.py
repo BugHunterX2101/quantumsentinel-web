@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
-from backend.services import order_entry, order_security, signing_keys, trading_service
+from backend.services import order_entry, order_security, signing_keys, strategy_mandates, trading_service
 
 SCRIPT = Path(__file__).resolve().parent.parent / "frontend" / "signing.js"
 APP_JS = (SCRIPT.parent / "app.js").read_text(encoding="utf-8")
@@ -59,6 +60,73 @@ def test_an_order_is_written_as_the_backend_writes_it(order):
 def test_an_enrolment_is_written_as_the_backend_writes_it():
     assert run("orderSigning.enrolmentText(...value)", ["user-1", "ab" * 32, 1798700000]) == \
         signing_keys.statement("user-1", "ab" * 32, 1798700000)
+
+
+def _mandate(**changes):
+    """A request for a canary as the API shows it, and the text its server offers to sign."""
+    asked = {"id": "request-1", "strategy_version_id": "version-1", "max_buy_value": 2000.5,
+             "max_orders_per_session": 3, "days": 30}
+    said = {"user_id": "user-1", "deployment_id": "request-1", "version_id": "version-1", "timestamp": 1798700000,
+            "expires_at": 1798700000 + 30 * 86400}
+    limits = {"price_unit": "GBp", "max_buy_value": Decimal("2000.500000"), "max_orders_per_session": 3,
+              "scale": Decimal("0.0445500"), "home_currency": "USD", "home_rate": Decimal("1.3391")}
+    said.update({k: v for k, v in changes.items() if k in said})
+    limits.update({k: v for k, v in changes.items() if k in limits})
+    return asked, strategy_mandates.statement(limits=strategy_mandates.Limits(**limits), **said)
+
+
+@pytest.mark.parametrize("amount", ["2000.5", "0.01", "100000000", "1234567.891234", "0.000001"])
+def test_a_mandate_is_written_as_the_backend_writes_it(amount):
+    asked, text = _mandate(max_buy_value=Decimal(amount))
+    asked["max_buy_value"] = float(Decimal(amount))
+    assert run("orderSigning.mandateText('user-1', value[0], value[1])", [asked, json.loads(text)]) == text
+
+
+# The page's own startCanary, with a server that offers value[1] for the request value[0].
+START = """(async () => {
+  const [request, statement, answer] = value; const signed = []; const sent = []; let asked = '';
+  const state = { user: { user_id: 'user-1' } };
+  const signingKeys = async () => ({ here: { id: 'key-1', private_key: 'private' } });
+  const canaryRequestUrl = (r, step) => step;
+  const api = async (path, opts) => (path === 'terms' ? { statement, currency: 'GBP' } : sent.push(JSON.parse(opts.body)));
+  const confirmAction = async (title, said) => { asked = said; return answer; };
+  orderSigning.sign = async (key, text) => { signed.push(text); return 'signature'; };
+  const PRICE_SUBUNITS = new Set(['GBp']);
+  const deploymentTime = (ms) => new Date(ms).toISOString(); const percentText = (v) => `${v * 100}%`;
+  const moneyText = (v, unit) => `${v.toFixed(2)} ${unit}`; const toast = () => {}; const loadDeployments = () => {};
+  CODE
+  const said = await startCanary({ initial_capital: 100000 }, request).then(() => null, (err) => err.message);
+  return { said, asked, signed, sent };
+})()"""
+
+
+def begin(asked, text, answer=True):
+    parts = []
+    for name in ("function canaryLimits(", "async function startCanary("):
+        start = APP_JS.index(name)
+        parts.append(APP_JS[start:APP_JS.index("\n}\n", start) + 3])
+    return run(START.replace("CODE", "\n".join(parts)), [asked, text, answer])
+
+
+def test_a_canary_s_mandate_is_shown_before_it_is_signed():
+    asked, text = _mandate()
+    done = begin(asked, text)
+    assert done["said"] is None and done["signed"] == [text]
+    assert done["sent"] == [{"statement": text, "key_id": "key-1", "signature": "signature"}]
+    # 100,000 pence at 4.455% are 44.55 pounds.
+    for shown in ("2000.50 GBP in one buy, 3 orders in a session, for 30 days", "4.455%", "44.55 GBP", "2027-01-30"):
+        assert shown in done["asked"], done["asked"]
+    done = begin(asked, text, answer=False)
+    assert done["said"] is None and done["signed"] == done["sent"] == []
+
+
+@pytest.mark.parametrize("change", [
+    {"max_buy_value": Decimal(9000)}, {"max_orders_per_session": 50}, {"expires_at": 1798700000 + 31 * 86400},
+    {"user_id": "user-2"}, {"deployment_id": "request-2"}, {"version_id": "version-2"}])
+def test_a_mandate_for_something_else_than_was_asked_is_not_signed(change):
+    done = begin(*_mandate(**change))
+    assert done["said"].startswith("The server offered other terms than you asked for")
+    assert done["asked"] == "" and done["signed"] == done["sent"] == []
 
 
 def test_the_screen_s_elements_are_in_the_page():

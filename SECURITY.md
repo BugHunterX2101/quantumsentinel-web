@@ -58,6 +58,10 @@
   non-extractable key object (`frontend/signing.js`): a script on the page
   cannot copy it, though it could sign with it while the page is open. The
   page writes the signed text itself and does not sign text the server sends.
+  For a canary's mandate the limits are those the user asked for; the scale,
+  currency rate and time come from the server. The page shows the limits, the
+  scale, what it comes to and the end before it signs, and signs nothing if
+  the server's text differs from its own.
 - Order retries use `Idempotency-Key`; reusing a key with a different payload
   is rejected. The key is stored in the same transaction as the order, so a
   server that stops half way leaves both or neither, and a retry after that

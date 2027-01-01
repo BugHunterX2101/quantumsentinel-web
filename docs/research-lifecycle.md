@@ -258,6 +258,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **Its user signs the mandate** for the account as it is then, and starts it. Readiness, the request and the approval are all checked again. In one transaction the shadow deployment stops (`canary_started`) and the canary starts, with the request's id as its own.
   - **Its book starts flat** at the validated capital, and its sessions run as a shadow deployment's do, with the same triggers that stop one. It sells only what it bought itself.
   - **It is stopped once it can place nothing more:** an hour after its mandate ended (`mandate_expired`), or when the key that signed it was revoked (`key_revoked`). What it holds stays in the account, for its user to sell.
+- **All of this is on the page,** in the Research tab: under a running shadow deployment, what it still lacks, the request and the signature; for an operator, the requests to answer; under a canary, its orders and the button that stops it. Starting the shadow deployment itself still takes the API.
 - **Browser session only**, as for approvals.
 
 ## 10. Shadow sessions

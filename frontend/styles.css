@@ -1239,6 +1239,10 @@ h3 { font-family: var(--f-ui); font-size: 10.5px; font-weight: 700; letter-spaci
 .deployment-sessions .day { white-space: nowrap; }
 .deployment-quote { color: var(--text-2); }
 .deployment-older { margin-top: 10px; }
+.canary-decisions:not(:empty) { margin-bottom: 16px; }
+.canary-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.canary-actions > button { width: auto; margin: 0; padding: 9px 18px; font-size: 13px; }
+.canary-orders-wrap { margin-top: 12px; }
 
 /* Appropriate Legal Notices: the attribution NOTICE requires every version to show. */
 .legal-notice { position: fixed; left: 12px; bottom: 8px; z-index: 50; max-width: calc(100vw - 24px);

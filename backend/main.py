@@ -3167,9 +3167,11 @@ async def manage_kill_switch(
     Platform-wide (`global`) and per-asset switches halt trading for every
     user, so they are restricted to configured operators. A `user`-scoped
     switch is self-service: anyone may halt their OWN trading, but targeting
-    another account is an operator action.
+    another account is an operator action, and only an operator clears a halt
+    that an operator set.
     """
     scope, identifier, enabled = body.scope, body.identifier, body.enabled
+    switches = [scope]
     if scope == "user":
         if identifier is None:
             identifier = user.id
@@ -3177,12 +3179,21 @@ async def manage_kill_switch(
             raise HTTPException(403, "not permitted to set a kill switch for another user")
         if enabled and db.get(models.User, identifier) is None:
             raise HTTPException(404, "no such user")
+        if not enabled and _is_admin(user):
+            switches = [scope, order_security.OPERATOR_HALT]
+        elif enabled and identifier != user.id:
+            switches = [order_security.OPERATOR_HALT]
+        elif not enabled and (await redis_store.is_kill_switch_active(
+                _redis_client, order_security.OPERATOR_HALT, identifier) if _redis_client
+                else (order_security.OPERATOR_HALT, identifier) in order_security._KILL_SWITCHES):
+            raise HTTPException(403, "an operator halted this account's trading, and only an operator can clear that")
     elif not _is_admin(user):
         raise HTTPException(403, f"{scope} kill switches require operator privileges")
-    if _redis_client:
-        await order_security.set_kill_switch_async(_redis_client, scope, identifier, enabled)
-    else:
-        order_security.set_kill_switch(scope, identifier, enabled)
+    for switch in switches:
+        if _redis_client:
+            await order_security.set_kill_switch_async(_redis_client, switch, identifier, enabled)
+        else:
+            order_security.set_kill_switch(switch, identifier, enabled)
     action = "KILL_SWITCH_SET" if enabled else "KILL_SWITCH_CLEARED"
     security_service.write_audit_log(db, user.id, action, "risk", None,
                                       {"scope": scope, "identifier": identifier})
@@ -3195,13 +3206,16 @@ async def list_kill_switches_endpoint(user: models.User = Depends(get_current_us
 
     Non-operators see only switches that affect them (global, their own
     asset-agnostic user switch); the raw list is withheld because a
-    `user`-scoped entry discloses another account's id.
+    `user`-scoped entry discloses another account's id. ``set_by`` says whose
+    a switch is to clear: the `user`'s own, or an `operator`'s.
     """
     if _redis_client:
-        from .services import redis_store
         switches = await redis_store.list_kill_switches(_redis_client)
     else:
         switches = [{"scope": s, "identifier": i} for s, i in order_security._KILL_SWITCHES]
+    halt = order_security.OPERATOR_HALT
+    switches = [{"scope": "user" if s["scope"] == halt else s["scope"], "identifier": s["identifier"],
+                 "set_by": "user" if s["scope"] == "user" else "operator"} for s in switches]
     if not _is_admin(user):
         switches = [
             s for s in switches

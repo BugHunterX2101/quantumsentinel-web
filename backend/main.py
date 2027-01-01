@@ -3382,6 +3382,8 @@ def meta():
         "asset_exchange_map": signal_engine.ASSET_EXCHANGE_MAP,
         "exchanges": exchanges_with_status,
         "execution_venue": "internal_paper_broker",
+        # Whether an order needs the signature of a key the user enrolled.
+        "orders_need_client_signature": order_security.ENVIRONMENT == "production",
     }
 
 
@@ -3453,7 +3455,7 @@ if FRONTEND_DIR.exists():
     # Assets are cached for a day, so index.html names each one with a hash
     # of its content: a deploy that changes app.js (e.g. to follow an API
     # change) reaches every browser on its next page load, never a day late.
-    _VERSIONED_ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "app.js")
+    _VERSIONED_ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "signing.js", "app.js")
     _index_cache: tuple = (None, "")
 
     def _index_html() -> str:

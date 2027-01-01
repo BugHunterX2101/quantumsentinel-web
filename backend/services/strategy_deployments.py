@@ -52,8 +52,9 @@ holds decides each reason:
 * ``instruments_not_determined``, always for now: currency and instrument
   type (index, fund, continuous future) live in the dataset blobs, which the
   API cannot read in production, so the non-USD, mixed-currency and
-  instrument reasons cannot be decided here. They fail closed, and a start
-  is never canary-eligible until the runtime tier can decide them.
+  instrument reasons cannot be decided here. They fail closed, so a start
+  is never canary-eligible. A deployment's sessions say what it trades, and
+  canary.py reads them.
 """
 from __future__ import annotations
 

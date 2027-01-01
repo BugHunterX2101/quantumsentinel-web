@@ -47,11 +47,9 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     # completed order from becoming unavailable merely because a downstream
     # market-data dependency is unavailable on the retry.
     payload_hash = order_security.request_hash(req.model_dump(exclude={"signature"}))
-    cached_response = order_security.get_completed_idempotency_response(
-        db, user_id, idempotency_key, payload_hash,
-    )
-    if cached_response is not None:
-        return cached_response
+    earlier = _earlier(db, user_id, idempotency_key, payload_hash)
+    if earlier is not None:
+        return earlier
 
     checked = _check(db, user_id, req, redis_client)
 
@@ -77,13 +75,34 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     signer_key_id, signature, signature_mode = order_security.verify_or_attest(
         db, user_id, canonical, req.key_id, req.signature,
     )
-    # Verify first: invalid signatures must not consume a retry key.
-    cached_response = order_security.reserve_idempotency(db, user_id, idempotency_key, payload_hash)
-    if cached_response is not None:
-        return cached_response
-    if db.get(models.Trade, order_id):
-        order_security.release_idempotency(db, user_id, idempotency_key)
-        raise HTTPException(409, "order_id was already used")
+
+    def take(sheet: fx_rates.Sheet | None) -> dict | None:
+        # Together, because taking a sheet rolls back. The cash is reserved
+        # under the balances' locks, so two concurrent orders can never both
+        # spend the same available cash.
+        if not order_security.claim_idempotency(db, user_id, idempotency_key, payload_hash, order_id):
+            raise _KeyTaken
+        if db.get(models.Trade, order_id):
+            raise HTTPException(409, "order_id was already used")
+        return paper_broker.try_reserve(db, user_id, checked.cost, checked.unit.currency, sheet, checked.terms) \
+            if req.side == "buy" else None
+
+    # The key, the cash and the order are committed together: a refusal, a
+    # failed insert or the end of this process leaves none of them behind.
+    try:
+        holds = paper_broker.with_rates(db, checked.rates.sheet, take)
+    except _KeyTaken:
+        db.rollback()
+        earlier = _earlier(db, user_id, idempotency_key, payload_hash)
+        if earlier is None:
+            raise HTTPException(409, "order_id was already used") from None
+        return earlier
+    except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
+        db.rollback()
+        raise _unfunded(exc, checked.cost, checked.unit.currency) from exc
+    except Exception:
+        db.rollback()
+        raise
 
     trade = models.Trade(
         id=order_id,
@@ -93,17 +112,8 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         stop_price=req.stop_price,
         status="PENDING", pqc_signature=signature,
     )
-    # The cash is reserved under the balances' locks and committed together
-    # with the order row: two concurrent orders can never both spend the
-    # same available cash, and a failed insert rolls the reservation back.
-    if req.side == "buy":
-        try:
-            trade.holds = paper_broker.with_rates(db, checked.rates.sheet, lambda sheet: paper_broker.try_reserve(
-                db, user_id, checked.cost, checked.unit.currency, sheet, checked.terms))
-        except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
-            db.rollback()
-            order_security.release_idempotency(db, user_id, idempotency_key)
-            raise _unfunded(exc, checked.cost, checked.unit.currency) from exc
+    if holds is not None:
+        trade.holds = holds
     db.add(trade)
     db.add(models.OrderSecurityRecord(
         trade_id=order_id, user_id=user_id, canonical_order=canonical,
@@ -115,7 +125,6 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         db.commit()
     except Exception as exc:
         db.rollback()
-        order_security.release_idempotency(db, user_id, idempotency_key)
         # Only the nonce's own uniqueness constraint means a replayed nonce;
         # anything else is a real failure and must surface as one.
         constraint = getattr(getattr(getattr(exc, "orig", None), "diag", None), "constraint_name", None)
@@ -125,6 +134,23 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     response = _carry_out(db, trade, checked)
     order_security.complete_idempotency(db, user_id, idempotency_key, response)
     return response
+
+
+class _KeyTaken(Exception):
+    """Another request has the idempotency key, or an order the id."""
+
+
+def _earlier(db: Session, user_id: str, key: str | None, payload_hash: str) -> dict | None:
+    """The answer to a request whose order is already stored: the first one,
+    or, if its process ended before it answered, the order as it is now."""
+    record = order_security.find_idempotency(db, user_id, key, payload_hash)
+    if record is None or record.response_json is not None:
+        return record and record.response_json
+    trade = db.get(models.Trade, record.id)
+    if trade is None or trade.status == "PENDING":
+        # Until it is filled or rests, or the sweeper rejects it.
+        raise HTTPException(409, "an order with this Idempotency-Key is in progress")
+    return view(trade)
 
 
 def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key: str | None,

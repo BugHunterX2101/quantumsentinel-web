@@ -32,9 +32,9 @@ The factor is what makes a strategy fit its user's account. A session sizes
 its orders for the capital the version was validated with, and every one is
 placed at the same ``scale``, so the strategy's weights stay as validated. At
 the start the strategy gets at most MAX_SHARE of the account, divided by the
-leverage its spec allows: all of it in one asset is then still under the
-account's 5% cap at the top of the price collar, and the account's own cash
-pays for all of it. ``allowance`` measures the account for that, and ``grant``
+leverage its spec allows (less where the server caps an asset below 5% of the
+account): all of it in one asset is then still under that cap at the top of
+the price collar, and it borrows nothing. ``allowance`` measures the account for that, and ``grant``
 holds the signed scale to it. Nothing moves the scale afterwards.
 
 A strategy adds its prices up as they are, so its capital is counted in what
@@ -79,6 +79,7 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
+from ..config import PAPER_MAX_POSITION_FRACTION
 from ..crypto import pqc
 from . import (fx_rates, fx_sheets, order_security, paper_broker, portfolio_service, security_service, signing_keys,
                strategy_deployments, strategy_registry)
@@ -90,7 +91,8 @@ CANARY = "canary"
 MAX_DAYS = 90
 MAX_ORDERS_PER_SESSION = 1000
 MAX_ORDERS_PER_MINUTE = 30
-MAX_SHARE = Decimal("0.045")            # of the account's equity, at a leverage of one
+# Of the account's equity, at a leverage of one. MAX_OF_CAP is the same as a part of the server's cap on one asset.
+MAX_SHARE, MAX_OF_CAP = Decimal("0.045"), Decimal("0.9")
 # What ``allowance`` proposes is this much below the most, so that prices may
 # move a little before the user has signed it.
 HEADROOM = Decimal("0.99")
@@ -181,7 +183,8 @@ def allowance(db: Session, user_id: str, version_id: str, price_unit: str, capit
         raise MandateRefused(str(exc)) from exc
     if equity <= 0:
         raise MandateRefused("the account is worth nothing")
-    most = equity * MAX_SHARE / (leverage * unit.to_major(Decimal(str(capital))) * worth)
+    share = min(MAX_SHARE, Decimal(str(PAPER_MAX_POSITION_FRACTION)) * MAX_OF_CAP)
+    most = equity * share / (leverage * unit.to_major(Decimal(str(capital))) * worth)
     return Allowance(version_id, price_unit, capital, rates.home, worth, equity, most)
 
 

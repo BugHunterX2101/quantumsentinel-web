@@ -229,10 +229,10 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - The user's deployments placed fewer than 30 orders in the last minute (429 otherwise).
   - No kill switch covers it: global, the user's, the asset's or the deployment's own (423 otherwise).
 - **Every order of a canary is placed at one scale,** so the strategy's weights stay as validated. Its sessions keep sizing orders for the capital it was validated with, and the signed scale turns each into the quantity for the account, rounded down to a billionth of a share.
-  - **How large:** the strategy gets at most 4.5% of the account's equity at the start, divided by the leverage its spec allows. All of it in one asset is then still under the account's 5% cap at the top of the price collar, and the account's own cash pays for all of it.
+  - **How large:** the strategy gets at most 4.5% of the account's equity at the start, divided by the leverage its spec allows, or 0.9 of the cap on one asset if the server sets that below 5%. All of it in one asset is then still under the cap at the top of the price collar, and it borrows nothing.
   - **The unit counts.** A strategy on London shares adds up pence, so its capital of 100,000 is 1,000 pounds. The mandate names that unit (`GBp`), and an order whose price is in another is refused.
   - **Fixed at the start.** The exchange rate the capital was converted at is signed with the scale, and has to be within 1% of the rate then. Later gains, losses and rates do not change the scale.
-  - **The 5% cap still counts everything the user holds,** so a buy can be refused although the scale allows it.
+  - **The cap on one asset still counts everything the user holds,** so a buy can be refused although the scale allows it.
 - **Such an order fills at a close, as the validated strategy does.** [`close_orders.py`](../backend/services/close_orders.py) (migration 0038, order type `on_close`, which no request can ask for):
   - **Which close:** its own market's on the next day that all the deployment's markets trade. In a deployment of US shares and crypto, Friday's orders all fill on Monday.
   - **Until then** it rests, with the cash for the sizing close plus 10% reserved. The mandate's limit and the 5% cap are held against that amount too. Its user can cancel it.

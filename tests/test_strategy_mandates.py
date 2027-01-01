@@ -650,6 +650,13 @@ def test_a_mandate_is_for_one_running_canary_deployment(desk):
         desk.grant(deployment_id="dep2")
 
 
+def test_an_account_worth_nothing_allows_nothing(desk, monkeypatch):
+    monkeypatch.setattr(strategy_mandates.strategy_registry, "spec_of", lambda _: SimpleNamespace(leverage_limit_bps=10_000))
+    monkeypatch.setattr(paper_broker, "account_snapshot", lambda *_: {"equity": 0.0})
+    with desk.make() as db, pytest.raises(strategy_mandates.MandateRefused, match="the account is worth nothing"):
+        strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL)
+
+
 @pytest.mark.parametrize("changes", [{"version_id": VERSION_2}, {"price_unit": "USX"}, {"capital": 1000.0}])
 def test_an_allowance_is_for_one_version_unit_and_capital(desk, changes):
     allowed = strategy_mandates.Allowance(VERSION, "USD", CAPITAL, "USD", Decimal(1), Decimal(100_000), SCALE)
@@ -688,7 +695,11 @@ def test_what_the_account_holds_counts_and_an_unusable_rate_refuses(desk, monkey
         order_entry.submit(db, "u", schemas.OrderRequest(asset="AAPL", side="buy", quantity=40))
     monkeypatch.setattr(trading_service, "get_last_price", lambda _: 350.0)        # 10,000 dollars up
     with desk.make() as db:
-        assert strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL).equity == 110_000
+        found = strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL)
+        assert (found.equity, found.most) == (110_000, Decimal("0.0495"))
+        for cap, most in ((0.5, "0.0495"), (0.02, "0.0198")):       # never above 4.5%, and below a lower cap
+            monkeypatch.setattr(strategy_mandates, "PAPER_MAX_POSITION_FRACTION", cap)
+            assert strategy_mandates.allowance(db, "u", VERSION, "USD", CAPITAL).most == Decimal(most)
         for unit, why in (("XAU", "not a currency the paper account holds"), ("EUR", "no usable exchange rate for EUR")):
             monkeypatch.setattr(fx_rates, "current_sheet", lambda: sheet(EUR=None))
             with pytest.raises(strategy_mandates.MandateRefused, match=why):

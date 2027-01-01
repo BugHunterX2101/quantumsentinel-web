@@ -643,6 +643,7 @@ quantumsentinel-web/
 │       ├── holdout_evaluation.py   One-shot holdout grade, research evaluator only
 │       ├── strategy_approvals.py   A person approves a validated version (gate G2)
 │       ├── strategy_deployments.py A person deploys an approved version in shadow (gate G3)
+│       ├── canary.py               What still keeps a shadow deployment from a canary
 │       ├── shadow_runs.py          Shadow sessions: intended orders, provenance, none placed
 │       ├── shadow_scheduler.py     Queues each running deployment's next session as it falls due
 │       ├── proposal_acceptance.py  A person accepts a model's proposed signal

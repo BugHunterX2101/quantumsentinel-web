@@ -197,9 +197,10 @@ LABELS = frozenset({SINGLE_SOURCE, SOURCES_DISAGREE, CURRENCY_MIXED, BARS_UNCHEC
 # Where a session's closes came from (``provenance``, migration 0028).
 # v2 (R7-3c-3): each symbol's ``fallback`` and the session's ``replaced``.
 # v3 (R7-4a): the session's ``carried``.
-PROVENANCE_SCHEME = "qs-shadow-provenance-v3"
+# v4 (R7-B7): each symbol's ``instrument``.
+PROVENANCE_SCHEME = "qs-shadow-provenance-v4"
 # The schemes whose provisional closes a later session continues (``_pending``).
-_PENDING_SCHEMES = frozenset({"qs-shadow-provenance-v2", PROVENANCE_SCHEME})
+_PENDING_SCHEMES = frozenset({"qs-shadow-provenance-v2", "qs-shadow-provenance-v3", PROVENANCE_SCHEME})
 PRIMARY_SOURCE = "yahoo"  # the provider a session's prices are read from (market_data.default_provider)
 FALLBACK_SOURCE = dataset_providers.YahooQuoteCloses.name  # the quote API's closes (the fallback)
 # How long before a session's deadline a close may come from the quote API,
@@ -528,7 +529,9 @@ def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: 
     of ``as_of`` for a symbol, says why in the symbol's check, which leaves
     it single_source. A symbol whose close came from the quote API has its
     ``fallback`` (``_fallback``) and status provisional, whatever its checks
-    say; ``replaced`` starts empty (``shadow_session`` fills it)."""
+    say; ``replaced`` starts empty (``shadow_session`` fills it). Each
+    symbol's ``instrument`` is what the session's datasets say it is
+    (``instruments``), from which canary.py decides what a canary may trade."""
     fallbacks = fallbacks or {}
     checks: dict[tuple[type, str], dict] = {}
     groups: dict[type, list[str]] = {}
@@ -562,7 +565,7 @@ def _cross_check(data: market_data.MarketData, tickers: list[str], instruments: 
         found_checks = [checks[(provider_type, ticker)]
                         for provider_type in SECOND_SOURCES.get(instruments[ticker]["instrument_type"], ())]
         fallback = fallbacks.get(ticker)
-        entries.append({"symbol": ticker, "close": closes[ticker],
+        entries.append({"symbol": ticker, "instrument": dict(instruments[ticker]), "close": closes[ticker],
                         "status": PROVISIONAL if fallback is not None else _status(found_checks),
                         "checks": found_checks, "fallback": fallback})
     return {"scheme": PROVENANCE_SCHEME, "primary": PRIMARY_SOURCE, "tolerance_bp": CROSS_CHECK_TOLERANCE_BP,
@@ -1159,7 +1162,7 @@ def _universe(db: Session, deployment: models.StrategyDeployment) -> list[str]:
 
 
 _PROVENANCE_KEYS = {"scheme", "primary", "tolerance_bp", "symbols", "replaced", "carried"}
-_ENTRY_KEYS = {"symbol", "close", "status", "checks", "fallback"}
+_ENTRY_KEYS = {"symbol", "instrument", "close", "status", "checks", "fallback"}
 _FALLBACK_KEYS = {"source", "dataset_id", "quote_time", "period_start", "anchor"}
 _REPLACED_KEYS = {"symbol", "as_of", "provisional", "dataset_id", "close", "diff_bp"}
 _CARRIED_KEYS = {"symbol", "as_of", "provisional", "dataset_id", "anchor", "close"}
@@ -1192,7 +1195,9 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
                    orders: list[dict], used: list[str], previous: tuple[list[dict], str] | None) -> bool:
     """Whether a job process's ``provenance`` holds together:
 
-    * one entry per symbol of the universe, in its order;
+    * one entry per symbol of the universe, in its order, each with the
+      ``instrument`` the datasets the session read (``used``, the owner's,
+      from PRIMARY_SOURCE) say it is, read back;
     * each entry's checks either none or one per provider of an instrument
       type's SECOND_SOURCES, in that order; each check either compared (its
       dataset one the owner holds from that provider, read back here to hold
@@ -1208,9 +1213,8 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
     * each carried close citing a dataset the owner holds from the quote
       API, read back to hold its quote API's close for the symbol on its
       day, with an anchor before that day; and
-      no dataset the session read (``used``, each then cited as
-      PRIMARY_SOURCE) holding a close of it, so that a published close is
-      never carried in place of being replaced;
+      no dataset the session read holding a close of it, so that a
+      published close is never carried in place of being replaced;
     * when ``previous`` is given (the provisional closes the last recorded
       session leaves, ``_pending``, and the first session of the job
       process's prices), each of those closes of a day from that first
@@ -1305,7 +1309,7 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
             return False
         reads.append((c["dataset_id"], day, c["symbol"], c["provisional"]))
         lacking.append((day, c["symbol"]))
-    if lacking and not all(cite(dataset_id, PRIMARY_SOURCE) for dataset_id in used):
+    if not all(cite(dataset_id, PRIMARY_SOURCE) for dataset_id in used):
         return False
     if previous is not None:
         pending, first = previous
@@ -1341,9 +1345,15 @@ def _provenance_ok(db: Session, user_id: str, provenance, tickers: list[str], as
     except (dataset_format.DatasetError, dataset_format.DatasetIntegrityError) as exc:
         log.error("shadow provenance: a cited dataset could not be read back: %s", exc)
         return False
-    history = [(dataset_id, blobs[dataset_id]) for dataset_id in used] if lacking else []
-    return (all(_closes_on([(dataset_id, blobs[dataset_id])], day).get(symbol, (None, None))[1] == close
-                for dataset_id, day, symbol, close in reads)
+    history = [(dataset_id, blobs[dataset_id]) for dataset_id in used]
+    try:
+        listed = market_data.instruments_of(history)
+    except market_data.MarketDataError as exc:
+        log.error("shadow provenance: %s", exc)
+        return False
+    return (all(entry["instrument"] == listed.get(entry["symbol"]) for entry in entries)
+            and all(_closes_on([(dataset_id, blobs[dataset_id])], day).get(symbol, (None, None))[1] == close
+                    for dataset_id, day, symbol, close in reads)
             and not any(_positive(_closes_on(history, day).get(symbol, (None, None))[1]) for day, symbol in lacking))
 
 

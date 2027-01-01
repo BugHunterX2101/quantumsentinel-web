@@ -244,6 +244,14 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **At the close** the sweeper executes it or ends it, once. It is cancelled if the deployment was stopped, the mandate's key was revoked or a kill switch covers it. It expires if no sweep ran within 15 minutes. From the close on nobody can cancel it: they could have seen the price.
   - **Afterwards** it is booked at the close the deployment's next session recorded, if the API reads the same within 1%, for both days and in the same currency. If no session recorded that close by the next one's deadline, the API books it at its own reading: a deployment stopped after the close runs no more sessions, and stopping it does not take the order back.
   - **It expires unfilled** if that close is more than 10% from the one it was sized at, or if after that deadline two attempts a minute apart still cannot confirm it.
+- **Whether a deployment has earned a canary** is read from its sessions, by [`canary.py`](../backend/services/canary.py) (`GET /api/research/strategy-deployments/{deployment_id}/canary`). Nothing can start one yet. It is ready when none of these holds:
+  - **Its version:** the reasons above, except `instruments_not_determined`.
+  - **Its record:** fewer than 20 sessions in a row on time (`too_few_sessions`). A late session starts the count again, and while one is overdue (`session_overdue`) none counts. A stopped deployment is `not_running`.
+  - **What it trades,** as each of those sessions recorded it:
+    - something other than shares, ETFs and crypto (`instrument_not_tradeable`);
+    - prices in more than one unit (`mixed_currency`), pounds and pence included, because a strategy adds its prices up as they are;
+    - a currency the paper account does not hold (`currency_not_supported`).
+    - Sessions recorded before this release do not say, so they give `instruments_not_determined` until 20 later ones exist.
 - **Browser session only**, as for approvals.
 
 ## 10. Shadow sessions
@@ -301,12 +309,13 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
     - each symbol's checks name either no source or all of an instrument type's second sources, in their order, so a job process cannot pick which of them a symbol is checked against;
     - each comparison is recomputed;
     - each status and label follows from its checks;
+    - each symbol's `instrument` is the one the datasets the session read give it, read back from them;
     - each order is sized at the recorded close;
     - the owner holds each cited dataset, from that source;
     - each compared close is read back from the dataset it cites, for that symbol and day;
     - each provisional close is read back from its quote-API dataset, and the session's replacements are exactly the last session's provisional closes, each read back from a history dataset the session read.
   - So a `verified` or `disagree` status rests on stored bars. A check that says why nothing was compared is the job process's word: the job process does the fetching, so it can leave a symbol `single_source` but cannot make one `verified`. The close a session ran on is the job process's, as its orders and end state are.
-  - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none. Scheme `qs-shadow-provenance-v2` adds each symbol's `fallback` and the session's `replaced`, and v3 the session's `carried`; earlier sessions keep theirs, and the provisional closes of a v2 session are still carried or replaced.
+  - The database holds every session written since migration 0028 to carrying a provenance. Sessions recorded before it have none. Scheme `qs-shadow-provenance-v2` adds each symbol's `fallback` and the session's `replaced`, v3 the session's `carried`, and v4 each symbol's `instrument` (its type, exchange and currency); earlier sessions keep theirs, and the provisional closes of a v2 or v3 session are still carried or replaced.
 - **A close from the quote API (the fallback).**
   - Yahoo's history API can publish a session's close late: at 07:30 UTC on 2026-12-18, LSE and XETRA stocks still had a row for the 17th with no close. A session waits for it (`409`), and the scheduler retries.
   - Within the last two hours before the session's deadline (`FALLBACK_LEAD`), a symbol whose history API still has no close takes the quote API's previous close instead. That close is the session's close once the next session has opened and traded; before that it is the close of the day before. So it is taken only when:

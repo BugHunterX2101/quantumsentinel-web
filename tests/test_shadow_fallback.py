@@ -527,9 +527,10 @@ def test_a_carried_close_whose_anchor_left_the_window_does_not_stop_the_deployme
     assert view["result"]["previous_as_of"] == FILL
 
 
-def test_the_provisional_closes_of_a_v2_session_are_still_pending():
-    """Sessions recorded before carrying existed (scheme v2) hand their
-    provisional closes on, so the upgrade loses none; v1 has none."""
+def test_the_provisional_closes_of_an_older_session_are_still_pending():
+    """Sessions recorded before carrying existed (scheme v2) or before the
+    instruments were recorded (v3) hand their provisional closes on, so the
+    upgrade loses none; v1 has none."""
     fallback = {"source": "yahoo_quote", "dataset_id": "ds-q", "quote_time": "t", "period_start": "t",
                 "anchor": {"as_of": "2024-03-19", "close": 20.0}}
     symbols = [{"symbol": "AAA", "close": 1.0, "status": "single_source", "checks": [], "fallback": None},
@@ -538,9 +539,10 @@ def test_the_provisional_closes_of_a_v2_session_are_still_pending():
     assert shadow_runs._pending(v2, "2024-03-20") == [_pending()]
     assert shadow_runs._anchors(v2) == {"BBB": ["2024-03-19", 20.0]}
     assert shadow_runs._pending({**v2, "scheme": "qs-shadow-provenance-v1"}, "2024-03-20") == []
-    v3 = {**v2, "scheme": shadow_runs.PROVENANCE_SCHEME,
-          "carried": [{**_pending("2024-03-18"), "close": 9.0}]}
-    assert shadow_runs._pending(v3, "2024-03-20") == [_pending("2024-03-18"), _pending()]
+    for scheme in ("qs-shadow-provenance-v3", shadow_runs.PROVENANCE_SCHEME):
+        later = {**v2, "scheme": scheme, "carried": [{**_pending("2024-03-18"), "close": 9.0}]}
+        assert shadow_runs._pending(later, "2024-03-20") == [_pending("2024-03-18"), _pending()]
+        assert shadow_runs._anchors(later) == {"BBB": ["2024-03-19", 20.0]}
 
 
 def engine_starts(monkeypatch) -> list:

@@ -98,7 +98,7 @@ def test_a_validation_records_a_signed_manifest_of_what_its_verdict_was_reached_
         "matrix_id": verdict_row.matrix_id,
         "verdict": {"passed": False, "scheme": "qs-verdict-json-sha256-v1",
                     "sha256": hashlib.sha256(verdict_text.encode()).hexdigest()},
-        "engine_version": "qs-event-engine-1",
+        "engine_version": "qs-event-engine-2",
         "dependency_lock_sha256": hashlib.sha256(requirements).hexdigest(),
         "code_commit": git_head(),
         "signing_key_id": key.key_id,
@@ -420,7 +420,7 @@ def test_an_unreadable_dependency_lock_is_recorded_as_none(monkeypatch):
 
 def test_the_event_engines_version_is_pinned():
     """Bump it, and this test, whenever what a strategy run computes changes."""
-    assert event_simulator.ENGINE_VERSION == "qs-event-engine-1"
+    assert event_simulator.ENGINE_VERSION == "qs-event-engine-2"
 
 
 # --------------------------------------------------------------------------

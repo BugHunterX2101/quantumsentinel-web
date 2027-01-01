@@ -44,7 +44,8 @@ log = logging.getLogger(__name__)
 # (services/validation_manifest.py). Bump it whenever what a strategy run
 # computes changes (fills, costs, sizing, the returns it reports), so a
 # verdict names the engine that reached it.
-ENGINE_VERSION = "qs-event-engine-1"
+# 2: a sell borrows only the shares it sells short; 1 charged every sell.
+ENGINE_VERSION = "qs-event-engine-2"
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +99,7 @@ class FillEvent:
     fill_price: float = 0.0        # execution price
     commission: float = 0.0        # total commission
     slippage: float = 0.0          # total slippage cost
-    borrow_cost: float = 0.0       # daily borrow cost if short
+    borrow_cost: float = 0.0       # first day's borrow on shares sold short
 
 
 # ---------------------------------------------------------------------------
@@ -115,8 +116,10 @@ class TransactionCostModel:
 
     def compute_fill(self, order: OrderEvent,
                      market: MarketEvent,
-                     daily_vol: float = 0.01) -> FillEvent:
-        """Compute realistic fill price with commission + slippage."""
+                     daily_vol: float = 0.01,
+                     held: float = 0.0) -> FillEvent:
+        """Compute realistic fill price with commission + slippage. ``held``
+        is the position the order fills against."""
         qty = order.quantity
         direction = 1 if qty > 0 else -1
 
@@ -140,11 +143,11 @@ class TransactionCostModel:
         # already embedded in fill_price and must not be deducted twice.
         slippage = abs(qty) * (spread_cost + impact_cost)
 
-        # Borrow cost for short positions (daily)
-        borrow_cost = 0.0
-        if qty < 0:
-            daily_borrow = self.borrow_rate_annual / 252
-            borrow_cost = abs(qty) * fill_price * daily_borrow
+        # First day's borrow, on the shares this fill sells short: not on the
+        # part of a sell that closes a long, nor on a short already open
+        # (Portfolio.accrue_borrow charges that one each day).
+        newly_short = max(0.0, -(held + qty)) - max(0.0, -held)
+        borrow_cost = max(0.0, newly_short) * fill_price * (self.borrow_rate_annual / 252)
 
         return FillEvent(
             timestamp=order.timestamp,
@@ -801,7 +804,8 @@ def run_event_backtest(
                     rets = np.diff(h_arr) / np.maximum(h_arr[:-1], 1e-9)
                     daily_vol = max(float(np.std(rets, ddof=1)), 1e-6)
 
-                fill = cost_model.compute_fill(order, mkt, daily_vol)
+                current_pos = portfolio.positions.get(order.ticker, 0.0)
+                fill = cost_model.compute_fill(order, mkt, daily_vol, current_pos)
 
                 # Check leverage constraint: the post-trade gross exposure,
                 # not merely the pre-trade account state. An order that would
@@ -820,7 +824,6 @@ def run_event_backtest(
                     projected_notional += abs(fill.quantity) * current_prices.get(order.ticker, 0.0)
                 projected_gross = projected_notional / equity
                 if projected_gross > portfolio.leverage_limit + 1e-9:
-                    current_pos = portfolio.positions.get(order.ticker, 0.0)
                     if current_pos * fill.quantity >= 0:
                         continue  # opens or adds: skip, over leverage limit
                     if abs(fill.quantity) > abs(current_pos):
@@ -834,11 +837,10 @@ def run_event_backtest(
                             order_type=order.order_type,
                             limit_price=order.limit_price,
                         )
-                        fill = cost_model.compute_fill(capped_order, mkt, daily_vol)
+                        fill = cost_model.compute_fill(capped_order, mkt, daily_vol, current_pos)
 
                 # Check short selling constraint
                 if fill.quantity < 0 and not portfolio.allow_short:
-                    current_pos = portfolio.positions.get(order.ticker, 0.0)
                     if current_pos + fill.quantity < 0:
                         # Flatten only, no new short. Recompute the fill
                         # (not just quantity) so commission/slippage/borrow
@@ -851,7 +853,7 @@ def run_event_backtest(
                             order_type=order.order_type,
                             limit_price=order.limit_price,
                         )
-                        fill = cost_model.compute_fill(capped_order, mkt, daily_vol)
+                        fill = cost_model.compute_fill(capped_order, mkt, daily_vol, current_pos)
 
                 if abs(fill.quantity) > 1e-6:
                     portfolio.process_fill(fill)

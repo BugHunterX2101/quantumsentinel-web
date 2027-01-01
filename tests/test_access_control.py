@@ -261,8 +261,13 @@ class TestKillSwitchAuthorization:
         monkeypatch.setattr(main, "_redis_client", _SwitchRedis() if request.param else None)
 
         def send(caller, enabled, identifier=None):
-            return asyncio.run(main.manage_kill_switch(
-                schemas.KillSwitchRequest(scope="user", identifier=identifier, enabled=enabled), user=caller, db=db))
+            try:
+                return asyncio.run(main.manage_kill_switch(schemas.KillSwitchRequest(
+                    scope="user", identifier=identifier, enabled=enabled), user=caller, db=db))
+            finally:
+                if request.param:                   # as if another process had done it
+                    order_security._KILL_SWITCHES.clear()
+                    redis_store._mem_kill_switches.clear()
 
         def listed(caller):
             found = asyncio.run(main.list_kill_switches_endpoint(user=caller))["kill_switches"]

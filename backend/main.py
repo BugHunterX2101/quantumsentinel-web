@@ -310,11 +310,12 @@ def sweep_open_orders_once() -> int:
             db = SessionLocal()
             try:
                 settled = 0
-                for trade, outcome in paper_broker.process_open_orders(db):
-                    if outcome.status == "NOT_OPEN":
-                        continue
-                    order_entry.record_outcome(db, trade, outcome.reason)
-                    settled += 1
+                for settle in (paper_broker.process_open_orders, paper_broker.reject_abandoned_orders):
+                    for trade, outcome in settle(db):
+                        if outcome.status == "NOT_OPEN":
+                            continue
+                        order_entry.record_outcome(db, trade, outcome.reason)
+                        settled += 1
                 return settled
             finally:
                 db.close()
@@ -3155,7 +3156,7 @@ def _is_admin(user: models.User) -> bool:
 
 @app.post("/api/risk/kill-switch")
 async def manage_kill_switch(
-    body: dict,
+    body: schemas.KillSwitchRequest,
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -3166,16 +3167,14 @@ async def manage_kill_switch(
     switch is self-service: anyone may halt their OWN trading, but targeting
     another account is an operator action.
     """
-    scope = body.get("scope", "global")
-    identifier = body.get("identifier")
-    enabled = body.get("enabled", True)
-    if scope not in {"global", "user", "asset"}:
-        raise HTTPException(400, "scope must be global, user, or asset")
+    scope, identifier, enabled = body.scope, body.identifier, body.enabled
     if scope == "user":
         if identifier is None:
             identifier = user.id
         if identifier != user.id and not _is_admin(user):
             raise HTTPException(403, "not permitted to set a kill switch for another user")
+        if enabled and db.get(models.User, identifier) is None:
+            raise HTTPException(404, "no such user")
     elif not _is_admin(user):
         raise HTTPException(403, f"{scope} kill switches require operator privileges")
     if _redis_client:

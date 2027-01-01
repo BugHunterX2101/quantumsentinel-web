@@ -2,7 +2,7 @@
 import datetime as dt
 from decimal import Decimal
 from typing import Annotated, Any, Literal
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, FiniteFloat, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, FiniteFloat, StrictBool, field_validator, model_validator
 import re
 
 # ---------------------------------------------------------------------------
@@ -372,6 +372,25 @@ class OrderRequest(BaseModel):
         if not re.fullmatch(r"[A-Z0-9.\-]{1,20}", value):
             raise ValueError("asset must be a valid ticker symbol (letters, digits, '.', '-')")
         return value
+
+
+class KillSwitchRequest(BaseModel):
+    """A switch to set or clear. Only one that an order is checked against is
+    valid, as a switch that stops nothing would be taken for a halt."""
+    model_config = ConfigDict(extra="forbid")
+    scope: Literal["global", "user", "asset"] = "global"
+    identifier: str | None = None       # no user's: the caller
+    enabled: StrictBool = True
+
+    @model_validator(mode="after")
+    def names_what_it_stops(self):
+        if self.scope == "global" and self.identifier is not None:
+            raise ValueError("a global switch stops everything; it takes no identifier")
+        if self.scope == "asset":
+            if self.identifier is None:
+                raise ValueError("identifier must name the asset to stop")
+            self.identifier = OrderRequest.normalized_asset(self.identifier)
+        return self
 
 
 # Whether the paper account can hold it is for the route to check

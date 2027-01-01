@@ -3179,8 +3179,9 @@ async def manage_kill_switch(
     Platform-wide (`global`) and per-asset switches halt trading for every
     user, so they are restricted to configured operators. A `user`-scoped
     switch is self-service: anyone may halt their OWN trading, but targeting
-    another account is an operator action, and only an operator clears a halt
-    that an operator set.
+    another account is an operator action. A `deployment` switch halts the
+    orders of one strategy deployment, for its user or an operator to set.
+    Only an operator clears a halt that an operator set.
     """
     scope, identifier, enabled = body.scope, body.identifier, body.enabled
     switches = [scope]
@@ -3191,16 +3192,24 @@ async def manage_kill_switch(
             raise HTTPException(403, "not permitted to set a kill switch for another user")
         if enabled and db.get(models.User, identifier) is None:
             raise HTTPException(404, "no such user")
-        if not enabled and _is_admin(user):
-            switches = [scope, order_security.OPERATOR_HALT]
-        elif enabled and identifier != user.id:
-            switches = [order_security.OPERATOR_HALT]
-        elif not enabled and (await redis_store.is_kill_switch_active(
-                _redis_client, order_security.OPERATOR_HALT, identifier) if _redis_client
-                else (order_security.OPERATOR_HALT, identifier) in order_security._KILL_SWITCHES):
-            raise HTTPException(403, "an operator halted this account's trading, and only an operator can clear that")
+        owner = identifier
+    elif scope == "deployment":
+        deployment = db.get(models.StrategyDeployment, identifier)
+        if deployment is None or deployment.action != strategy_deployments.STARTED or (
+                deployment.user_id != user.id and not _is_admin(user)):
+            raise HTTPException(404, "no such deployment")
+        owner = deployment.user_id
     elif not _is_admin(user):
         raise HTTPException(403, f"{scope} kill switches require operator privileges")
+    halt = order_security.OPERATOR_HALTS.get(scope)
+    if halt is not None and enabled and owner != user.id:
+        switches = [halt]
+    elif halt is not None and not enabled:
+        if _is_admin(user):
+            switches = [scope, halt]
+        elif (await redis_store.is_kill_switch_active(_redis_client, halt, identifier) if _redis_client
+              else (halt, identifier) in order_security._KILL_SWITCHES):
+            raise HTTPException(403, "an operator set this halt, and only an operator can clear it")
     for switch in switches:
         if _redis_client:
             await order_security.set_kill_switch_async(_redis_client, switch, identifier, enabled)
@@ -3213,26 +3222,28 @@ async def manage_kill_switch(
 
 
 @app.get("/api/risk/kill-switch")
-async def list_kill_switches_endpoint(user: models.User = Depends(get_current_user)):
+async def list_kill_switches_endpoint(user: models.User = Depends(get_current_user),
+                                      db: Session = Depends(get_db)):
     """List active kill switches.
 
-    Non-operators see only switches that affect them (global, their own
-    asset-agnostic user switch); the raw list is withheld because a
-    `user`-scoped entry discloses another account's id. ``set_by`` says whose
-    a switch is to clear: the `user`'s own, or an `operator`'s.
+    Non-operators see only switches that affect them: the global one, those
+    for assets, and their own and their deployments'. The others disclose the
+    ids of other accounts and of what those run. ``set_by`` says whose a
+    switch is to clear: the `user`'s own, or an `operator`'s.
     """
     if _redis_client:
         switches = await redis_store.list_kill_switches(_redis_client)
     else:
         switches = [{"scope": s, "identifier": i} for s, i in order_security._KILL_SWITCHES]
-    halt = order_security.OPERATOR_HALT
-    switches = [{"scope": "user" if s["scope"] == halt else s["scope"], "identifier": s["identifier"],
-                 "set_by": "user" if s["scope"] == "user" else "operator"} for s in switches]
+    halted = {halt: scope for scope, halt in order_security.OPERATOR_HALTS.items()}
+    switches = [{"scope": halted.get(s["scope"], s["scope"]), "identifier": s["identifier"],
+                 "set_by": "user" if s["scope"] in order_security.OPERATOR_HALTS else "operator"} for s in switches]
     if not _is_admin(user):
-        switches = [
-            s for s in switches
-            if s.get("scope") != "user" or s.get("identifier") == user.id
-        ]
+        named = [s["identifier"] for s in switches if s["scope"] == "deployment"]
+        theirs = {("user", user.id)} | {("deployment", i) for i in db.scalars(select(models.StrategyDeployment.id).where(
+            models.StrategyDeployment.user_id == user.id, models.StrategyDeployment.id.in_(named)))}
+        switches = [s for s in switches
+                    if s["scope"] not in ("user", "deployment") or (s["scope"], s["identifier"]) in theirs]
     return {"kill_switches": switches}
 
 

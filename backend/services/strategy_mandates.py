@@ -33,6 +33,10 @@ All of a user's deployments together place at most MAX_ORDERS_PER_MINUTE. They
 do not wait for each other, so orders at the same moment can pass it by as
 many as there are.
 
+Last, no kill switch covers it: everything, the user, the asset or this
+deployment. Redis has those, so one set after the check lets the order at
+hand through and stops the next.
+
 An order of a deployment is named by what it is for, a deployment, a session
 and a symbol (``order_id``), so it cannot be placed twice: the same intent
 again is the order already placed.
@@ -239,10 +243,11 @@ def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
 
 
 def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, cost: int, currency: str,
-           price: float) -> models.StrategyMandate:
+           price: float, redis_client) -> models.StrategyMandate:
     """The mandate ``req`` may be placed under now, worth ``cost`` millionths
     of ``currency`` with the market at ``price``. It holds until this
-    transaction ends; the caller stores the order in it. Raises HTTPException or AlreadyPlaced."""
+    transaction ends; the caller stores the order in it. ``redis_client`` is
+    the app's own, None without Redis. Raises HTTPException or AlreadyPlaced."""
     deployment = db.get(models.StrategyDeployment, intent.deployment_id)
     if (deployment is None or deployment.user_id != user_id or deployment.action != strategy_deployments.STARTED
             or deployment.mode != CANARY):
@@ -252,6 +257,9 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
     before = placed(db, user_id, intent, req)
     if before is not None:
         raise AlreadyPlaced(before)
+    if order_security.kill_switch_set([("global", None), ("user", user_id), ("asset", req.asset),
+                                       ("deployment", deployment.id)], redis_client):
+        raise HTTPException(423, "a kill switch covers this deployment's orders")
     mandate = db.execute(select(models.StrategyMandate).where(
         models.StrategyMandate.deployment_id == deployment.id)).scalar_one_or_none()
     if mandate is None:

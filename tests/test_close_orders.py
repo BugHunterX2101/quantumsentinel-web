@@ -168,6 +168,16 @@ def test_an_order_is_booked_only_at_a_close_this_process_finds_too(desk, monkeyp
     assert _cash(desk) == (100_000, 0) and close_orders._retry_at == {}
 
 
+def test_an_order_is_booked_at_the_close_its_deployment_recorded(desk, monkeypatch):
+    """Not at the slightly different one this process finds, so the order and the session agree."""
+    desk.grant()
+    desk.place()
+    with monkeypatch.context() as patch:
+        patch.setattr(close_orders, "_read", _bars(sized=100.0, filled=100.5))
+        assert desk.fills() == [("AAPL", "FILLED", None)]
+    assert _cash(desk) == (100_000 - 1_000, 0)
+
+
 def test_a_close_that_could_not_be_confirmed_is_asked_for_again_a_minute_later(desk, monkeypatch):
     desk.grant()
     desk.place()

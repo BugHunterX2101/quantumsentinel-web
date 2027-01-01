@@ -20,35 +20,26 @@ cd "$(git rev-parse --show-toplevel)"
 QS_CODE_COMMIT=$(git rev-parse HEAD)
 export QS_CODE_COMMIT
 
-OLD=(docker compose -p qsci -f "$RUNNER_TEMP/compose.superuser.yml" --project-directory . --env-file .env.production)
-NEW=(docker compose -p qsci -f docker-compose.production.yml --env-file .env.production)
+# Some runners have their own listener on 127.0.0.2:443 (GitHub's outbound-proxy), and
+# nginx cannot publish port 443 on every address beside it. Here it publishes on
+# 127.0.0.1 only, which is all this script connects to. tests/test_production_compose.py
+# holds the production file's own ports.
+PORTS="$RUNNER_TEMP/compose.ports.yml"
+cat > "$PORTS" <<'EOF'
+services:
+  nginx:
+    ports: !override
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+EOF
+OLD=(docker compose -p qsci -f "$RUNNER_TEMP/compose.superuser.yml" -f "$PORTS" --project-directory . --env-file .env.production)
+NEW=(docker compose -p qsci -f docker-compose.production.yml -f "$PORTS" --env-file .env.production)
 
 ready() {
   for _ in $(seq 1 60); do
     curl -skf https://localhost/health/ready > /dev/null && return 0
     sleep 5
   done
-  return 1
-}
-# On some runners the first nginx start fails because something outside this
-# script holds port 443, before any container here has used it. On exactly that
-# error, print what holds the port, wait for it to be free and try once more.
-# Any other failure, or a port that stays taken, fails as before.
-first_up() {
-  local log="$RUNNER_TEMP/first_up.log"
-  "${OLD[@]}" up -d --build 2>&1 | tee "$log" && return 0
-  grep -q "failed to bind host port .*:443/tcp: address already in use" "$log" || return 1
-  for _ in $(seq 1 30); do
-    echo "sockets on port 443:"
-    sudo ss -Htanp "sport = :443" | tee "$RUNNER_TEMP/port_443.txt"
-    if [ ! -s "$RUNNER_TEMP/port_443.txt" ]; then
-      echo "::warning::port 443 was taken at the first nginx start and is free now; trying once more"
-      "${OLD[@]}" up -d
-      return
-    fi
-    sleep 2
-  done
-  echo "port 443 is still taken"
   return 1
 }
 sessions() {
@@ -116,6 +107,7 @@ backup_pass() {
 }
 
 echo "::group::Image, TLS certificate and a generated production environment"
+echo "the runner's own listeners on port 443: $(sudo ss -Hltnp "sport = :443")"
 docker build -q -t quantumsentinel-web:production . > /dev/null
 mkdir -p deploy/tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
@@ -178,7 +170,7 @@ EOF
 echo "::endgroup::"
 
 echo "::group::A. the superuser-era stack"
-first_up
+"${OLD[@]}" up -d --build
 ready
 python3 .github/scripts/compose_smoke.py seed era-a@example.com
 echo "sessions: $(sessions)"

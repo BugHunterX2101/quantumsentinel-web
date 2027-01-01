@@ -127,6 +127,8 @@
   container therefore serialise on one lock, and the lock is released when
   the links commit. Pending events are appended in batches, one lock per
   batch.
+- An operator's halt of a user or of their deployment is a kill switch beside
+  the user's own, so the user cannot clear it. An operator can clear both.
 - Kill switches are stored in Redis (`qs:risk:kill:*`) for multi-worker
   consistency and audit-logged for compliance. Every process goes by Redis
   alone, so a switch set through one and cleared through another is cleared

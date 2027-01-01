@@ -371,7 +371,8 @@ def test_a_deployment_s_switch_stops_its_orders_and_no_others(desk, monkeypatch)
     assert desk.place()["status"] == "FILLED"                       # what was refused can be placed later
 
 
-@pytest.mark.parametrize("switch", [("global", None), ("user", "u"), ("asset", "AAPL"), ("deployment", "dep")])
+@pytest.mark.parametrize("switch", [("global", None), ("user", "u"), ("asset", "AAPL"), ("deployment", "dep"),
+                                    ("operator_user", "u"), ("operator_deployment", "dep")])
 def test_a_switch_set_while_an_order_is_checked_stops_it(desk, monkeypatch, switch):
     """Its price and its rates are fetched in between."""
     desk.grant()
@@ -404,6 +405,9 @@ class _Redis:
     def __init__(self):
         self.keys = set()
 
+    async def exists(self, key):
+        return int(key in self.keys)
+
     async def set(self, key, _value):
         self.keys.add(key)
 
@@ -424,14 +428,19 @@ def test_a_deployment_s_user_and_an_operator_switch_it_and_nobody_else_learns_of
 
     def switch(user_id, identifier="dep", enabled=True):
         with desk.make() as db:
-            return asyncio.run(main.manage_kill_switch(
-                schemas.KillSwitchRequest(scope="deployment", identifier=identifier, enabled=enabled),
-                user=db.get(models.User, user_id), db=db))
+            try:
+                return asyncio.run(main.manage_kill_switch(
+                    schemas.KillSwitchRequest(scope="deployment", identifier=identifier, enabled=enabled),
+                    user=db.get(models.User, user_id), db=db))
+            finally:
+                if redis:                                           # as if another process had done it
+                    order_security._KILL_SWITCHES.clear()
+                    redis_store._mem_kill_switches.clear()
 
     def listed(user_id):
         with desk.make() as db:
             found = asyncio.run(main.list_kill_switches_endpoint(user=db.get(models.User, user_id), db=db))
-            return sorted((s["scope"], s["identifier"]) for s in found["kill_switches"])
+            return sorted((s["scope"], s["identifier"], s["set_by"]) for s in found["kill_switches"])
 
     with desk.make() as db:
         db.add(models.User(id="ops", email="ops@example.com", password_hash="x", role="risk_admin"))
@@ -442,11 +451,21 @@ def test_a_deployment_s_user_and_an_operator_switch_it_and_nobody_else_learns_of
                 switch(user_id, identifier, enabled)
             assert (refusal.value.status_code, refusal.value.detail) == (404, "no such deployment")
     assert switch("u") == {"scope": "deployment", "identifier": "dep", "enabled": True}
-    assert listed("u") == listed("ops") == [("deployment", "dep")]
+    assert listed("u") == listed("ops") == [("deployment", "dep", "user")]
     assert listed("other") == []
     switch("ops", enabled=False)
     assert listed("u") == []
+    switch("u")
     switch("ops")
+    assert listed("u") == [("deployment", "dep", "operator"), ("deployment", "dep", "user")]
+    assert listed("other") == []
+    with pytest.raises(HTTPException, match="only an operator can clear it") as refusal:
+        switch("u", enabled=False)
+    assert refusal.value.status_code == 403
+    assert len(listed("u")) == 2
+    switch("ops", enabled=False)                                    # clears both
+    assert listed("ops") == []
+    switch("u")
     desk.stop()
     with desk.make() as db:                                         # the row of a stop runs nothing
         stop = db.query(models.StrategyDeployment).filter_by(action="stopped").one().id

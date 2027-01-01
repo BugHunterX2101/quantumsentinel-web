@@ -30,13 +30,14 @@ PROTOCOL = "QS-ORDER-V1"
 MAX_ENVELOPE_TTL_SECONDS = 300
 _GENESIS_HASH = "0" * 64
 
+# What an operator halts of a user's: their trading, or one deployment. Each is
+# a switch beside the one the user sets, so that clearing theirs cannot clear
+# it, even at the same moment.
+OPERATOR_HALTS = {"user": "operator_user", "deployment": "operator_deployment"}
+KILL_SCOPES = ("global", "user", "asset", "deployment", *OPERATOR_HALTS.values())
 # This process's own record of the switches, for when there is no Redis to ask
 # (development). Redis has the switches of every process.
 _KILL_SWITCHES: set[tuple[str, str | None]] = set()
-# A user's trading halted by an operator. It is a switch beside the one the
-# user sets, so that clearing theirs cannot clear it, even at the same moment.
-OPERATOR_HALT = "operator_user"
-_SCOPES = frozenset({"global", "user", "asset", OPERATOR_HALT})
 
 
 def _decimal(value: float | Decimal | None) -> str | None:
@@ -222,12 +223,12 @@ async def assert_risk_gate_async(*, user_id: str, asset: str, side: str, quantit
 
 
 def _with_halts(switches: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
-    return [*switches, *((OPERATOR_HALT, name) for scope, name in switches if scope == "user")]
+    return [*switches, *((OPERATOR_HALTS[scope], name) for scope, name in switches if scope in OPERATOR_HALTS)]
 
 
 def kill_switch_set(switches: list[tuple[str, str | None]], redis_client=None) -> bool:
     """Whether any of ``switches``, each a scope and an identifier, is set. A
-    user's is set if they or an operator set it.
+    user's or a deployment's is set if its user or an operator set it.
 
     Redis alone answers when there is one: this process may have set a switch
     that another has cleared since. Raises a 503 in production when Redis
@@ -263,8 +264,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
                                  enabled: bool = True) -> None:
     """Set or clear a kill switch (async, Redis-backed)."""
     from . import redis_store
-    if scope not in _SCOPES:
-        raise ValueError(f"scope must be one of {', '.join(sorted(_SCOPES))}")
+    if scope not in KILL_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(KILL_SCOPES)}")
     normalized_id = identifier.upper() if scope == "asset" and identifier else identifier
     await redis_store.set_kill_switch(redis_client, scope, normalized_id, enabled)
     # Also update in-memory for sync fallback
@@ -277,8 +278,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
 
 def set_kill_switch(scope: str, identifier: str | None = None, enabled: bool = True) -> None:
     """Set or clear a kill switch (sync, in-memory only — for dev/tests)."""
-    if scope not in _SCOPES:
-        raise ValueError(f"scope must be one of {', '.join(sorted(_SCOPES))}")
+    if scope not in KILL_SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(KILL_SCOPES)}")
     value = (scope, identifier.upper() if scope == "asset" and identifier else identifier)
     if enabled:
         _KILL_SWITCHES.add(value)

@@ -228,6 +228,7 @@ class TestKillSwitchAuthorization:
 
     @pytest.mark.parametrize("body", [
         {"scope": "global", "identifier": "all"}, {"scope": "asset"}, {"scope": "asset", "identifier": " "},
+        {"scope": "deployment"}, {"scope": "deployment", "identifier": ""},
         {"scope": "asset", "identifier": "AAPL, MSFT"}, {"scope": "global", "enabled": "false"},
         {"scope": "global", "enable": False}, {"scope": "account"}])
     def test_a_switch_that_would_stop_nothing_or_not_what_was_meant_is_refused(self, body):
@@ -270,7 +271,7 @@ class TestKillSwitchAuthorization:
                     redis_store._mem_kill_switches.clear()
 
         def listed(caller):
-            found = asyncio.run(main.list_kill_switches_endpoint(user=caller))["kill_switches"]
+            found = asyncio.run(main.list_kill_switches_endpoint(user=caller, db=db))["kill_switches"]
             return sorted((s["scope"], s["identifier"], s["set_by"]) for s in found)
 
         def halted(user):
@@ -338,9 +339,10 @@ class TestKillSwitchAuthorization:
         assert switch.listed(user) == []
         assert switch.listed(operator) == [("user", other.id, "operator")]
 
-    def test_the_halts_own_name_is_no_scope_of_the_route(self):
+    @pytest.mark.parametrize("halt", order_security.OPERATOR_HALTS.values())
+    def test_the_halts_own_name_is_no_scope_of_the_route(self, halt):
         with pytest.raises(ValueError):
-            schemas.KillSwitchRequest(scope=order_security.OPERATOR_HALT, identifier="u")
+            schemas.KillSwitchRequest(scope=halt, identifier="u")
 
     def test_listing_hides_other_users_switches(self, db, monkeypatch):
         """A user-scoped entry discloses another account's id."""
@@ -351,7 +353,7 @@ class TestKillSwitchAuthorization:
         order_security._KILL_SWITCHES.add(("user", user.id))
         order_security._KILL_SWITCHES.add(("global", None))
 
-        result = asyncio.run(main.list_kill_switches_endpoint(user=user))
+        result = asyncio.run(main.list_kill_switches_endpoint(user=user, db=db))
         identifiers = {s["identifier"] for s in result["kill_switches"]}
         assert "someone-elses-id" not in identifiers
         assert user.id in identifiers

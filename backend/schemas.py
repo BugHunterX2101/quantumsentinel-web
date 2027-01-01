@@ -378,7 +378,7 @@ class KillSwitchRequest(BaseModel):
     """A switch to set or clear. Only one that an order is checked against is
     valid, as a switch that stops nothing would be taken for a halt."""
     model_config = ConfigDict(extra="forbid")
-    scope: Literal["global", "user", "asset"] = "global"
+    scope: Literal["global", "user", "asset", "deployment"] = "global"
     identifier: str | None = None       # no user's: the caller
     enabled: StrictBool = True
 
@@ -390,6 +390,8 @@ class KillSwitchRequest(BaseModel):
             if self.identifier is None:
                 raise ValueError("identifier must name the asset to stop")
             self.identifier = OrderRequest.normalized_asset(self.identifier)
+        if self.scope == "deployment" and not self.identifier:
+            raise ValueError("identifier must name the deployment to stop")
         return self
 
 

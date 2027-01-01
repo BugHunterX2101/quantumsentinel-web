@@ -319,7 +319,12 @@ class OrderSecurityRecord(Base):
 
 
 class IdempotencyRecord(Base):
-    """Stores the first response for a caller supplied idempotency key."""
+    """Stores the first response for a caller supplied idempotency key.
+
+    ``id`` is that of the order the key was used for, stored in the same
+    transaction. While ``response_json`` is null, the order itself says what
+    became of it. A record without an order is one that an earlier release
+    left behind when its process ended."""
     __tablename__ = "idempotency_records"
     __table_args__ = (UniqueConstraint("user_id", "idempotency_key", name="uq_idempotency_user_key"),)
 

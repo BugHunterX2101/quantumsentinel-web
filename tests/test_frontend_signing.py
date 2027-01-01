@@ -264,8 +264,9 @@ def test_the_refusals_are_the_backend_s(monkeypatch, make_engine):
         status, detail = answer(closed)
         assert status == 409 and detail.endswith(ANSWERS["CLOSED_MARKET"])     # it starts with how old the price is
         assert answer(missing) == (503, ANSWERS["NO_PRICE"])
-        order_security.reserve_idempotency(db, user.id, "refusal_12345",
-                                           order_security.request_hash(order.model_dump(exclude={"signature"})))
+        order_security.claim_idempotency(db, user.id, "refusal_12345",
+                                         order_security.request_hash(order.model_dump(exclude={"signature"})), "o1")
+        db.commit()
         assert answer(missing) == (409, ANSWERS["IN_PROGRESS"])
     finally:
         db.close()

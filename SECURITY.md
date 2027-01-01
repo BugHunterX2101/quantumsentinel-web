@@ -63,7 +63,9 @@
   scale, what it comes to and the end before it signs, and signs nothing if
   the server's text differs from its own.
 - Order retries use `Idempotency-Key`; reusing a key with a different payload
-  is rejected. Audit entries are ML-DSA signed and linked in a signed SHA-256
+  is rejected. The key is stored in the same transaction as the order, so a
+  server that stops half way leaves both or neither, and a retry after that
+  cannot place the order twice. Audit entries are ML-DSA signed and linked in a signed SHA-256
   hash chain to make modification, deletion, or reordering detectable.
 - **Per-message AEAD**: `backend/crypto/message_protocol.py` implements
   AES-256-GCM with sequence-number replay protection over a handshake

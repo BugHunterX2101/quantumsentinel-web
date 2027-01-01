@@ -2171,10 +2171,15 @@ document.getElementById('order-form').addEventListener('submit', async (e) => {
     const { placed: order, again } = await sendOrder(body);
     clearOrderPreview();
     await refreshOrders();
+    // Turned down after it was stored, or not filled at once as it asked.
+    const closed = { REJECTED: 'Order rejected', EXPIRED: 'Order expired' }[order.status];
+    const said = [`${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ ' + priceText(order.filled_price, order.price_unit) : ''}`];
+    if (closed) said.push('Nothing was bought or sold');
+    if (again) said.push(`This is the order whose answer never came${closed ? '' : ': it is placed once'}`);
     toast(
-      order.status === 'FILLED' ? 'Order filled' : 'Order submitted',
-      `${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ ' + priceText(order.filled_price, order.price_unit) : ''}${again ? '. This is the order whose answer never came: it is placed once.' : ''}`,
-      order.status === 'FILLED' ? 'success' : 'info'
+      closed || (order.status === 'FILLED' ? 'Order filled' : 'Order submitted'),
+      said.join('. '),
+      order.status === 'FILLED' ? 'success' : closed ? 'error' : 'info'
     );
   } catch (err) { errEl.textContent = err.message; } finally {
     setButtonLoading(btn, false);

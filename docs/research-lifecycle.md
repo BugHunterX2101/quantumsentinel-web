@@ -221,7 +221,12 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
 - **Canary eligibility is recorded.**
   - Each start records `canary_eligible` and the reasons it could not be: shorting, over 5% in one asset or over 1× gross as the spec declares them, or a validation on datasets snapshotted before the bar checks.
   - The API cannot read dataset blobs, so every start lists `instruments_not_determined`.
-- **Placing orders is not possible yet.** [`strategy_mandates.py`](../backend/services/strategy_mandates.py) (migration 0037) holds the mandate a user will sign for a canary: the currency, the most a buy may be worth, the most orders in a session, and an end at most 90 days away. Every order placed under it is checked against the signed text and stored with the mandate's id and its session. Nothing can start a canary: a deployment's only mode is `shadow`.
+- **Placing orders is not possible yet.** [`strategy_mandates.py`](../backend/services/strategy_mandates.py) (migration 0037) holds the mandate a user will sign for a canary: the currency, the most a buy may be worth, the most orders in a session, and an end at most 90 days away. Every order placed under it is checked against the signed text and stored with the mandate's id and its session. Nothing can start a canary: a deployment's only mode is `shadow`. An order is refused unless all of these hold as well:
+  - Its session recorded that order (section 10): the same symbol and side, and at least that quantity.
+  - The session's deadline has not passed.
+  - The price is within 10% of the close the order was sized at. This also refuses a share split since, whose quantity is wrong.
+  - A sale is of shares the deployment bought itself under this mandate, less what its open sales already promise. The user's other shares are not its to sell.
+  - The user's deployments placed fewer than 30 orders in the last minute (429 otherwise).
 - **Whether a deployment has earned a canary** is read from its sessions, by [`canary.py`](../backend/services/canary.py) (`GET /api/research/strategy-deployments/{deployment_id}/canary`). Nothing can start one yet. It is ready when none of these holds:
   - **Its version:** the reasons above, except `instruments_not_determined`.
   - **Its record:** fewer than 20 sessions in a row on time (`too_few_sessions`). A late session starts the count again, and while one is overdue (`session_overdue`) none counts. A stopped deployment is `not_running`.

@@ -18,10 +18,20 @@ until that transaction ends:
   revocation waits. Revoking the key ends every mandate it signed;
 * the signature is that key's over the stored text, and the limits are read
   from that text and not from anything next to it;
-* the order is within them, counting the orders of the session under the lock.
+* the order is within them, counting the orders of the session under the lock;
+* the session intended it: its recorded order (models.ShadowOrder) is for this
+  side and at least this quantity, its deadline has not passed, and the price
+  is still within PRICE_COLLAR of the close it was sized at. A share that was
+  split since is refused by the last, as its quantity is wrong as well;
+* a sale is of shares the deployment bought itself, not of the user's others.
 
-The limits are on what adds risk. ``max_buy_value`` is not asked of a sale: a
-position that grew past it could never be closed.
+The signed limits are on what adds risk. ``max_buy_value`` is not asked of a
+sale: a position that grew past it could never be closed. The collar is, and
+the next session intends the sale again at its own close.
+
+All of a user's deployments together place at most MAX_ORDERS_PER_MINUTE. They
+do not wait for each other, so orders at the same moment can pass it by as
+many as there are.
 
 An order of a deployment is named by what it is for, a deployment, a session
 and a symbol (``order_id``), so it cannot be placed twice: the same intent
@@ -43,7 +53,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -57,6 +67,8 @@ CANARY = "canary"
 MAX_DAYS = 90
 MAX_ORDERS_PER_SESSION = 1000
 ORDER_SECONDS = 120
+PRICE_COLLAR = 0.10
+MAX_ORDERS_PER_MINUTE = 30
 FIELDS = frozenset({"protocol", "user_id", "deployment_id", "strategy_version_id", "currency", "max_buy_value",
                     "max_orders_per_session", "timestamp", "expires_at"})
 
@@ -192,11 +204,45 @@ def placed(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest)
     return trade
 
 
-def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, cost: int,
-           currency: str) -> models.StrategyMandate:
+def _require_intended(db: Session, intent: Intent, req: schemas.OrderRequest, price: float) -> None:
+    """Refuse an order that is not the one ``intent``'s session recorded, or
+    is that one too late or at another price."""
+    orders, sessions = models.ShadowOrder, models.ShadowSession
+    found = db.execute(select(orders.quantity, orders.reference_close, sessions.deadline_at).join(
+        sessions, and_(sessions.deployment_id == orders.deployment_id, sessions.as_of == orders.as_of)).where(
+        orders.deployment_id == intent.deployment_id, orders.as_of == intent.as_of,
+        orders.symbol == req.asset)).first()
+    if found is None:
+        raise HTTPException(403, f"the session of {intent.as_of} intends no order for {req.asset}")
+    intended, reference, deadline = found
+    side = "buy" if intended > 0 else "sell"
+    if side != req.side or req.quantity > abs(intended) * (1 + 1e-9):
+        raise HTTPException(403, f"the session of {intent.as_of} intends to {side} {abs(intended):.10g} {req.asset}, "
+                                 f"not to {req.side} {req.quantity:.10g}")
+    if _now() >= deadline.timestamp():
+        raise HTTPException(403, f"the orders of the session of {intent.as_of} were due by {deadline.isoformat()}")
+    if abs(price - reference) > PRICE_COLLAR * reference:
+        raise HTTPException(403, f"{req.asset} is at {price:.10g}, more than {PRICE_COLLAR:.0%} from the "
+                                 f"{reference:.10g} the order was sized at")
+
+
+def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
+    """The shares of ``asset`` bought under the mandate and neither sold under
+    it nor promised to an open sale."""
+    trades = models.Trade
+    return db.execute(select(func.coalesce(func.sum(
+        case((trades.side == "buy", trades.quantity), else_=-trades.quantity)), 0)).join(
+        models.OrderSecurityRecord, models.OrderSecurityRecord.trade_id == trades.id).where(
+        models.OrderSecurityRecord.mandate_id == mandate_id, trades.asset == asset,
+        or_(trades.status == "FILLED",
+            and_(trades.side == "sell", trades.status.in_(paper_broker.OPEN_STATUSES))))).scalar_one()
+
+
+def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, cost: int, currency: str,
+           price: float) -> models.StrategyMandate:
     """The mandate ``req`` may be placed under now, worth ``cost`` millionths
-    of ``currency``. It holds until this transaction ends; the caller stores
-    the order in it. Raises HTTPException or AlreadyPlaced."""
+    of ``currency`` with the market at ``price``. It holds until this
+    transaction ends; the caller stores the order in it. Raises HTTPException or AlreadyPlaced."""
     deployment = db.get(models.StrategyDeployment, intent.deployment_id)
     if (deployment is None or deployment.user_id != user_id or deployment.action != strategy_deployments.STARTED
             or deployment.mode != CANARY):
@@ -223,6 +269,17 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
         models.OrderSecurityRecord.mandate_as_of == intent.as_of)).scalar_one()
     if sent >= limits.max_orders_per_session:
         raise HTTPException(403, f"the mandate allows {limits.max_orders_per_session} orders in a session")
+    _require_intended(db, intent, req, price)
+    if req.side == "sell":
+        held = holding(db, mandate.id, req.asset)
+        if Decimal(str(req.quantity)) > held + Decimal("1e-9"):
+            raise HTTPException(403, f"the deployment holds {float(held):.10g} {req.asset} of its own")
+    lately = db.execute(select(func.count()).select_from(models.OrderSecurityRecord).join(
+        models.StrategyMandate, models.StrategyMandate.id == models.OrderSecurityRecord.mandate_id).where(
+        models.StrategyMandate.user_id == user_id,
+        models.OrderSecurityRecord.created_at > dt.datetime.fromtimestamp(_now() - 60, dt.timezone.utc))).scalar_one()
+    if lately >= MAX_ORDERS_PER_MINUTE:
+        raise HTTPException(429, f"the user's deployments placed {lately} orders in the last minute, the most allowed")
     return mandate
 
 

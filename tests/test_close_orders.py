@@ -425,15 +425,17 @@ def test_an_order_that_cannot_be_settled_holds_up_no_other(desk, monkeypatch):
     assert main.sweep_open_orders_once() == 2
 
 
-def test_the_sweeper_books_last(desk, monkeypatch):
-    """Booking waits for a provider, and the other orders do not wait for it."""
+def test_the_sweeper_books_last_and_asks_the_shared_kill_switches(desk, monkeypatch):
+    """Booking waits for a provider, and the other orders do not wait for it.
+    Without the app's Redis, a switch set in another process is not seen."""
     _sweeps(desk, monkeypatch)
-    done = []
+    redis, done = object(), []
+    monkeypatch.setattr(main, "_redis_client", redis)
     for module, name in ((close_orders, "execute"), (close_orders, "book"), (paper_broker, "process_open_orders"),
                          (paper_broker, "reject_abandoned_orders")):
-        monkeypatch.setattr(module, name, lambda *_, name=name: (done.append(name), [])[1])
+        monkeypatch.setattr(module, name, lambda _, *more, name=name: (done.append((name, *more)), [])[1])
     assert main.sweep_open_orders_once() == 0
-    assert (done[0], done[-1], len(done)) == ("execute", "book", 4)
+    assert done == [("execute", redis), ("process_open_orders", redis), ("reject_abandoned_orders",), ("book",)]
 
 
 def test_a_stop_waits_for_an_order_being_executed(desk, monkeypatch):

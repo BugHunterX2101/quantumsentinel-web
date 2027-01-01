@@ -343,6 +343,8 @@ erDiagram
     strategy_approvals |o--o{ strategy_deployments : "approval_id"
     user_strategy_versions ||--o{ strategy_deployments : "user_id, strategy_version_id"
     strategy_deployments |o--o{ strategy_deployments : "follows"
+    strategy_deployments ||--o| strategy_mandates : "deployment_id"
+    strategy_mandates |o--o{ order_security_records : "mandate_id"
     strategy_deployments ||--o{ shadow_sessions : "deployment_id"
     shadow_sessions |o--o{ shadow_sessions : "follows, previous_as_of"
     shadow_sessions ||--o{ shadow_orders : "deployment_id, as_of, write_txid"
@@ -586,7 +588,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0036
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0037
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing

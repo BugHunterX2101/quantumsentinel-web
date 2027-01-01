@@ -69,6 +69,9 @@ class TestMigrations:
             # tables, so they go first, after 0025's deployments that
             # reference them and 0026's shadow tables that reference those.
             conn.execute(text("DROP TABLE shadow_orders, shadow_sessions"))
+            # And revision 0037's mandates, which an order can name.
+            conn.execute(text("ALTER TABLE order_security_records DROP COLUMN mandate_id, DROP COLUMN mandate_as_of"))
+            conn.execute(text("DROP TABLE strategy_mandates"))
             conn.execute(text("DROP TABLE strategy_deployments, strategy_approvals"))
             # And revision 0011 these; then 0009's; then 0008's; then 0007's; then 0006's.
             conn.execute(text("DROP TABLE holdout_evaluations, holdout_attempts"))

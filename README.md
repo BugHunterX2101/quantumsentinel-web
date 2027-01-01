@@ -680,7 +680,7 @@ quantumsentinel-web/
 │       └── latency_model.py · execution_analytics.py               Latency presets, shortfall, adverse selection
 ├── frontend/                       Single-page app, no build step
 │   ├── index.html · app.js · styles.css
-│   ├── signing.js                  The browser's own ML-DSA-65 key: enrolment and signed orders
+│   ├── signing.js                  The browser's own ML-DSA-65 key: enrolment, signed orders and canary mandates
 │   ├── bg3d.js                     three.js background
 │   └── vendor/                     three.js 0.161.0 (MIT)
 ├── cpp/

@@ -343,6 +343,8 @@ erDiagram
     strategy_approvals |o--o{ strategy_deployments : "approval_id"
     user_strategy_versions ||--o{ strategy_deployments : "user_id, strategy_version_id"
     strategy_deployments |o--o{ strategy_deployments : "follows"
+    strategy_deployments ||--o| strategy_mandates : "deployment_id"
+    strategy_mandates |o--o{ order_security_records : "mandate_id"
     strategy_deployments ||--o{ shadow_sessions : "deployment_id"
     shadow_sessions |o--o{ shadow_sessions : "follows, previous_as_of"
     shadow_sessions ||--o{ shadow_orders : "deployment_id, as_of, write_txid"
@@ -427,7 +429,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - market, limit, stop and stop-limit;
   - time in force: `day`, `gtc`, `ioc`.
 - **Risk gate:**
-  - global, per-user and per-asset kill switches, kept in Redis;
+  - global, per-user and per-asset kill switches, kept in Redis: they refuse new orders and hold resting ones unfilled;
   - a per-asset cap of `PAPER_MAX_POSITION_FRACTION` of equity (default 5%);
   - no sell beyond the paper position;
   - a leverage limit.
@@ -587,7 +589,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0036
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0037
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -643,6 +645,7 @@ quantumsentinel-web/
 │       ├── holdout_evaluation.py   One-shot holdout grade, research evaluator only
 │       ├── strategy_approvals.py   A person approves a validated version (gate G2)
 │       ├── strategy_deployments.py A person deploys an approved version in shadow (gate G3)
+│       ├── strategy_mandates.py    What a user signs for a deployment to place orders (not reachable yet)
 │       ├── canary.py               What still keeps a shadow deployment from a canary
 │       ├── shadow_runs.py          Shadow sessions: intended orders, provenance, none placed
 │       ├── shadow_scheduler.py     Queues each running deployment's next session as it falls due

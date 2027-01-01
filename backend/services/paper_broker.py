@@ -41,12 +41,13 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Callable, TypeVar
 
+from fastapi import HTTPException
 from sqlalchemy import Float, and_, case, func, insert, literal, not_, null, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from .. import models
 from ..config import PAPER_INITIAL_CASH
-from . import fx_rates, fx_sheets, paper_funding, portfolio_service, trading_service
+from . import fx_rates, fx_sheets, order_security, paper_funding, portfolio_service, trading_service
 from .fx_sheets import Terms
 
 log = logging.getLogger(__name__)
@@ -602,7 +603,7 @@ def account_snapshot(db: Session, user_id: str, positions: list[dict],
 # Resting-order sweeper
 # ---------------------------------------------------------------------------
 
-def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
+def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Trade, FillOutcome]]:
     """Fill every resting order that the current market has made executable.
 
     Called by the background sweeper, never by a read endpoint. One price
@@ -618,6 +619,10 @@ def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
     unit (_same_unit): 124 pounds would fill a limit of 200 pence. One whose
     asset is quoted in something else for now waits, and so does a buy whose
     conversion has no usable rate.
+
+    A kill switch holds the fills it covers; the orders stay open, can be
+    cancelled, and fill again once it is cleared. ``redis_client`` is the
+    app's own: without it, a switch set in another process is not seen.
     """
     assets = db.execute(
         select(_Trade.asset).where(_Trade.status == "ACCEPTED").distinct()
@@ -658,6 +663,14 @@ def process_open_orders(db: Session) -> list[tuple[models.Trade, FillOutcome]]:
             else:
                 fill_price = last
             if fill_price is not None:
+                try:
+                    halted = order_security.kill_switch_set(
+                        [("global", None), ("user", t.user_id), ("asset", asset)], redis_client)
+                except HTTPException:
+                    log.warning("kill switches cannot be read: no resting order is filled")
+                    return outcomes
+                if halted:
+                    continue
                 outcome = fill_order(db, t, fill_price)
                 if outcome.status == "WAITING":
                     log.info("resting order %s waits: %s", t.id, outcome.reason)

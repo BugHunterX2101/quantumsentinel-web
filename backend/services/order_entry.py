@@ -5,8 +5,10 @@
 route both call it, and a server-side caller has to as well. It checks the
 price, the holding, the position cap, the cash and the risk gate, verifies or
 makes the order's signature, reserves the cash in the transaction that stores
-the order, and fills, rests or expires it. paper_broker.py owns the money and
-the order states; order_security.py owns the envelope, the signature, the
+the order, and fills, rests or expires it. An order a deployment places is
+allowed by its user's mandate in place of their signature
+(strategy_mandates.py); no route passes an ``intent``. paper_broker.py owns
+the money and the order states; order_security.py owns the envelope, the signature, the
 idempotency keys and the risk gate.
 
 A refusal is an ``HTTPException``, as in order_security.py: its status and
@@ -25,16 +27,19 @@ from sqlalchemy.orm import Session
 from .. import models, schemas
 from ..config import PAPER_MAX_POSITION_FRACTION
 from . import (fx_rates, fx_sheets, integration_service, order_security, paper_broker, paper_funding,
-               portfolio_service, security_service, trading_service)
+               portfolio_service, security_service, strategy_mandates, trading_service)
 
 
 def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key: str | None = None,
-           *, redis_client=None) -> dict:
+           *, redis_client=None, intent: strategy_mandates.Intent | None = None) -> dict:
     """Place ``user_id``'s order and return it as the API shows it.
 
     The caller has authenticated the user. ``redis_client`` is the app's own:
-    without it, a kill switch set in another process is not seen."""
+    without it, a kill switch set in another process is not seen. ``intent``
+    is what an order that a deployment places is for."""
     _require_prices(req)
+    if intent is not None:
+        return _submit_intended(db, user_id, req, idempotency_key, redis_client, intent)
 
     # A completed retry is a read-only operation: return it before deriving
     # positions or retrieving a fresh market price. This prevents a previously
@@ -116,6 +121,62 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
         if isinstance(exc, IntegrityError) and constraint == "uq_order_security_user_nonce":
             raise HTTPException(409, "order nonce has already been used") from exc
         raise
+    response = _carry_out(db, trade, checked)
+    order_security.complete_idempotency(db, user_id, idempotency_key, response)
+    return response
+
+
+def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key: str | None,
+                     redis_client, intent: strategy_mandates.Intent) -> dict:
+    """``submit`` for a deployment's order. The order's own id keeps it from
+    being placed twice, so it takes no idempotency key and leaves nothing
+    behind when it is refused."""
+    if idempotency_key is not None or any(value is not None for value in (
+            req.order_id, req.timestamp, req.expires_at, req.nonce, req.key_id, req.signature)):
+        raise ValueError("an intended order has no key, envelope or signature of its own")
+    if req.order_type != "market":
+        # It would rest past the stop of its deployment.
+        raise HTTPException(400, "a deployment places market orders only")
+    before = strategy_mandates.placed(db, user_id, intent, req)
+    if before is not None:
+        return view(before)
+    security_service.server_identity.ensure_registered(db)      # commits, so not under the locks below
+    checked = _check(db, user_id, req, redis_client)
+    currency = checked.unit.currency
+
+    def allow(sheet: fx_rates.Sheet | None) -> tuple[models.StrategyMandate, dict | None]:
+        # Together, because taking a sheet rolls back and lets go of the locks.
+        mandate = strategy_mandates.permit(db, user_id, intent, req, checked.cost, currency)
+        holds = paper_broker.try_reserve(db, user_id, checked.cost, currency, sheet, checked.terms) \
+            if req.side == "buy" else None
+        return mandate, holds
+
+    try:
+        mandate, holds = paper_broker.with_rates(db, checked.rates.sheet, allow)
+        record = strategy_mandates.security_record(user_id, intent, req, mandate)
+        trade = models.Trade(
+            id=record.trade_id, user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
+            currency=currency, price_unit=checked.price_unit, order_type=req.order_type,
+            time_in_force=req.time_in_force, status="PENDING", pqc_signature=record.signature)
+        if holds is not None:
+            trade.holds = holds
+        db.add_all([trade, record])
+        db.commit()
+    except strategy_mandates.AlreadyPlaced as exc:
+        response = view(exc.trade)
+        db.rollback()
+        return response
+    except (paper_funding.InsufficientCash, fx_rates.RateUnavailable) as exc:
+        db.rollback()
+        raise _unfunded(exc, checked.cost, currency) from exc
+    except Exception:
+        db.rollback()
+        raise
+    return _carry_out(db, trade, checked)
+
+
+def _carry_out(db: Session, trade: models.Trade, checked: _Checked) -> dict:
+    """Fill, rest or expire the stored order, and record what became of it."""
     db.refresh(trade)
 
     if checked.stale is not None:
@@ -146,9 +207,7 @@ def submit(db: Session, user_id: str, req: schemas.OrderRequest, idempotency_key
     db.refresh(trade)
 
     record_outcome(db, trade, outcome.reason)
-    response = view(trade)
-    order_security.complete_idempotency(db, user_id, idempotency_key, response)
-    return response
+    return view(trade)
 
 
 def _require_prices(req: schemas.OrderRequest) -> None:

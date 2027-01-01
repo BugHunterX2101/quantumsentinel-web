@@ -24,7 +24,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend import main, models, schemas
 from backend.crypto import pqc
-from backend.services import (auth_service, fx_rates, order_entry, order_security, signing_keys,
+from backend.services import (auth_service, fx_rates, order_entry, order_security, security_service, signing_keys,
                               strategy_deployments, strategy_mandates, trading_service)
 from currency_helpers import sheet
 
@@ -163,6 +163,8 @@ class Desk:
 @pytest.fixture
 def desk(make_engine, monkeypatch):
     monkeypatch.setattr(trading_service, "get_last_price", lambda _: 100.0)
+    # This test's schema is new; the server's key may be registered in an earlier one only.
+    monkeypatch.setattr(security_service.server_identity, "_registered", False)
     engine = make_engine(migrated=True)
     with engine.begin() as conn:
         conn.execute(sa.text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_fields"))

@@ -371,6 +371,7 @@ a:hover { color: var(--accent-hi); text-decoration: underline; }
 }
 .confirm-box p  { font-family: var(--f-ui); font-size: 13px; color: var(--text-2); line-height: 1.7; margin-bottom: 24px; }
 .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.confirm-actions > button { margin: 0; padding: 7px 14px; }
 
 /* App shell */
 .app { min-height: 100vh; display: flex; flex-direction: column; position: relative; z-index: 1; }

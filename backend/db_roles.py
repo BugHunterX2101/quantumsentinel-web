@@ -138,6 +138,10 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     # (services/strategy_deployments.py), from a browser session only.
     # Append-only (migration 0025's triggers): a stop is a new row.
     "strategy_deployments": ("SELECT", "INSERT"),
+    # What a user signed for a deployment to place orders
+    # (services/strategy_mandates.py). Append-only (migration 0037's
+    # triggers). The strategy runtime has no privilege on it, or on orders.
+    "strategy_mandates": ("SELECT", "INSERT"),
     # Append-only (migration 0008's triggers): the validation policy's
     # verdicts and the matrices they judged, written by the (embedded) worker.
     "strategy_validations": ("SELECT", "INSERT"),

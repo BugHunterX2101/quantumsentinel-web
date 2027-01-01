@@ -218,6 +218,15 @@
   the API can write it; of the workers only the strategy runtime can read
   it. A foreign key ties each start to an approval row of the same user and
   version, and the last row of a version is its stop flag.
+- A deployment can place orders only under a mandate (`strategy_mandates`):
+  a statement its user signed with a key of their own, which names the
+  deployment and limits the currency, the value of a buy, the orders in a
+  session and the time. The signature is checked again, and the limits are
+  read from the signed text, in the transaction that stores each order.
+  Stopping the deployment or revoking the key ends it. The server signs the
+  order, which names the mandate. No release can start such a deployment
+  yet: the database takes only the mode `shadow`, and no request reaches
+  this path.
 - The strategy runtime, which runs the shadow sessions of started
   deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
   `positions`, `order_security_records` or the paper account's tables

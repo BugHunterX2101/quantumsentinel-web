@@ -285,7 +285,8 @@ class AuditLog(Base):
 class OrderSecurityRecord(Base):
     """Immutable security envelope retained separately from broker state."""
     __tablename__ = "order_security_records"
-    __table_args__ = (UniqueConstraint("user_id", "nonce", name="uq_order_security_user_nonce"),)
+    __table_args__ = (UniqueConstraint("user_id", "nonce", name="uq_order_security_user_nonce"),
+                      Index("ix_order_security_records_mandate", "mandate_id", "mandate_as_of"))
 
     id = Column(String, primary_key=True, default=gen_uuid)
     trade_id = Column(String, ForeignKey("trades.id"), nullable=False, unique=True, index=True)
@@ -296,7 +297,12 @@ class OrderSecurityRecord(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     signer_key_id = Column(String, nullable=True)
     signature = Column(Text, nullable=False)
-    signature_mode = Column(String(32), nullable=False)  # client_mldsa | development_server
+    signature_mode = Column(String(32), nullable=False)  # client_mldsa | development_server | server_mandate
+    # An order a deployment placed: the mandate that allowed it and the
+    # session it is for (server_mandate only; migration 0037's check).
+    mandate_id = Column(String, ForeignKey("strategy_mandates.id", name="fk_order_security_records_mandate"),
+                        nullable=True)
+    mandate_as_of = Column(Date, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     # Declares the dependency on trades so a flush that adds an order and its
@@ -644,6 +650,36 @@ class StrategyDeployment(Base):
     # None is stored as SQL NULL, not JSON null: migration 0029's check
     # wants NULL on every row but a demotion.
     demotion = Column(JSON(none_as_null=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class StrategyMandate(Base):
+    """What a user signed for a deployment to place orders within limits
+    (services/strategy_mandates.py): ``statement``, the text itself, and the
+    signature of one of the user's own keys over it. At most one per
+    deployment (its start row: ``deployment_action`` is always 'started').
+
+    Append-only (migration 0037's triggers)."""
+    __tablename__ = "strategy_mandates"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", name="uq_strategy_mandates_deployment"),
+        ForeignKeyConstraint(["deployment_id", "user_id", "strategy_version_id", "deployment_action"],
+                             ["strategy_deployments.id", "strategy_deployments.user_id",
+                              "strategy_deployments.strategy_version_id", "strategy_deployments.action"],
+                             name="fk_strategy_mandates_deployment"),
+        ForeignKeyConstraint(["signer_key_id"], ["key_pairs.id"], name="fk_strategy_mandates_signer_key"),
+        Index("ix_strategy_mandates_user_id", "user_id"),
+    )
+
+    id = Column(String, primary_key=True, default=gen_uuid)
+    deployment_id = Column(String, nullable=False)
+    user_id = Column(String, nullable=False)
+    strategy_version_id = Column(String(80), nullable=False)
+    deployment_action = Column(String(16), nullable=False)
+    statement = Column(Text, nullable=False)
+    signature = Column(Text, nullable=False)
+    signer_key_id = Column(String, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

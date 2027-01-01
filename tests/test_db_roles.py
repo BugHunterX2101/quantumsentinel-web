@@ -506,6 +506,25 @@ def test_only_the_app_records_a_deployment_and_no_role_changes_one(provisioned):
         provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_deployments')
 
 
+def test_only_the_app_records_a_mandate_and_no_role_changes_one(provisioned):
+    """What lets a deployment place orders is granted through the API only,
+    and the strategy runtime, which says what to order, cannot even read it."""
+    assert db_roles.APP_TABLE_PRIVILEGES["strategy_mandates"] == ("SELECT", "INSERT")
+    roles = provisioned.roles
+    app = provisioned.connect(roles.app)
+    assert app.execute("SELECT count(*) FROM strategy_mandates").fetchone() == (0,)
+    for statement in ("UPDATE strategy_mandates SET statement = 'x'", "DELETE FROM strategy_mandates"):
+        with pytest.raises(errors.InsufficientPrivilege):
+            app.execute(statement)
+    for role in (roles.research_worker, roles.evaluator, roles.runtime):
+        connection = provisioned.connect(role)
+        for statement in ("SELECT 1 FROM strategy_mandates", "INSERT INTO strategy_mandates (id) VALUES ('x')"):
+            with pytest.raises(errors.InsufficientPrivilege):
+                connection.execute(statement)
+    with pytest.raises(errors.InsufficientPrivilege):
+        provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".strategy_mandates')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

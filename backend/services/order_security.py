@@ -30,7 +30,8 @@ PROTOCOL = "QS-ORDER-V1"
 MAX_ENVELOPE_TTL_SECONDS = 300
 _GENESIS_HASH = "0" * 64
 
-# In-memory fallback for dev (replaced by Redis in production — Item 6)
+# This process's own record of the switches, for when there is no Redis to ask
+# (development). Redis has the switches of every process.
 _KILL_SWITCHES: set[tuple[str, str | None]] = set()
 
 
@@ -222,33 +223,27 @@ async def assert_risk_gate_async(*, user_id: str, asset: str, side: str, quantit
         raise HTTPException(400, "risk gate: leverage limit exceeded")
 
 
+def kill_switch_set(switches: list[tuple[str, str | None]], redis_client=None) -> bool:
+    """Whether any of ``switches``, each a scope and an identifier, is set.
+
+    Redis alone answers when there is one: this process may have set a switch
+    that another has cleared since. Raises a 503 in production when Redis
+    cannot be read, because unknown is not "no kill switch"."""
+    if redis_client is not None:
+        from . import redis_store
+        known = redis_store.run_sync(redis_store.any_kill_switch_active(redis_client, switches))
+        if known is not None:
+            return known
+        if ENVIRONMENT == "production":
+            raise HTTPException(503, "risk state unavailable; order not accepted")
+    return any(switch in _KILL_SWITCHES for switch in switches)
+
+
 def assert_risk_gate(*, user_id: str, asset: str, side: str, quantity: float,
                      price: float, held_quantity: float, account_equity: float,
                      current_gross_exposure: float, redis_client=None) -> None:
-    """Central execution boundary (sync). It must run before an order is signed/sent.
-
-    Kill switches are process-global in multi-worker deployments only when
-    checked against Redis: the in-memory `_KILL_SWITCHES` set is per-process,
-    so a switch flipped via the admin endpoint on one worker would silently
-    fail to block orders handled by another worker if only the local set is
-    consulted. When a Redis client is available it is checked first (via the
-    synchronous bridge in redis_store), with the in-memory set as fallback.
-    """
-    blocked = (("global", None) in _KILL_SWITCHES or ("user", user_id) in _KILL_SWITCHES
-               or ("asset", asset.upper()) in _KILL_SWITCHES)
-    if not blocked and redis_client is not None:
-        from . import redis_store
-        states = [
-            redis_store.run_sync(redis_store.is_kill_switch_active(redis_client, "global")),
-            redis_store.run_sync(redis_store.is_kill_switch_active(redis_client, "user", user_id)),
-            redis_store.run_sync(redis_store.is_kill_switch_active(redis_client, "asset", asset.upper())),
-        ]
-        # run_sync returns None when the state could not be read. Unknown
-        # risk state is not "no kill switch": production rejects the order.
-        if any(state is None for state in states) and ENVIRONMENT == "production":
-            raise HTTPException(503, "risk state unavailable; order not accepted")
-        blocked = any(bool(state) for state in states)
-    if blocked:
+    """Central execution boundary (sync). It must run before an order is signed/sent."""
+    if kill_switch_set([("global", None), ("user", user_id), ("asset", asset.upper())], redis_client):
         raise HTTPException(423, "trading kill switch is active")
     notional = quantity * price
     if notional > account_equity * PAPER_MAX_POSITION_FRACTION:

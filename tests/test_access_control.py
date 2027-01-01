@@ -27,7 +27,7 @@ import asyncio
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from backend import models
+from backend import models, schemas
 from backend.services import auth_service, order_security
 
 
@@ -141,7 +141,7 @@ class TestKillSwitchAuthorization:
 
         with pytest.raises(main.HTTPException) as exc:
             asyncio.run(main.manage_kill_switch(
-                {"scope": "global", "enabled": True}, user=user, db=db))
+            schemas.KillSwitchRequest(scope="global", enabled=True), user=user, db=db))
         assert exc.value.status_code == 403
         assert ("global", None) not in order_security._KILL_SWITCHES
 
@@ -153,7 +153,7 @@ class TestKillSwitchAuthorization:
 
         with pytest.raises(main.HTTPException) as exc:
             asyncio.run(main.manage_kill_switch(
-                {"scope": "user", "identifier": victim.id, "enabled": True},
+                schemas.KillSwitchRequest(scope="user", identifier=victim.id, enabled=True),
                 user=attacker, db=db))
         assert exc.value.status_code == 403
         assert ("user", victim.id) not in order_security._KILL_SWITCHES
@@ -165,7 +165,7 @@ class TestKillSwitchAuthorization:
 
         with pytest.raises(main.HTTPException) as exc:
             asyncio.run(main.manage_kill_switch(
-                {"scope": "asset", "identifier": "AAPL", "enabled": True},
+                schemas.KillSwitchRequest(scope="asset", identifier="AAPL", enabled=True),
                 user=user, db=db))
         assert exc.value.status_code == 403
 
@@ -176,7 +176,7 @@ class TestKillSwitchAuthorization:
         user = _make_user(db)
 
         result = asyncio.run(main.manage_kill_switch(
-            {"scope": "user", "identifier": user.id, "enabled": True},
+            schemas.KillSwitchRequest(scope="user", identifier=user.id, enabled=True),
             user=user, db=db))
         assert result["enabled"] is True
         assert ("user", user.id) in order_security._KILL_SWITCHES
@@ -189,7 +189,7 @@ class TestKillSwitchAuthorization:
         db.commit()
 
         result = asyncio.run(main.manage_kill_switch(
-            {"scope": "global", "enabled": True}, user=admin, db=db))
+            schemas.KillSwitchRequest(scope="global", enabled=True), user=admin, db=db))
         assert result["enabled"] is True
         assert ("global", None) in order_security._KILL_SWITCHES
 
@@ -200,8 +200,34 @@ class TestKillSwitchAuthorization:
         squatter = _make_user(db, "ops@example.com")
         with pytest.raises(main.HTTPException) as exc:
             asyncio.run(main.manage_kill_switch(
-                {"scope": "global", "enabled": True}, user=squatter, db=db))
+                schemas.KillSwitchRequest(scope="global", enabled=True), user=squatter, db=db))
         assert exc.value.status_code == 403
+
+    @pytest.mark.parametrize("body", [
+        {"scope": "global", "identifier": "all"}, {"scope": "asset"}, {"scope": "asset", "identifier": " "},
+        {"scope": "asset", "identifier": "AAPL, MSFT"}, {"scope": "global", "enabled": "false"},
+        {"scope": "global", "enable": False}, {"scope": "account"}])
+    def test_a_switch_that_would_stop_nothing_or_not_what_was_meant_is_refused(self, body):
+        """Each of these but the last was answered with a 200."""
+        with pytest.raises(ValueError):
+            schemas.KillSwitchRequest(**body)
+
+    def test_a_switch_for_an_asset_is_spelled_as_its_orders_are(self):
+        assert schemas.KillSwitchRequest(scope="asset", identifier=" btc-usd ").identifier == "BTC-USD"
+
+    def test_an_operator_cannot_halt_a_user_who_does_not_exist(self, db):
+        from backend import main
+
+        admin = _make_user(db, "ops@example.com")
+        admin.role = "risk_admin"
+        db.commit()
+        with pytest.raises(main.HTTPException) as exc:
+            asyncio.run(main.manage_kill_switch(
+                schemas.KillSwitchRequest(scope="user", identifier="alpha@example.com"), user=admin, db=db))
+        assert exc.value.status_code == 404
+        # Clearing one is always possible: its user may be gone.
+        asyncio.run(main.manage_kill_switch(
+            schemas.KillSwitchRequest(scope="user", identifier="gone", enabled=False), user=admin, db=db))
 
     def test_listing_hides_other_users_switches(self, db, monkeypatch):
         """A user-scoped entry discloses another account's id."""

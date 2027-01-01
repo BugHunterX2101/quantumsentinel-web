@@ -181,6 +181,12 @@ def test_a_restore_writes_blobs_as_the_workers_user_with_nothing_else(services):
         "datasets:/data/datasets", "postgres_backups:/backups:ro", "./deploy/backup.sh:/backup.sh:ro"}
 
 
+def test_only_nginx_is_published_and_on_every_address(services):
+    """The deploy-compose CI job publishes nginx on 127.0.0.1 only, so it does not check these."""
+    assert services["nginx"]["ports"] == ["80:80", "443:443"]
+    assert [name for name, service in services.items() if "ports" in service] == ["nginx"]
+
+
 def test_nginx_follows_the_api_to_a_new_address():
     """Compose gives a recreated container a new address. nginx resolves an
     upstream name once at startup unless told to re-resolve it."""

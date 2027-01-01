@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
+from .services import (close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
                        research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -310,7 +310,8 @@ def sweep_open_orders_once() -> int:
             db = SessionLocal()
             try:
                 settled = 0
-                for settle in (lambda: paper_broker.process_open_orders(db, _redis_client),
+                for settle in (lambda: close_orders.settle(db, _redis_client),
+                               lambda: paper_broker.process_open_orders(db, _redis_client),
                                lambda: paper_broker.reject_abandoned_orders(db)):
                     for trade, outcome in settle():
                         if outcome.status == "NOT_OPEN":
@@ -1476,8 +1477,10 @@ def cancel_order(order_id: str, user: models.User = Depends(get_current_user), d
     if trade.status != "ACCEPTED":
         raise HTTPException(400, f"Cannot cancel order in status {trade.status}")
     # Compare-and-set: loses cleanly to a fill that landed first.
-    if not paper_broker.close_order(db, trade, "CANCELLED"):
+    if not paper_broker.close_order(db, trade, "CANCELLED", paper_broker.CANCELLABLE):
         db.refresh(trade)
+        if trade.status == "ACCEPTED":
+            raise HTTPException(409, "the close this order is for has passed; it can no longer be cancelled")
         raise HTTPException(409, f"order is no longer open (status {trade.status})")
     security_service.write_audit_log(db, user.id, "ORDER_CANCELLED", "trade", trade.id, {})
     integration_service.emit_webhooks(db, user.id, "order.cancelled", order_entry.view(trade))

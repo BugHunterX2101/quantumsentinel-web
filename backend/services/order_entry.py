@@ -7,7 +7,8 @@ price, the holding, the position cap, the cash and the risk gate, verifies or
 makes the order's signature, reserves the cash in the transaction that stores
 the order, and fills, rests or expires it. An order a deployment places is
 allowed by its user's mandate in place of their signature
-(strategy_mandates.py); no route passes an ``intent``. paper_broker.py owns
+(strategy_mandates.py) and rests until the close it is for (close_orders.py);
+no route passes an ``intent``. paper_broker.py owns
 the money and the order states; order_security.py owns the envelope, the signature, the
 idempotency keys and the risk gate.
 
@@ -26,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..config import PAPER_MAX_POSITION_FRACTION
-from . import (fx_rates, fx_sheets, integration_service, order_security, paper_broker, paper_funding,
+from . import (close_orders, fx_rates, fx_sheets, integration_service, order_security, paper_broker, paper_funding,
                portfolio_service, security_service, strategy_mandates, trading_service)
 
 
@@ -135,18 +136,20 @@ def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idemp
             req.order_id, req.timestamp, req.expires_at, req.nonce, req.key_id, req.signature)):
         raise ValueError("an intended order has no key, envelope or signature of its own")
     if req.order_type != "market":
-        # It would rest past the stop of its deployment.
-        raise HTTPException(400, "a deployment places market orders only")
+        raise HTTPException(400, "a deployment places market orders only")      # which fill at a close
     before = strategy_mandates.placed(db, user_id, intent, req)
     if before is not None:
         return view(before)
     security_service.server_identity.ensure_registered(db)      # commits, so not under the locks below
-    checked = _check(db, user_id, req, redis_client)
+    close = close_orders.plan(db, intent, req)
+    checked = _check(db, user_id, req, redis_client, close.ceiling if req.side == "buy" else close.reference)
     currency = checked.unit.currency
+    if checked.price_unit != close.unit:
+        raise HTTPException(409, f"{req.asset} is quoted in {checked.price_unit}, and its closes are in {close.unit}")
 
     def allow(sheet: fx_rates.Sheet | None) -> tuple[models.StrategyMandate, dict | None]:
         # Together, because taking a sheet rolls back and lets go of the locks.
-        mandate = strategy_mandates.permit(db, user_id, intent, req, checked.cost, currency, checked.last_price,
+        mandate = strategy_mandates.permit(db, user_id, intent, req, checked.cost, currency, close.due_at,
                                             redis_client)
         holds = paper_broker.try_reserve(db, user_id, checked.cost, currency, sheet, checked.terms) \
             if req.side == "buy" else None
@@ -154,11 +157,13 @@ def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idemp
 
     try:
         mandate, holds = paper_broker.with_rates(db, checked.rates.sheet, allow)
-        record = strategy_mandates.security_record(user_id, intent, req, mandate)
+        record = strategy_mandates.security_record(user_id, intent, req, mandate, close_orders.ORDER_TYPE,
+                                                   close.fill_session, close.due_at)
         trade = models.Trade(
             id=record.trade_id, user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
-            currency=currency, price_unit=checked.price_unit, order_type=req.order_type,
-            time_in_force=req.time_in_force, status="PENDING", pqc_signature=record.signature)
+            currency=currency, price_unit=checked.price_unit, order_type=close_orders.ORDER_TYPE,
+            time_in_force=req.time_in_force, status="ACCEPTED", pqc_signature=record.signature,
+            fill_session=close.fill_session, due_at=close.due_at, book_by=close.book_by)
         if holds is not None:
             trade.holds = holds
         db.add_all([trade, record])
@@ -173,7 +178,9 @@ def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idemp
     except Exception:
         db.rollback()
         raise
-    return _carry_out(db, trade, checked)
+    db.refresh(trade)
+    record_outcome(db, trade)
+    return view(trade)
 
 
 def _carry_out(db: Session, trade: models.Trade, checked: _Checked) -> dict:
@@ -240,9 +247,12 @@ class _Checked:
     funding: paper_funding.Funding | None       # of a buy
 
 
-def _check(db: Session, user_id: str, req: schemas.OrderRequest, redis_client) -> _Checked:
+def _check(db: Session, user_id: str, req: schemas.OrderRequest, redis_client, at: float | None = None) -> _Checked:
     """Every check that depends on the market, the account and the risk
-    limits. It writes nothing but the account of a user who has none yet."""
+    limits. It writes nothing but the account of a user who has none yet.
+
+    ``at`` is the price to hold a market order to that fills at a later close,
+    and not at the price of now."""
     # One strict price observation drives the risk checks, the fill decision
     # and what the order is paid in. Without a real price the order is refused
     # — the paper broker never substitutes a guessed price — and it never
@@ -259,7 +269,7 @@ def _check(db: Session, user_id: str, req: schemas.OrderRequest, redis_client) -
         raise HTTPException(503, f"no current market price for {req.asset}; order not accepted") from exc
     if req.side == "buy":
         _supported_unit(req.asset, spelled)       # says so even when the market is closed
-    if stale is not None and req.order_type == "market":
+    if stale is not None and req.order_type == "market" and at is None:
         raise HTTPException(409, f"{stale}. Market orders need a live market; "
                                  "a limit or stop order can rest until it opens.") from stale
 
@@ -290,10 +300,11 @@ def _check(db: Session, user_id: str, req: schemas.OrderRequest, redis_client) -
     elif req.stop_price is not None:
         price_for_risk = float(req.stop_price)
     else:
-        price_for_risk = last_price
+        price_for_risk = last_price if at is None else at
     # In the home currency, like the equity it is compared with.
     price_for_risk = float(unit.to_major(Decimal(str(price_for_risk))) * worth)
-    reference = paper_broker.reference_price(req.order_type, req.limit_price, req.stop_price, last_price)
+    reference = paper_broker.reference_price(req.order_type, req.limit_price, req.stop_price,
+                                             last_price if at is None else at)
     cost, funding = paper_broker.cost_micros(req.quantity, reference, unit), None
     equity = account["equity"]
     if req.side == "buy":
@@ -447,4 +458,6 @@ def view(t: models.Trade) -> dict:
         ),
         "submitted_at": t.submitted_at.isoformat() if t.submitted_at else None,
         "filled_at": t.filled_at.isoformat() if t.filled_at else None,
+        # An order for a later close: when that is, and it can be cancelled until then.
+        "due_at": t.due_at.isoformat() if t.due_at else None,
     }

@@ -31,6 +31,9 @@ Order lifecycle (all transitions are compare-and-set on ``trades.status``)::
 
 An order is PENDING only while the request that places it runs. One whose
 process ended in between is rejected later (reject_abandoned_orders).
+
+A deployment's order is ACCEPTED when it is stored and fills at a later close
+(close_orders.py), never in process_open_orders.
 """
 from __future__ import annotations
 
@@ -62,6 +65,9 @@ _Account = models.PaperAccount
 _Balance = models.PaperBalance
 _Entry = models.PaperEntry
 _Trade = models.Trade
+# An order for a later close can be cancelled until then: after it, whoever
+# cancels has seen the price. The database's clock decides, in the update.
+CANCELLABLE = or_(_Trade.due_at.is_(None), _Trade.due_at > func.clock_timestamp())
 
 
 def to_micros(amount) -> int:
@@ -254,22 +260,23 @@ def ledger_mismatches(db: Session) -> list[dict]:
 # Order transitions
 # ---------------------------------------------------------------------------
 
-def _cas_status(db: Session, trade_id: str, to_status: str, **values) -> bool:
+def _cas_status(db: Session, trade_id: str, to_status: str, *only_if, **values) -> bool:
     # A closed order holds nothing (ck_trades_holds). Its holds never change
     # while it is open, so what the caller read before this is what it held.
     result = db.execute(
         update(_Trade)
-        .where(_Trade.id == trade_id, _Trade.status.in_(OPEN_STATUSES))
+        .where(_Trade.id == trade_id, _Trade.status.in_(OPEN_STATUSES), *only_if)
         .values(status=to_status, holds=null(), **values)
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
 
 
-def close_order(db: Session, trade: models.Trade, to_status: str) -> bool:
-    """Move an open order to a terminal non-fill status and release its cash."""
+def close_order(db: Session, trade: models.Trade, to_status: str, *only_if) -> bool:
+    """Move an open order to a terminal non-fill status and release its cash,
+    if ``only_if`` (SQL conditions) holds as well."""
     holds = trade.holds or {}
-    if not _cas_status(db, trade.id, to_status):
+    if not _cas_status(db, trade.id, to_status, *only_if):
         db.rollback()
         return False
     _settle(db, trade.user_id, {}, holds)
@@ -611,6 +618,8 @@ def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Tra
     stay open) rather than filled at a guessed price. Safe to run from
     several workers at once: each fill is a compare-and-set.
 
+    An order for a later close is not one of these (close_orders.settle).
+
     Only the orders the current price can act on are loaded (see
     _actionable): a book of resting orders far from the market costs one
     small indexed query per asset, not a load of every order every sweep.
@@ -625,7 +634,7 @@ def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Tra
     app's own: without it, a switch set in another process is not seen.
     """
     assets = db.execute(
-        select(_Trade.asset).where(_Trade.status == "ACCEPTED").distinct()
+        select(_Trade.asset).where(_Trade.status == "ACCEPTED", _Trade.due_at.is_(None)).distinct()
     ).scalars().all()
 
     outcomes: list[tuple[models.Trade, FillOutcome]] = []
@@ -641,8 +650,8 @@ def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Tra
         if last is None:
             continue
         trades = db.execute(
-            select(_Trade).where(_Trade.status == "ACCEPTED", _Trade.asset == asset, _same_unit(currency),
-                                 _actionable(last))
+            select(_Trade).where(_Trade.status == "ACCEPTED", _Trade.asset == asset, _Trade.due_at.is_(None),
+                                 _same_unit(currency), _actionable(last))
             .order_by(_Trade.submitted_at)
         ).scalars().all()
         for t in trades:

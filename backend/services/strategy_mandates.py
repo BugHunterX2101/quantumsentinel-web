@@ -19,15 +19,19 @@ until that transaction ends:
 * the signature is that key's over the stored text, and the limits are read
   from that text and not from anything next to it;
 * the order is within them, counting the orders of the session under the lock;
-* the session intended it: its recorded order (models.ShadowOrder) is for this
-  side and at least this quantity, its deadline has not passed, and the price
-  is still within PRICE_COLLAR of the close it was sized at. A share that was
-  split since is refused by the last, as its quantity is wrong as well;
+* the close it is for (close_orders.py) has not passed, and the mandate lasts
+  until then;
 * a sale is of shares the deployment bought itself, not of the user's others.
 
+Its session also intended it (``intended``): the recorded order
+(models.ShadowOrder) is for this side and at least this quantity. Those rows
+never change, so this is asked before the transaction.
+
 The signed limits are on what adds risk. ``max_buy_value`` is not asked of a
-sale: a position that grew past it could never be closed. The collar is, and
-the next session intends the sale again at its own close.
+sale: a position that grew past it could never be closed.
+
+An order rests until its close, and what allowed it can end before then:
+``ended`` is asked again when it is due.
 
 All of a user's deployments together place at most MAX_ORDERS_PER_MINUTE. They
 do not wait for each other, so orders at the same moment can pass it by as
@@ -70,9 +74,8 @@ SIGNATURE_MODE = "server_mandate"
 CANARY = "canary"
 MAX_DAYS = 90
 MAX_ORDERS_PER_SESSION = 1000
-ORDER_SECONDS = 120
-PRICE_COLLAR = 0.10
 MAX_ORDERS_PER_MINUTE = 30
+HALTED = "a kill switch covers this deployment's orders"
 FIELDS = frozenset({"protocol", "user_id", "deployment_id", "strategy_version_id", "currency", "max_buy_value",
                     "max_orders_per_session", "timestamp", "expires_at"})
 
@@ -208,26 +211,22 @@ def placed(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest)
     return trade
 
 
-def _require_intended(db: Session, intent: Intent, req: schemas.OrderRequest, price: float) -> None:
-    """Refuse an order that is not the one ``intent``'s session recorded, or
-    is that one too late or at another price."""
+def intended(db: Session, intent: Intent, req: schemas.OrderRequest) -> tuple[float, list[str]]:
+    """The close the order was sized at and the markets of ``intent``'s
+    session. Refuses an order that is not the one the session recorded."""
     orders, sessions = models.ShadowOrder, models.ShadowSession
-    found = db.execute(select(orders.quantity, orders.reference_close, sessions.deadline_at).join(
+    found = db.execute(select(orders.quantity, orders.reference_close, sessions.markets).join(
         sessions, and_(sessions.deployment_id == orders.deployment_id, sessions.as_of == orders.as_of)).where(
         orders.deployment_id == intent.deployment_id, orders.as_of == intent.as_of,
         orders.symbol == req.asset)).first()
     if found is None:
         raise HTTPException(403, f"the session of {intent.as_of} intends no order for {req.asset}")
-    intended, reference, deadline = found
-    side = "buy" if intended > 0 else "sell"
-    if side != req.side or req.quantity > abs(intended) * (1 + 1e-9):
-        raise HTTPException(403, f"the session of {intent.as_of} intends to {side} {abs(intended):.10g} {req.asset}, "
+    quantity, reference, markets = found
+    side = "buy" if quantity > 0 else "sell"
+    if side != req.side or req.quantity > abs(quantity) * (1 + 1e-9):
+        raise HTTPException(403, f"the session of {intent.as_of} intends to {side} {abs(quantity):.10g} {req.asset}, "
                                  f"not to {req.side} {req.quantity:.10g}")
-    if _now() >= deadline.timestamp():
-        raise HTTPException(403, f"the orders of the session of {intent.as_of} were due by {deadline.isoformat()}")
-    if abs(price - reference) > PRICE_COLLAR * reference:
-        raise HTTPException(403, f"{req.asset} is at {price:.10g}, more than {PRICE_COLLAR:.0%} from the "
-                                 f"{reference:.10g} the order was sized at")
+    return reference, list(markets)
 
 
 def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
@@ -243,11 +242,12 @@ def holding(db: Session, mandate_id: str, asset: str) -> Decimal:
 
 
 def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest, cost: int, currency: str,
-           price: float, redis_client) -> models.StrategyMandate:
-    """The mandate ``req`` may be placed under now, worth ``cost`` millionths
-    of ``currency`` with the market at ``price``. It holds until this
-    transaction ends; the caller stores the order in it. ``redis_client`` is
-    the app's own, None without Redis. Raises HTTPException or AlreadyPlaced."""
+           due_at: dt.datetime, redis_client) -> models.StrategyMandate:
+    """The mandate ``req`` may be placed under now, for the close at
+    ``due_at`` and worth at most ``cost`` millionths of ``currency``. It holds
+    until this transaction ends; the caller stores the order in it.
+    ``redis_client`` is the app's own, None without Redis. Raises
+    HTTPException or AlreadyPlaced."""
     deployment = db.get(models.StrategyDeployment, intent.deployment_id)
     if (deployment is None or deployment.user_id != user_id or deployment.action != strategy_deployments.STARTED
             or deployment.mode != CANARY):
@@ -257,9 +257,8 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
     before = placed(db, user_id, intent, req)
     if before is not None:
         raise AlreadyPlaced(before)
-    if order_security.kill_switch_set([("global", None), ("user", user_id), ("asset", req.asset),
-                                       ("deployment", deployment.id)], redis_client):
-        raise HTTPException(423, "a kill switch covers this deployment's orders")
+    if _halted(user_id, req.asset, deployment.id, redis_client):
+        raise HTTPException(423, HALTED)
     mandate = db.execute(select(models.StrategyMandate).where(
         models.StrategyMandate.deployment_id == deployment.id)).scalar_one_or_none()
     if mandate is None:
@@ -267,6 +266,10 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
     limits, expires_at = _signed_limits(db, mandate)
     if _now() >= expires_at:
         raise HTTPException(403, "the deployment's mandate has expired")
+    if _now() >= due_at.timestamp():
+        raise HTTPException(403, f"the close this order is for has passed ({due_at.isoformat()})")
+    if due_at.timestamp() > expires_at:
+        raise HTTPException(403, f"the mandate ends before the close this order is for ({due_at.isoformat()})")
     if currency != limits.currency:
         raise HTTPException(403, f"the mandate is for orders in {limits.currency}, not in {currency}")
     if req.side == "buy" and cost > limits.max_buy_value * 1_000_000:
@@ -277,7 +280,6 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
         models.OrderSecurityRecord.mandate_as_of == intent.as_of)).scalar_one()
     if sent >= limits.max_orders_per_session:
         raise HTTPException(403, f"the mandate allows {limits.max_orders_per_session} orders in a session")
-    _require_intended(db, intent, req, price)
     if req.side == "sell":
         held = holding(db, mandate.id, req.asset)
         if Decimal(str(req.quantity)) > held + Decimal("1e-9"):
@@ -291,23 +293,42 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
     return mandate
 
 
-def security_record(user_id: str, intent: Intent, req: schemas.OrderRequest,
-                    mandate: models.StrategyMandate) -> models.OrderSecurityRecord:
-    """The record of an order under ``mandate``, signed by the server. Its
-    signing key has to be registered already (ServerIdentity.ensure_registered
-    commits)."""
-    name, timestamp = order_id(intent, req.asset), _now()
+def _halted(user_id: str, asset: str, deployment_id: str, redis_client) -> bool:
+    return order_security.kill_switch_set([("global", None), ("user", user_id), ("asset", asset),
+                                           ("deployment", deployment_id)], redis_client)
+
+
+def ended(db: Session, order_id: str, redis_client) -> str | None:
+    """Why the open order ``order_id`` is no longer allowed, or None. The
+    answer holds until this transaction ends, except for a kill switch.
+    Raises the 503 of kill switches that cannot be read."""
+    trade = db.get(models.Trade, order_id)
+    mandate = db.execute(select(models.StrategyMandate).join(
+        models.OrderSecurityRecord, models.OrderSecurityRecord.mandate_id == models.StrategyMandate.id).where(
+        models.OrderSecurityRecord.trade_id == order_id)).scalar_one()
+    if not strategy_deployments.is_running(db, db.get(models.StrategyDeployment, mandate.deployment_id)):
+        return "the deployment was stopped"
+    if not _signed(db, mandate.user_id, mandate.signer_key_id, mandate.statement, mandate.signature):
+        return "the key that signed the deployment's mandate was revoked"
+    return HALTED if _halted(mandate.user_id, trade.asset, mandate.deployment_id, redis_client) else None
+
+
+def security_record(user_id: str, intent: Intent, req: schemas.OrderRequest, mandate: models.StrategyMandate,
+                    order_type: str, fill_session: dt.date, due_at: dt.datetime) -> models.OrderSecurityRecord:
+    """The record of an order under ``mandate``, signed by the server and good
+    until the close it is for. The server's key has to be registered already
+    (ServerIdentity.ensure_registered commits)."""
+    name = order_id(intent, req.asset)
     canonical = order_security.canonical_json({
         **json.loads(order_security.canonical_order(
             order_id=name, user_id=user_id, asset=req.asset, side=req.side, quantity=req.quantity,
-            order_type=req.order_type, limit_price=req.limit_price, stop_price=req.stop_price,
-            time_in_force=req.time_in_force, timestamp=timestamp, expires_at=timestamp + ORDER_SECONDS, nonce=name)),
+            order_type=order_type, limit_price=None, stop_price=None, time_in_force=req.time_in_force,
+            timestamp=_now(), expires_at=int(due_at.timestamp()), nonce=name)),
         "protocol": ORDER_PROTOCOL, "deployment_id": intent.deployment_id, "as_of": intent.as_of.isoformat(),
-        "mandate_id": mandate.id,
+        "mandate_id": mandate.id, "fill_session": fill_session.isoformat(),
     })
     identity = security_service.server_identity
     return models.OrderSecurityRecord(
         trade_id=name, user_id=user_id, canonical_order=canonical, request_hash=request_hash(intent, req), nonce=name,
-        expires_at=dt.datetime.fromtimestamp(timestamp + ORDER_SECONDS, dt.timezone.utc),
-        signer_key_id=identity.key_id, signature=pqc.b64(identity.sign(canonical.encode())),
+        expires_at=due_at, signer_key_id=identity.key_id, signature=pqc.b64(identity.sign(canonical.encode())),
         signature_mode=SIGNATURE_MODE, mandate_id=mandate.id, mandate_as_of=intent.as_of)

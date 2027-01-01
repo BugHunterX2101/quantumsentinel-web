@@ -2161,7 +2161,8 @@ function filterOrderList() {
 function renderOrderList(orders) {
   const list = document.getElementById('order-list');
   // Only resting orders can be cancelled; PENDING is a sub-second placement state.
-  const cancellable = new Set(['ACCEPTED']);
+  // One for a later close can be until then.
+  const cancellable = (o) => o.status === 'ACCEPTED' && !(o.due_at && new Date(o.due_at) <= new Date());
   list.innerHTML = orders.map((o, i) => {
     const side   = escapeHtml(String(o.side || '')).toUpperCase();
     const asset  = escapeHtml(String(o.asset));
@@ -2177,7 +2178,7 @@ function renderOrderList(orders) {
     const fillPrice = o.filled_price != null
       ? escapeHtml(priceText(o.filled_price, o.price_unit))
       : '—'; // FIX F9: was `o.filled_price ?` which treats 0.0 as null (falsy)
-    const cancelBtn = cancellable.has(o.status)
+    const cancelBtn = cancellable(o)
       ? `<button class="cancel-btn ripple-btn" data-order-id="${orderId}">Cancel</button>` : '';
     return `
     <div class="order-row" style="animation-delay:${i * 40}ms" data-order-id="${orderId}">

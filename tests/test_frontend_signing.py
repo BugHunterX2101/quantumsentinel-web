@@ -25,7 +25,8 @@ def run(expression: str, value):
         pytest.skip("Node.js is not installed")
     source = (f"{SCRIPT.read_text(encoding='utf-8')}\n"
               "let text = ''; process.stdin.on('data', (part) => { text += part; }).on('end', () => {\n"
-              f"  const value = JSON.parse(text); console.log(JSON.stringify({expression})); }});")
+              f"  const value = JSON.parse(text);\n"
+              f"  Promise.resolve({expression}).then((found) => console.log(JSON.stringify(found))); }});")
     done = subprocess.run(["node", "-e", source], input=json.dumps(value), capture_output=True, text=True,
                           encoding="utf-8", timeout=60)
     assert done.returncode == 0, done.stderr
@@ -73,3 +74,82 @@ def test_the_page_learns_whether_an_order_needs_its_signature(monkeypatch):
         monkeypatch.setattr(order_security, "ENVIRONMENT", environment)
         assert http.get("/api/meta").json()["orders_need_client_signature"] is needed
     assert "state.meta?.orders_need_client_signature" in APP_JS
+
+
+# The page's own sendOrder, with a server that places an order once per
+# Idempotency-Key, as the backend does. Each try is [what happens, seconds since the last].
+SEND = """(async () => {
+  let now = 1798700000; let made = 0; let what; const placed = new Map(); const sent = []; const said = [];
+  const state = { user: { user_id: 'user-1' } };
+  const serverSeconds = () => now;
+  const newIdempotencyKey = () => `key-${++made}`;
+  const orderRequest = async (order) => (SIGNED ? { ...order, order_id: `order-${made}`, expires_at: now + 120 } : order);
+  const fail = (message, status) => { throw Object.assign(new Error(message), { status }); };
+  const api = async (path, opts) => {
+    if (what === 'refused at once') fail('Too many requests', 429);
+    if (!opts.method) return [...placed.values()];
+    const key = opts.headers['Idempotency-Key']; const order = JSON.parse(opts.body); sent.push(key);
+    if (what === 'refused') fail('Too many requests', 429);
+    if (what === 'never arrives') fail('Failed to fetch');
+    if (what === 'in progress') fail('an order with this Idempotency-Key is in progress', 409);
+    if (!placed.has(key)) {
+      if (order.expires_at <= now) fail('order envelope is expired', 400);
+      placed.set(key, order);
+    }
+    if (what === 'answer lost') fail('Failed to fetch');
+    if (what === 'broken answer') fail('Bad Gateway', 502);
+    return placed.get(key);
+  };
+  CODE
+  for (const [happens, later, quantity] of value) {
+    what = happens; now += later;
+    said.push(await sendOrder({ asset: 'AAPL', quantity }).then(({ again }) => (again ? 'placed earlier' : 'placed'), (err) => err.message));
+    if (UNTIL_PLACED && said.at(-1).startsWith('placed')) break;
+  }
+  return { said, sent, orders: [...placed.values()].map((order) => order.quantity) };
+})()"""
+
+
+def submit(tries, signed=True, until_placed=False):
+    start = APP_JS.index("// An order whose answer never came may have been placed.")
+    code = APP_JS[start:APP_JS.index("document.getElementById('order-form').addEventListener('submit'", start)]
+    source = SEND.replace("SIGNED", json.dumps(signed)).replace("UNTIL_PLACED", json.dumps(until_placed))
+    return run(source.replace("CODE", code), tries)
+
+
+@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize("tries", [
+    [["answer lost", 0, 1], ["ok", 5, 1]],
+    [["broken answer", 0, 1], ["ok", 5, 1]],
+    [["never arrives", 0, 1], ["ok", 5, 1]],
+    [["in progress", 0, 1], ["ok", 5, 1]],
+    [["answer lost", 0, 1], ["refused", 5, 1], ["refused at once", 5, 1], ["ok", 5, 1]],
+    [["never arrives", 0, 1], ["refused", 5, 1], ["ok", 5, 1]],
+    [["answer lost", 0, 1], ["answer lost", 200, 1], ["ok", 200, 1]],
+    [["never arrives", 0, 1], ["ok", 200, 1]]])
+def test_an_order_whose_answer_never_came_is_placed_once(tries, signed):
+    done = submit(tries, signed, until_placed=True)
+    assert done["orders"] == [1]
+    assert done["said"][-1].startswith("placed")
+    if sum(later for _, later, _ in tries) < 120:
+        assert len(set(done["sent"])) == 1, "it was sent as another order"
+
+
+def test_an_order_in_between_does_not_make_the_page_forget():
+    done = submit([["answer lost", 0, 1], ["ok", 5, 2], ["refused at once", 5, 1], ["ok", 5, 1]])
+    assert done["orders"] == [1, 2]
+    assert done["said"][1:] == ["placed", done["said"][2], "placed earlier"]
+    assert done["said"][2].startswith("Too many requests. It is not known whether")
+
+
+def test_an_order_that_was_answered_is_over():
+    """The same form again is another order, whatever the answer was."""
+    done = submit([["ok", 0, 1], ["ok", 5, 1], ["refused", 5, 1], ["ok", 5, 1]])
+    assert done["orders"] == [1, 1, 1] and len(set(done["sent"])) == 4
+    assert done["said"] == ["placed", "placed", "Too many requests", "placed"]
+
+
+def test_a_signature_that_may_still_count_is_not_replaced():
+    """The server takes an order until its signature ends, and may need a moment more to place it."""
+    done = submit([["never arrives", 0, 1], ["never arrives", 145, 1], ["ok", 10, 1]])
+    assert done["sent"] == ["key-1", "key-1", "key-2"] and done["orders"] == [1]

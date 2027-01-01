@@ -63,7 +63,7 @@ from .config import (CORS_ORIGINS, ALLOWED_HOSTS, ENVIRONMENT, REDIS_URL, JWT_EX
                      RESEARCH_WORKER_MODE, PROCESS_ROLE)
 from .crypto import pqc
 from .services import auth_service, signal_engine, portfolio_service, security_service, integration_service, order_entry, order_security
-from .services import (canary_orders, close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
+from .services import (canary, canary_orders, close_orders, dataset_registry, fx_rates, fx_sheets, paper_broker, paper_profit, paper_statement, proposal_acceptance,
                        research_jobs, research_pipelines, research_sweeps, research_trials, shadow_runs, shadow_scheduler, strategy_approvals,
                        strategy_deployments, strategy_registry, strategy_validation, trial_matrix,
                        validation_manifest)
@@ -2451,6 +2451,17 @@ def list_canary_orders(deployment_id: str, limit: int = Query(20, ge=1, le=100),
     return canary_orders.report(db, deployment, limit)
 
 
+@app.get("/api/research/strategy-deployments/{deployment_id}/canary")
+def get_canary_readiness(deployment_id: str, user: models.User = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    """What still keeps one of the caller's deployments from a canary
+    (services/canary.py). Nothing can start one yet."""
+    row = strategy_deployments.get_for_user(db, user.id, deployment_id)
+    if row is None or row.action != strategy_deployments.STARTED:
+        raise HTTPException(404, "Deployment not found")
+    return canary.readiness(db, row)
+
+
 @app.get("/api/research/jobs")
 def list_research_jobs(limit: int = Query(20, ge=1, le=100),
                        user: models.User = Depends(get_current_user),
@@ -3277,6 +3288,8 @@ def meta():
         "asset_exchange_map": signal_engine.ASSET_EXCHANGE_MAP,
         "exchanges": exchanges_with_status,
         "execution_venue": "internal_paper_broker",
+        # Whether an order needs the signature of a key the user enrolled.
+        "orders_need_client_signature": order_security.ENVIRONMENT == "production",
     }
 
 
@@ -3348,7 +3361,7 @@ if FRONTEND_DIR.exists():
     # Assets are cached for a day, so index.html names each one with a hash
     # of its content: a deploy that changes app.js (e.g. to follow an API
     # change) reaches every browser on its next page load, never a day late.
-    _VERSIONED_ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "app.js")
+    _VERSIONED_ASSETS = ("styles.css", "vendor/three-global.js", "bg3d.js", "signing.js", "app.js")
     _index_cache: tuple = (None, "")
 
     def _index_html() -> str:

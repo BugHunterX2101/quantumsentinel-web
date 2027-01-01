@@ -99,7 +99,7 @@ def test_closes_two_sources_agree_on_are_verified_and_the_session_is_not_single_
     # The second source is asked for the session's day alone, for every symbol of the universe.
     assert sorted(calls) == [(t, dt.date(2024, 2, 21), dt.date(2024, 2, 22)) for t in ("AAA", "BBB", "CCC")]
     assert (provenance["scheme"], provenance["primary"], provenance["tolerance_bp"], provenance["replaced"],
-            provenance["carried"]) == ("qs-shadow-provenance-v3", "yahoo", 100.0, [], [])
+            provenance["carried"]) == ("qs-shadow-provenance-v4", "yahoo", 100.0, [], [])
     assert [e["symbol"] for e in provenance["symbols"]] == ["AAA", "BBB", "CCC"]
     owned = held(db, user)
     for entry in provenance["symbols"]:
@@ -273,6 +273,13 @@ MISREPORTS = {
     "no-provenance": lambda r: r.pop("provenance"),
     "not-an-object": lambda r: r.update(provenance=[]),
     "an-older-scheme": lambda r: r["provenance"].update(scheme="qs-shadow-provenance-v1"),
+    "the-last-scheme": lambda r: r["provenance"].update(scheme="qs-shadow-provenance-v3"),
+    "instrument-missing": lambda r: _entry(r, "AAA").pop("instrument"),
+    "instrument-unknown": lambda r: _entry(r, "AAA").update(instrument=None),
+    "another-instrument-type": lambda r: _entry(r, "AAA")["instrument"].update(instrument_type="etf"),
+    "another-currency": lambda r: _entry(r, "CCC")["instrument"].update(currency="EUR"),
+    "another-exchange": lambda r: _entry(r, "BBB")["instrument"].update(exchange="LSE"),
+    "datasets-unnamed": lambda r: r["market_data"].update(datasets=[]),
     "another-primary": lambda r: r["provenance"].update(primary="coinbase"),
     "looser-tolerance": lambda r: r["provenance"].update(tolerance_bp=1000.0),
     "extra-field": lambda r: r["provenance"].update(note="trust me"),

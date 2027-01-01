@@ -423,6 +423,7 @@ Every rule, status code and table is in [docs/research-lifecycle.md](docs/resear
   - Totals, profits and limits are in the home currency at the current rates. Cash can also be converted by hand, and a statement lists every movement.
   - The profit is split into price, currency and conversion cost, for the account and for each holding, and the parts add up. The account also says how much of it each currency carries.
   - An order can be previewed: what it would cost, which balances would pay and at what rate, or why it would be refused. Nothing is placed.
+  - The Portfolio tab shows all of this and has the settings, the conversions and the statement. The Order Desk has the preview.
   - Resting orders are swept every `ORDER_SWEEP_INTERVAL_SECONDS` (default 5).
 - **Orders:**
   - market, limit, stop and stop-limit;

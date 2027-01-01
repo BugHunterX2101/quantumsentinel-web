@@ -158,7 +158,7 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - Before it reads any data, the job writes and commits a `holdout_attempts` row.
   - One attempt is allowed per user, strategy version, dataset family and holdout start.
   - The job has a single attempt and is never handed back on shutdown, so a crash or a data error still spends it.
-- **Only a strategy chosen without the holdout is graded.** The verdict's signed manifest must name the current holdout start, and the evaluation must reproduce exactly when re-run on its datasets cut at that start.
+- **Only a strategy chosen without the holdout is graded.** The verdict's signed manifest must name the current holdout start and this release's engine version, both checked before the attempt is spent. The evaluation must then reproduce exactly when re-run on its datasets cut at that start.
 - **The holdout run.** The strategy runs on the uncut data from the evaluation's first session, and only the returns from the start on are graded.
 - **The grade.** `qs-holdout-policy-v1` passes a strategy only with ≥ 63 holdout sessions and an annualised Sharpe ratio ≥ 0.5. Anything else fails closed.
 - **The figures stay sealed.** The grade, its figures and its signed manifest live only in `holdout_evaluations`, which the research worker cannot read. The job's result, its audit event and the owner's view say only whether it passed.

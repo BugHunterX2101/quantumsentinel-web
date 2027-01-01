@@ -8,6 +8,8 @@ Covers:
 - L2 event replay engine
 """
 
+from collections import Counter
+
 import pytest
 from backend.services.market_microstructure import (
     BookEvent,
@@ -224,6 +226,29 @@ class TestSyntheticL2:
         for a, b in zip(e1, e2):
             assert a.price == b.price
             assert a.size == b.size
+
+    @pytest.mark.parametrize(("tick", "seed", "kinds", "prices", "sizes"), [
+        (0.01, 42, {"ADD BUY": 131, "ADD SELL": 114, "CANCEL BUY": 76,
+                    "CANCEL SELL": 72, "MODIFY BUY": 48, "MODIFY SELL": 41,
+                    "TRADE BUY": 56, "TRADE SELL": 62},
+         17686221.21, 5865030.46),
+        (0.25, 7, {"ADD BUY": 125, "ADD SELL": 131, "CANCEL BUY": 67,
+                   "CANCEL SELL": 73, "MODIFY BUY": 47, "MODIFY SELL": 33,
+                   "TRADE BUY": 68, "TRADE SELL": 56},
+         17617293.25, 4944008.63),
+    ])
+    def test_a_seed_keeps_giving_the_same_stream(self, tick, seed, kinds, prices, sizes):
+        """Experiments are identified by their events' hash: an edit must not change what a seed generates."""
+        bars = [
+            {"open": 100.0, "high": 101.5, "low": 99.0, "close": 101.0, "volume": 50_000, "timestamp": 1_700_000_000},
+            {"open": 101.0, "high": 101.2, "low": 96.0, "close": 96.5, "volume": 80_000, "timestamp": 1_700_086_400},
+            {"open": 96.5, "high": 99.0, "low": 96.0, "close": 98.7, "volume": 60_000, "timestamp": 1_700_172_800},
+        ]
+        events = generate_synthetic_l2(bars, events_per_bar=200, seed=seed, tick_size=tick)
+        assert Counter(f"{e.event_type.value} {e.side.value}" for e in events) == kinds
+        # Weighted by position, so that a changed order shows too.
+        assert sum(i * e.price for i, e in enumerate(events)) == pytest.approx(prices, rel=1e-9)
+        assert sum(i * e.size for i, e in enumerate(events)) == pytest.approx(sizes, rel=1e-9)
 
     def test_events_sorted_by_time(self):
         bars = _make_ohlcv_bars(5)

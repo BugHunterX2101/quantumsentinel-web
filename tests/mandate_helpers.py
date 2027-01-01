@@ -152,7 +152,7 @@ class Desk:
         """What one sweep did: (asset, status, reason) of each order it ended or booked."""
         with self.make() as db:
             return [(t.asset, outcome.status, outcome.reason)
-                    for t, outcome in close_orders.settle(db, redis_client)]
+                    for t, outcome in close_orders.execute(db, redis_client) + close_orders.book(db)]
 
     def fills(self):
         """The close of every open order comes, and the next session of its deployment."""

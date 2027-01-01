@@ -242,7 +242,9 @@
   once, by the first sweep after the close; an order no sweep found within
   15 minutes expires. The close comes from the strategy runtime, so the API
   reads it itself as well, with the one the order was sized at, and books
-  nothing that differs by more than 1% or lies more than 10% from it.
+  nothing that differs by more than 1% or lies more than 10% from it. A
+  deployment stopped after the close records none; its executed order is
+  then booked at the API's own reading, so stopping takes nothing back.
 - The strategy runtime, which runs the shadow sessions of started
   deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
   `positions`, `order_security_records` or the paper account's tables

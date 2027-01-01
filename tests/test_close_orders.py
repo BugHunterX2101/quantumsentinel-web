@@ -43,6 +43,20 @@ def _book_by(desk, hours):
         db.commit()
 
 
+def _due_ago(desk, asset, seconds):
+    with desk.make() as db:
+        db.execute(sa.update(models.Trade).where(models.Trade.asset == asset).values(
+            due_at=sa.func.clock_timestamp() - dt.timedelta(seconds=seconds)))
+        db.commit()
+
+
+def _sweeps(desk, patch):
+    """The app's own sweeper works on the desk."""
+    patch.setattr(main, "engine", desk.make.kw["bind"])
+    patch.setattr(main, "SessionLocal", desk.make)
+    patch.setattr(main, "_redis_client", None)
+
+
 # --------------------------------------------------------------------------
 # From its session to its close
 # --------------------------------------------------------------------------
@@ -125,11 +139,16 @@ def _unread(*_):
     raise close_orders._Unread("the provider is down")
 
 
+def _a_minute_later(patch):
+    later = close_orders.time.monotonic() + close_orders.RETRY_SECONDS
+    patch.setattr(close_orders, "time", SimpleNamespace(monotonic=lambda: later))
+
+
 @pytest.mark.parametrize("read, said", [
-    (_unread, "the closes of AAPL cannot be read: the provider is down"),
+    (_unread, "the provider is down"),
     (_bars(sized=100.0), f"no close of {NEXT} for AAPL"),
     (_bars(sized=100.0, filled=101.01), f"AAPL closed at 101.01 on {NEXT}, not at the 100 the deployment recorded"),
-    (_bars(sized=100.0, filled=float("nan")), f"AAPL closed at nan on {NEXT}, not at the 100"),
+    (_bars(sized=100.0, filled=float("nan")), f"no close of {NEXT} for AAPL"),
     # A split the collar does not see, and the reason the sizing day is read again.
     (_bars(sized=95.0, filled=100.0), f"AAPL closed at 95 on {AS_OF}, not at the 100 the deployment recorded"),
     (_bars(unit="EUR", sized=100.0, filled=100.0), "AAPL is priced in EUR, and the order in USD")])
@@ -140,10 +159,13 @@ def test_an_order_is_booked_only_at_a_close_this_process_finds_too(desk, monkeyp
         patch.setattr(close_orders, "_read", read)
         assert desk.fills() == []
         assert desk.orders() == [("AAPL", 10, "ACCEPTED")]
+        _a_minute_later(patch)
+        assert desk.sweep() == []                                   # its deadline has not passed
         _book_by(desk, -1)
+        _a_minute_later(patch)
         [(_, status, reason)] = desk.sweep()
         assert status == "EXPIRED" and said in reason
-    assert _cash(desk) == (100_000, 0)
+    assert _cash(desk) == (100_000, 0) and close_orders._retry_at == {}
 
 
 def test_a_close_that_could_not_be_confirmed_is_asked_for_again_a_minute_later(desk, monkeypatch):
@@ -156,13 +178,27 @@ def test_a_close_that_could_not_be_confirmed_is_asked_for_again_a_minute_later(d
         desk.sweep()
     assert asked == [("AAPL", AS_OF, NEXT)]
     assert desk.sweep() == []
-    later = close_orders.time.monotonic() + close_orders.RETRY_SECONDS
-    monkeypatch.setattr(close_orders, "time", SimpleNamespace(monotonic=lambda: later))
+    _a_minute_later(monkeypatch)
     assert desk.sweep() == [("AAPL", "FILLED", None)]
     assert close_orders._retry_at == {}
 
 
-def test_a_session_without_a_close_of_the_order_s_symbol_books_nothing(desk):
+def test_an_order_past_its_deadline_gets_a_second_attempt(desk, monkeypatch):
+    """The server was down since its close, and the provider fails once."""
+    desk.grant()
+    desk.place()
+    desk.falls_due()
+    desk.sweep()
+    desk.session(TOMORROW)
+    _book_by(desk, -48)
+    with monkeypatch.context() as patch:
+        patch.setattr(close_orders, "_read", _unread)
+        assert desk.sweep() == [] and desk.sweep() == []
+    _a_minute_later(monkeypatch)
+    assert desk.sweep() == [("AAPL", "FILLED", None)]
+
+
+def test_a_session_without_a_close_of_the_order_s_symbol_counts_as_none(desk):
     desk.grant()
     desk.place()
     desk.falls_due()
@@ -173,19 +209,37 @@ def test_a_session_without_a_close_of_the_order_s_symbol_books_nothing(desk):
         db.commit()
     assert desk.sweep() == []
     _book_by(desk, -1)
-    assert desk.sweep() == [("AAPL", "EXPIRED", f"the session of {NEXT} recorded no close of AAPL")]
+    assert desk.sweep() == [("AAPL", "FILLED", None)]
 
 
-def test_an_order_whose_deployment_ran_no_session_on_its_close_expires(desk):
+@pytest.mark.parametrize("close, outcome, cash", [
+    (104.0, ("FILLED", None), 100_000 - 1_040),
+    (110.01, ("EXPIRED", "AAPL closed at 110.01, more than 10% from the 100 the order was sized at"), 100_000)])
+def test_stopping_a_deployment_after_the_close_does_not_take_its_order_back(desk, close, outcome, cash):
+    """It runs no more sessions, so the close is the one this process reads."""
+    desk.grant()
+    desk.place()
+    desk.closes[NEXT] = close
+    desk.falls_due()
+    desk.sweep()
+    desk.stop()
+    _book_by(desk, 1)
+    assert desk.sweep() == []
+    _book_by(desk, -1)
+    assert desk.sweep() == [("AAPL", *outcome)]
+    assert _cash(desk) == (cash, 0)
+
+
+def test_an_order_whose_close_nobody_knows_expires(desk, monkeypatch):
     desk.grant()
     desk.place()
     desk.falls_due()
     desk.sweep()
-    _book_by(desk, 1)
-    assert desk.sweep() == []
     _book_by(desk, -1)
-    assert desk.sweep() == [("AAPL", "EXPIRED", f"the deployment ran no session on {NEXT}, whose close this order "
-                                                "was for")]
+    monkeypatch.setattr(close_orders, "_read", _bars(sized=100.0))
+    assert desk.sweep() == []
+    _a_minute_later(monkeypatch)
+    assert desk.sweep() == [("AAPL", "EXPIRED", f"no close of {NEXT} for AAPL")]
     assert _cash(desk) == (100_000, 0)
 
 
@@ -214,7 +268,7 @@ def test_an_order_waits_for_an_exchange_rate(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("read, status, said", [
-    (_unread, 503, "no close of 2026-12-31 for AAPL (the provider is down)"),
+    (_unread, 503, "the provider is down; order not accepted"),
     (_bars(), 503, "no close of 2026-12-31 for AAPL"),
     (_bars(sized=98.9), 403, "AAPL closed at 98.9 on 2026-12-31, and the order was sized at 100"),
     (_bars(sized=100.0, market="LSE"), 403, "AAPL trades in none of the markets of the session of 2026-12-31"),
@@ -326,12 +380,60 @@ def test_an_order_no_sweep_found_in_time_expires(desk):
     desk.sweep()
     assert _executed(desk) == [True]
     desk.place("MSFT")
-    with desk.make() as db:
-        db.execute(sa.update(models.Trade).where(models.Trade.asset == "MSFT").values(
-            due_at=sa.func.clock_timestamp() - dt.timedelta(minutes=15, seconds=1)))
-        db.commit()
+    _due_ago(desk, "MSFT", 15 * 60 + 1)
     assert desk.sweep() == [("MSFT", "EXPIRED", "the server did not run at the close this order was for")]
     assert desk.orders() == [("AAPL", 10, "ACCEPTED"), ("MSFT", 10, "EXPIRED")]
+
+
+def test_an_order_is_not_executed_if_the_time_runs_out_during_the_sweep(desk, monkeypatch):
+    desk.grant()
+    desk.place()
+    desk.falls_due()
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy_mandates, "ended", lambda *_: _due_ago(desk, "AAPL", 15 * 60 + 1))
+        assert desk.sweep() == [] and _executed(desk) == [False]
+    assert desk.sweep() == [("AAPL", "EXPIRED", "the server did not run at the close this order was for")]
+
+
+def test_an_order_that_cannot_be_settled_holds_up_no_other(desk, monkeypatch):
+    """Neither another deployment order nor a person's resting one, in the same sweep."""
+    def fails_for(asset, real):
+        def call(*args):
+            if asset in args or any(getattr(a, "asset", None) == asset for a in args):
+                raise ValueError("a mistake of ours")
+            return real(*args)
+        return call
+    _sweeps(desk, monkeypatch)
+    desk.grant()
+    for asset in ("AAPL", "MSFT", "NVDA"):
+        desk.place(asset)
+    desk.falls_due()
+    desk.session(TOMORROW)
+    with desk.make() as db:
+        order_entry.submit(db, "other", schemas.OrderRequest(asset="TSLA", side="buy", quantity=1, order_type="limit",
+                                                             limit_price=90.0))
+    monkeypatch.setattr(trading_service, "get_last_price", lambda _: 89.0)
+    halted, read = strategy_mandates._halted, close_orders._read
+    with monkeypatch.context() as patch:
+        patch.setattr(strategy_mandates, "_halted", fails_for("AAPL", halted))
+        patch.setattr(close_orders, "_read", fails_for("MSFT", read))
+        assert main.sweep_open_orders_once() == 2
+    assert desk.orders() == [("AAPL", 10, "ACCEPTED"), ("MSFT", 10, "ACCEPTED"), ("NVDA", 10, "FILLED"),
+                             ("TSLA", 1, "FILLED")]
+    assert _executed(desk) == [False, True, True, False]
+    _a_minute_later(monkeypatch)
+    assert main.sweep_open_orders_once() == 2
+
+
+def test_the_sweeper_books_last(desk, monkeypatch):
+    """Booking waits for a provider, and the other orders do not wait for it."""
+    _sweeps(desk, monkeypatch)
+    done = []
+    for module, name in ((close_orders, "execute"), (close_orders, "book"), (paper_broker, "process_open_orders"),
+                         (paper_broker, "reject_abandoned_orders")):
+        monkeypatch.setattr(module, name, lambda *_, name=name: (done.append(name), [])[1])
+    assert main.sweep_open_orders_once() == 0
+    assert (done[0], done[-1], len(done)) == ("execute", "book", 4)
 
 
 def test_a_stop_waits_for_an_order_being_executed(desk, monkeypatch):
@@ -376,9 +478,7 @@ def test_the_sweeper_settles_them_and_writes_down_why(desk, monkeypatch):
     desk.closes[NEXT] = 120.0
     desk.falls_due()
     desk.session(TOMORROW)
-    monkeypatch.setattr(main, "engine", desk.make.kw["bind"])
-    monkeypatch.setattr(main, "SessionLocal", desk.make)
-    monkeypatch.setattr(main, "_redis_client", None)
+    _sweeps(desk, monkeypatch)
     assert main.sweep_open_orders_once() == 2
     with desk.make() as db:
         logged = db.query(models.AuditLog).filter_by(action="ORDER_EXPIRED").all()

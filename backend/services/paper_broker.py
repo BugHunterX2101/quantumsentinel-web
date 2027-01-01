@@ -618,7 +618,7 @@ def process_open_orders(db: Session, redis_client=None) -> list[tuple[models.Tra
     stay open) rather than filled at a guessed price. Safe to run from
     several workers at once: each fill is a compare-and-set.
 
-    An order for a later close is not one of these (close_orders.settle).
+    An order for a later close is not one of these (close_orders.py).
 
     Only the orders the current price can act on are loaded (see
     _actionable): a book of resting orders far from the market costs one

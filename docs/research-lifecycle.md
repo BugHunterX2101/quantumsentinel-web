@@ -232,8 +232,8 @@ This page follows a strategy from a frozen dataset to a shadow deployment. Each 
   - **Which close:** its own market's on the next day that all the deployment's markets trade. In a deployment of US shares and crypto, Friday's orders all fill on Monday.
   - **Until then** it rests, with the cash for the sizing close plus 10% reserved. The mandate's limit and the 5% cap are held against that amount too. Its user can cancel it.
   - **At the close** the sweeper executes it or ends it, once. It is cancelled if the deployment was stopped, the mandate's key was revoked or a kill switch covers it. It expires if no sweep ran within 15 minutes. From the close on nobody can cancel it: they could have seen the price.
-  - **Afterwards** it is booked at the close the deployment's next session recorded, if the API reads the same within 1%, for both days and in the same currency.
-  - **It expires unfilled** if that close is more than 10% from the one it was sized at, or if the close is not known and confirmed by the next session's deadline.
+  - **Afterwards** it is booked at the close the deployment's next session recorded, if the API reads the same within 1%, for both days and in the same currency. If no session recorded that close by the next one's deadline, the API books it at its own reading: a deployment stopped after the close runs no more sessions, and stopping it does not take the order back.
+  - **It expires unfilled** if that close is more than 10% from the one it was sized at, or if after that deadline two attempts a minute apart still cannot confirm it.
 - **Browser session only**, as for approvals.
 
 ## 10. Shadow sessions

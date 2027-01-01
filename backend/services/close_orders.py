@@ -14,21 +14,25 @@ is accepted before that close, and booked at it once the close is known.
 * it is reserved, and held to its limits, at the most it can cost: the close
   it was sized at plus PRICE_COLLAR.
 
-``settle`` is the sweeper's. Once an order is due, it is *executed* or ended,
-once: it is cancelled if its deployment was stopped, its mandate's key revoked
-or a kill switch covers it, and it expires if no sweep ran within
-EXECUTE_WITHIN. Later than that, whoever acts may have seen the close. Nobody
-can cancel an order that is due, for the same reason (paper_broker.CANCELLABLE).
+``execute`` and ``book`` are the sweeper's. Once an order is due, it is
+*executed* or ended, once: it is cancelled if its deployment was stopped, its
+mandate's key revoked or a kill switch covers it, and it expires if no sweep
+ran within EXECUTE_WITHIN. Later than that, whoever acts may have seen the
+close. Nobody can cancel an order that is due, for the same reason
+(paper_broker.CANCELLABLE).
 
 An executed order is booked at the close the deployment's next session ran on
 (``shadow_sessions.provenance``), the one its own book fills at. That close and
 the one the order was sized at both come from the strategy runtime, so this
 process reads both days itself as well, and books only if it finds the same
-within TOLERANCE. Two exceptions end the order unfilled:
+within TOLERANCE. If no such session recorded one by ``book_by``, when it was
+itself due, this process's own reading is the close: a deployment that was
+stopped after the close runs no more sessions, and its user must not be able
+to take the order back that way. Two things end an executed order unfilled:
 
 * the close is further than PRICE_COLLAR from the one it was sized at;
-* ``book_by`` passes, when the fill session itself was due, with no such
-  session recorded, or with closes that differ or cannot be read.
+* ``book_by`` has passed, and two attempts a minute apart found closes that
+  differ or cannot be read.
 
 The sizing day's close differs when the share was split since: the quantity is
 then in the units of before, and nothing here restates it. A dividend does not
@@ -58,9 +62,11 @@ EXECUTE_WITHIN = dt.timedelta(minutes=15)
 # After a close that could not be read or compared: the sweeper runs every few seconds.
 RETRY_SECONDS = 60
 # One sweep starts no more bookings after this long, so that reading the closes
-# of many orders does not hold up the orders that fall due meanwhile.
-BOOK_SECONDS = 30
+# of many orders does not hold up the orders the next one fills.
+BOOK_SECONDS = 10
 _Trade = models.Trade
+_NOW, _NOT_EXECUTED = func.clock_timestamp(), _Trade.executed_at.is_(None)
+_IN_TIME = _Trade.due_at >= _NOW - EXECUTE_WITHIN
 _retry_at: dict[str, float] = {}    # order id -> time.monotonic()
 
 
@@ -87,7 +93,7 @@ class _Bars:
 
 
 class _Unread(Exception):
-    """The provider does not say."""
+    """The close, or a rate to convert at, is not known."""
 
 
 def _read(symbol: str, first: dt.date, last: dt.date) -> _Bars:
@@ -95,9 +101,9 @@ def _read(symbol: str, first: dt.date, last: dt.date) -> _Bars:
     try:
         snapshot = market_data.default_provider().snapshot(request)
     except dataset_providers.ProviderError as exc:
-        raise _Unread(str(exc)) from exc
+        raise _Unread(f"the closes of {symbol} cannot be read: {exc}") from exc
     if not snapshot.datasets:
-        raise _Unread(snapshot.unavailable.get(symbol, "no data returned"))
+        raise _Unread(f"the closes of {symbol} cannot be read: {snapshot.unavailable.get(symbol, 'no data returned')}")
     dataset = snapshot.datasets[0]
     listed, bars = dataset.table("instruments").columns, dataset.table("bars").columns
     return _Bars(market_calendars.market_for(listed["instrument_type"][0], listed["exchange"][0]),
@@ -124,7 +130,7 @@ def plan(db: Session, intent: strategy_mandates.Intent, req: schemas.OrderReques
     try:
         bars = _read(req.asset, intent.as_of, intent.as_of)
     except _Unread as exc:
-        raise HTTPException(503, f"no close of {intent.as_of} for {req.asset} ({exc}); order not accepted") from exc
+        raise HTTPException(503, f"{exc}; order not accepted") from exc
     if bars.market not in markets:
         raise HTTPException(403, f"{req.asset} trades in none of the markets of the session of {intent.as_of}")
     close = bars.closes.get(intent.as_of)
@@ -139,13 +145,6 @@ def plan(db: Session, intent: strategy_mandates.Intent, req: schemas.OrderReques
     return Close(reference, bars.unit, *when)
 
 
-def settle(db: Session, redis_client=None) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
-    """Execute or end the orders that are due, and book the executed ones
-    whose close is known. Called by the sweeper. ``redis_client`` is the app's
-    own: without it, a kill switch set in another process is not seen."""
-    return _execute(db, redis_client) + _book(db)
-
-
 def _open():
     return _Trade.order_type == ORDER_TYPE, _Trade.status == "ACCEPTED"
 
@@ -158,40 +157,50 @@ def _end(db: Session, order_id: str, status: str, reason: str,
     return [(trade, paper_broker.FillOutcome(status, reason))] if closed else []
 
 
-def _execute(db: Session, redis_client) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
-    now, not_executed = func.clock_timestamp(), _Trade.executed_at.is_(None)
-    due = db.execute(select(_Trade.id, _Trade.due_at < now - EXECUTE_WITHIN).where(
-        *_open(), not_executed, _Trade.due_at <= now).order_by(_Trade.due_at, _Trade.id)).all()
+def execute(db: Session, redis_client=None) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
+    """Execute or end the orders that are due. Called by the sweeper.
+    ``redis_client`` is the app's own: without it, a kill switch set in
+    another process is not seen."""
+    due = db.execute(select(_Trade.id, ~_IN_TIME).where(
+        *_open(), _NOT_EXECUTED, _Trade.due_at <= _NOW).order_by(_Trade.due_at, _Trade.id)).all()
     db.rollback()
     outcomes = []
     for order_id, too_late in due:
-        if too_late:
-            outcomes += _end(db, order_id, "EXPIRED", "the server did not run at the close this order was for",
-                             not_executed)
-            continue
+        # What fails for one order holds up no other: the next sweep asks
+        # again, until the order expires.
         try:
-            ended = strategy_mandates.ended(db, order_id, redis_client)
+            outcomes += _execute(db, order_id, too_late, redis_client)
         except HTTPException as exc:
-            # Unknown is neither: the next sweep asks again, until the order expires.
             db.rollback()
             log.warning("order %s is due, and cannot be executed yet: %s", order_id, exc.detail)
-            continue
-        if ended is not None:
+        except Exception:
             db.rollback()
-            outcomes += _end(db, order_id, "CANCELLED", ended, not_executed)
-            continue
-        db.execute(update(_Trade).where(_Trade.id == order_id, *_open(), not_executed)
-                   .values(executed_at=now).execution_options(synchronize_session=False))
-        db.commit()
+            log.exception("order %s is due, and executing it failed", order_id)
     return outcomes
 
 
-def _book(db: Session) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
+def _execute(db: Session, order_id: str, too_late: bool,
+             redis_client) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
+    if too_late:
+        return _end(db, order_id, "EXPIRED", "the server did not run at the close this order was for", _NOT_EXECUTED)
+    ended = strategy_mandates.ended(db, order_id, redis_client)
+    if ended is not None:
+        db.rollback()
+        return _end(db, order_id, "CANCELLED", ended, _NOT_EXECUTED)
+    db.execute(update(_Trade).where(_Trade.id == order_id, *_open(), _NOT_EXECUTED, _IN_TIME)
+               .values(executed_at=_NOW).execution_options(synchronize_session=False))
+    db.commit()
+    return []
+
+
+def book(db: Session) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
+    """Book the executed orders whose close is known. Called by the sweeper,
+    after everything that does not wait for a provider."""
     record, mandate = models.OrderSecurityRecord, models.StrategyMandate
     session, intended = models.ShadowSession, models.ShadowOrder
     rows = db.execute(select(
         _Trade.id, _Trade.asset, _Trade.price_unit, _Trade.fill_session, record.mandate_as_of,
-        intended.reference_close, session.provenance, (_Trade.book_by < func.clock_timestamp()).label("overdue"))
+        intended.reference_close, session.provenance, (_Trade.book_by < _NOW).label("overdue"))
         .join(record, record.trade_id == _Trade.id).join(mandate, mandate.id == record.mandate_id)
         .join(intended, (intended.deployment_id == mandate.deployment_id) & (intended.symbol == _Trade.asset)
               & (intended.as_of == record.mandate_as_of))
@@ -202,50 +211,49 @@ def _book(db: Session) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
     for row in rows:
         if time.monotonic() - started > BOOK_SECONDS:
             break
-        if row.provenance is None:
-            if row.overdue:
-                outcomes += _end(db, row.id, "EXPIRED", f"the deployment ran no session on {row.fill_session}, whose "
-                                                        "close this order was for")
+        recorded = next((s["close"] for s in (row.provenance or {}).get("symbols", []) if s["symbol"] == row.asset),
+                        None)
+        if (recorded is None and not row.overdue) or time.monotonic() < _retry_at.get(row.id, 0):
             continue
-        close = next((s["close"] for s in row.provenance.get("symbols", []) if s["symbol"] == row.asset), None)
-        if close is not None and _differs(close, row.reference_close, PRICE_COLLAR):
-            outcomes += _end(db, row.id, "EXPIRED", f"{row.asset} closed at {close:.10g}, more than {PRICE_COLLAR:.0%} "
-                                                    f"from the {row.reference_close:.10g} the order was sized at")
+        try:
+            outcomes += _book(db, row, _confirmed(row, recorded))
             continue
-        if not row.overdue and time.monotonic() < _retry_at.get(row.id, 0):
-            continue
-        problem = _unconfirmed(row, close)
-        if problem is None:
-            trade = db.get(_Trade, row.id)
-            outcome = paper_broker.fill_order(db, trade, close)
-            if outcome.status != "WAITING":
-                _retry_at.pop(row.id, None)
-                outcomes.append((trade, outcome))
+        except _Unread as exc:
+            if row.overdue and row.id in _retry_at:
+                outcomes += _end(db, row.id, "EXPIRED", str(exc))
                 continue
-            problem = outcome.reason
-        if row.overdue:
-            outcomes += _end(db, row.id, "EXPIRED", problem)
-            continue
-        log.warning("executed order %s is not booked yet: %s", row.id, problem)
+            log.warning("executed order %s is not booked yet: %s", row.id, exc)
+        except Exception:       # not the order's fault: it stays open until this is mended
+            db.rollback()
+            log.exception("booking executed order %s failed", row.id)
         _retry_at[row.id] = time.monotonic() + RETRY_SECONDS
     return outcomes
 
 
-def _unconfirmed(row, close: float | None) -> str | None:
-    """Why ``close``, which the deployment's session recorded, is not one to
-    book ``row``'s order at, or None."""
-    if close is None:
-        return f"the session of {row.fill_session} recorded no close of {row.asset}"
-    try:
-        bars = _read(row.asset, row.mandate_as_of, row.fill_session)
-    except _Unread as exc:
-        return f"the closes of {row.asset} cannot be read: {exc}"
+def _confirmed(row, recorded: float | None) -> float:
+    """The close to book ``row``'s order at: the one its deployment's session
+    ``recorded``, if this process finds the same, or the one it finds if none
+    was recorded. Raises _Unread."""
+    bars = _read(row.asset, row.mandate_as_of, row.fill_session)
     if bars.unit != row.price_unit:
-        return f"{row.asset} is priced in {bars.unit}, and the order in {row.price_unit}"
-    for day, recorded in ((row.mandate_as_of, row.reference_close), (row.fill_session, close)):
-        read = bars.closes.get(day)
-        if read is None:
-            return f"no close of {day} for {row.asset}"
-        if _differs(read, recorded, TOLERANCE):
-            return f"{row.asset} closed at {read:.10g} on {day}, not at the {recorded:.10g} the deployment recorded"
-    return None
+        raise _Unread(f"{row.asset} is priced in {bars.unit}, and the order in {row.price_unit}")
+    for day, expected in ((row.mandate_as_of, row.reference_close), (row.fill_session, recorded)):
+        found = bars.closes.get(day)
+        if found is None or not found > 0:
+            raise _Unread(f"no close of {day} for {row.asset}")
+        if expected is not None and _differs(found, expected, TOLERANCE):
+            raise _Unread(f"{row.asset} closed at {found:.10g} on {day}, not at the {expected:.10g} the deployment "
+                          "recorded")
+    return found if recorded is None else recorded
+
+
+def _book(db: Session, row, close: float) -> list[tuple[models.Trade, paper_broker.FillOutcome]]:
+    if _differs(close, row.reference_close, PRICE_COLLAR):
+        return _end(db, row.id, "EXPIRED", f"{row.asset} closed at {close:.10g}, more than {PRICE_COLLAR:.0%} from "
+                                           f"the {row.reference_close:.10g} the order was sized at")
+    trade = db.get(_Trade, row.id)
+    outcome = paper_broker.fill_order(db, trade, close)
+    if outcome.status == "WAITING":
+        raise _Unread(outcome.reason)
+    _retry_at.pop(row.id, None)
+    return [(trade, outcome)]

@@ -310,9 +310,10 @@ def sweep_open_orders_once() -> int:
             db = SessionLocal()
             try:
                 settled = 0
-                for settle in (lambda: close_orders.settle(db, _redis_client),
+                for settle in (lambda: close_orders.execute(db, _redis_client),
                                lambda: paper_broker.process_open_orders(db, _redis_client),
-                               lambda: paper_broker.reject_abandoned_orders(db)):
+                               lambda: paper_broker.reject_abandoned_orders(db),
+                               lambda: close_orders.book(db)):
                     for trade, outcome in settle():
                         if outcome.status == "NOT_OPEN":
                             continue

@@ -33,6 +33,10 @@ _GENESIS_HASH = "0" * 64
 # This process's own record of the switches, for when there is no Redis to ask
 # (development). Redis has the switches of every process.
 _KILL_SWITCHES: set[tuple[str, str | None]] = set()
+# A user's trading halted by an operator. It is a switch beside the one the
+# user sets, so that clearing theirs cannot clear it, even at the same moment.
+OPERATOR_HALT = "operator_user"
+_SCOPES = frozenset({"global", "user", "asset", OPERATOR_HALT})
 
 
 def _decimal(value: float | Decimal | None) -> str | None:
@@ -198,18 +202,12 @@ async def assert_risk_gate_async(*, user_id: str, asset: str, side: str, quantit
     """Central execution boundary (async version for Redis). Must run before order is signed."""
     from . import redis_store
 
-    # Check kill switches via Redis
-    blocked = False
+    switches = _with_halts([("global", None), ("user", user_id), ("asset", asset.upper())])
     if redis_client:
-        blocked = (
-            await redis_store.is_kill_switch_active(redis_client, "global") or
-            await redis_store.is_kill_switch_active(redis_client, "user", user_id) or
-            await redis_store.is_kill_switch_active(redis_client, "asset", asset.upper())
-        )
+        blocked = await redis_store.any_kill_switch_active(redis_client, switches)
     else:
         # In-memory fallback
-        blocked = (("global", None) in _KILL_SWITCHES or ("user", user_id) in _KILL_SWITCHES
-                   or ("asset", asset.upper()) in _KILL_SWITCHES)
+        blocked = any(switch in _KILL_SWITCHES for switch in switches)
     if blocked:
         raise HTTPException(423, "trading kill switch is active")
 
@@ -223,12 +221,18 @@ async def assert_risk_gate_async(*, user_id: str, asset: str, side: str, quantit
         raise HTTPException(400, "risk gate: leverage limit exceeded")
 
 
+def _with_halts(switches: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    return [*switches, *((OPERATOR_HALT, name) for scope, name in switches if scope == "user")]
+
+
 def kill_switch_set(switches: list[tuple[str, str | None]], redis_client=None) -> bool:
-    """Whether any of ``switches``, each a scope and an identifier, is set.
+    """Whether any of ``switches``, each a scope and an identifier, is set. A
+    user's is set if they or an operator set it.
 
     Redis alone answers when there is one: this process may have set a switch
     that another has cleared since. Raises a 503 in production when Redis
     cannot be read, because unknown is not "no kill switch"."""
+    switches = _with_halts(switches)
     if redis_client is not None:
         from . import redis_store
         known = redis_store.run_sync(redis_store.any_kill_switch_active(redis_client, switches))
@@ -259,8 +263,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
                                  enabled: bool = True) -> None:
     """Set or clear a kill switch (async, Redis-backed)."""
     from . import redis_store
-    if scope not in {"global", "user", "asset"}:
-        raise ValueError("scope must be global, user, or asset")
+    if scope not in _SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(sorted(_SCOPES))}")
     normalized_id = identifier.upper() if scope == "asset" and identifier else identifier
     await redis_store.set_kill_switch(redis_client, scope, normalized_id, enabled)
     # Also update in-memory for sync fallback
@@ -273,8 +277,8 @@ async def set_kill_switch_async(redis_client, scope: str, identifier: str | None
 
 def set_kill_switch(scope: str, identifier: str | None = None, enabled: bool = True) -> None:
     """Set or clear a kill switch (sync, in-memory only — for dev/tests)."""
-    if scope not in {"global", "user", "asset"}:
-        raise ValueError("scope must be global, user, or asset")
+    if scope not in _SCOPES:
+        raise ValueError(f"scope must be one of {', '.join(sorted(_SCOPES))}")
     value = (scope, identifier.upper() if scope == "asset" and identifier else identifier)
     if enabled:
         _KILL_SWITCHES.add(value)

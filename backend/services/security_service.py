@@ -618,7 +618,8 @@ def key_health(db: Session, user_id: str) -> dict:
     # Use SQLAlchemy 2.0-style select() for consistency with the rest of the codebase
     keys = db.execute(
         select(models.KeyPair).where(
-            models.KeyPair.user_id == user_id, models.KeyPair.is_active.is_(True)
+            models.KeyPair.user_id == user_id, models.KeyPair.is_active.is_(True),
+            models.KeyPair.fingerprint.is_(None),       # the user rotates their own (signing_keys.py)
         )
     ).scalars().all()
     now = dt.datetime.now(dt.timezone.utc)

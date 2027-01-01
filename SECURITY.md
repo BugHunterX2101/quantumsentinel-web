@@ -47,6 +47,13 @@
   client-held ML-DSA-65 signing key, bounded expiry, and one-time nonce. The
   reference development UI uses clearly labelled server attestation only, so
   it is never confused with client authorisation.
+- **Signing keys**: a user enrols the public half of a key pair made on their
+  own device (`POST /api/security/signing-keys`): from a browser session, with
+  the account's password (failed attempts count towards the login lockout) and
+  the key's signature over a statement that names the user and the key. The
+  server never has the private half, and a database check refuses an enrolled
+  key with one. The pair the server makes for each user at registration does
+  not sign orders. A key is enrolled once: a revoked one stays revoked.
 - Order retries use `Idempotency-Key`; reusing a key with a different payload
   is rejected. Audit entries are ML-DSA signed and linked in a signed SHA-256
   hash chain to make modification, deletion, or reordering detectable.

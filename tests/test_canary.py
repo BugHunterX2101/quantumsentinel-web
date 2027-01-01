@@ -63,7 +63,8 @@ def read(client, started):
 def test_twenty_sessions_in_a_row_on_time_are_enough(client, db, started):
     record(db, started, 20)
     assert read(client, started) == {"deployment_id": started[1]["id"], "ready": True, "reasons": [],
-                                     "sessions_on_time": 20, "sessions_needed": 20, "currency": "USD"}
+                                     "sessions_on_time": 20, "sessions_needed": 20, "price_unit": "USD",
+                                     "currency": "USD"}
 
 
 @pytest.mark.parametrize("count, late, on_time", [(19, (), 19), (25, (6,), 19), (25, (25,), 0), (25, (3, 9), 16)])
@@ -119,6 +120,7 @@ def test_what_it_trades_must_be_something_the_paper_account_can_hold(client, db,
     record(db, started, 20, listed=listed)
     found = read(client, started)
     assert (found["reasons"], found["currency"], found["ready"]) == (reasons, currency, not reasons)
+    assert found["price_unit"] == (currency and listed[0]["currency"])       # pence, where the currency is pounds
 
 
 @pytest.mark.parametrize("odd, reason", [

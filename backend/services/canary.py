@@ -16,7 +16,8 @@ the way, from what the deployment's own sessions recorded.
   (``provenance``, which the runtime read back from the datasets). Every
   symbol must be something the paper account can hold, and all of them
   priced in one unit, since a strategy adds its prices up as they are: pence
-  and pounds are two.
+  and pounds are two. ``price_unit`` names it. The strategy's capital is
+  counted in it as well, so 100,000 in pence is 1,000 pounds.
 """
 from __future__ import annotations
 
@@ -51,14 +52,15 @@ def readiness(db: Session, deployment: models.StrategyDeployment) -> dict:
         counted = []
     if len(counted) < SESSIONS_NEEDED:
         reasons.add("too_few_sessions")
-    found, currency = _instruments([row.provenance for row in counted])
+    found, price_unit = _instruments([row.provenance for row in counted])
     return {"deployment_id": deployment.id, "ready": not (reasons | found), "reasons": sorted(reasons | found),
-            "sessions_on_time": len(counted), "sessions_needed": SESSIONS_NEEDED, "currency": currency}
+            "sessions_on_time": len(counted), "sessions_needed": SESSIONS_NEEDED,
+            "price_unit": price_unit, "currency": price_unit and fx_rates.unit(price_unit).currency}
 
 
 def _instruments(provenances: list) -> tuple[set[str], str | None]:
-    """What the sessions' symbols put in the way, and the one currency they
-    are priced in (None: not one, or not known)."""
+    """What the sessions' symbols put in the way, and the one unit they are
+    priced in (None: not one, or not one an account can hold)."""
     # A session from before migration 0028 has no provenance, and one before scheme v4 no instruments in it.
     listed = [entry.get("instrument") for p in provenances for entry in (p["symbols"] if p else [{}])]
     if not listed or None in listed:
@@ -69,7 +71,7 @@ def _instruments(provenances: list) -> tuple[set[str], str | None]:
     units = {i["currency"] for i in listed}
     if len(units) > 1:
         return reasons | {"mixed_currency"}, None
-    try:
-        return reasons, fx_rates.unit(units.pop()).currency
-    except fx_rates.UnsupportedCurrency:
+    price_unit = units.pop()
+    if price_unit not in fx_rates.UNITS:
         return reasons | {"currency_not_supported"}, None
+    return reasons, price_unit

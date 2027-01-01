@@ -118,7 +118,7 @@ Rationale, statement and quote fields of a proposal are model output: render the
 | `GET` | `/api/research/strategy-deployments` | User | Starts and stops; a start is `running` until stopped (`?limit=` ≤ 200) |
 | `GET` | `/api/research/strategy-deployments/{deployment_id}` | User | One row |
 | `GET` | `/api/research/strategy-deployments/{deployment_id}/sessions` | User | The sessions it has run in shadow, newest first: equity, cash, positions at their closes, labels, and the orders it intended, none of which was placed (`?limit=` ≤ 500) |
-| `GET` | `/api/research/strategy-deployments/{deployment_id}/canary` | User | What still keeps it from a canary: `ready`, `reasons`, `sessions_on_time` of `sessions_needed` (20), and the `currency` it trades in. Nothing can start a canary yet |
+| `GET` | `/api/research/strategy-deployments/{deployment_id}/canary` | User | What still keeps it from a canary: `ready`, `reasons`, `sessions_on_time` of `sessions_needed` (20), the `price_unit` its prices and its capital are counted in (`GBp`: pence), and that unit's `currency`. Nothing can start a canary yet |
 
 ## Jobs and queue
 

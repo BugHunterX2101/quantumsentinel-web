@@ -30,6 +30,27 @@ ready() {
   done
   return 1
 }
+# On some runners the first nginx start fails because something outside this
+# script holds port 443, before any container here has used it. On exactly that
+# error, print what holds the port, wait for it to be free and try once more.
+# Any other failure, or a port that stays taken, fails as before.
+first_up() {
+  local log="$RUNNER_TEMP/first_up.log"
+  "${OLD[@]}" up -d --build 2>&1 | tee "$log" && return 0
+  grep -q "failed to bind host port .*:443/tcp: address already in use" "$log" || return 1
+  for _ in $(seq 1 30); do
+    echo "sockets on port 443:"
+    sudo ss -Htanp "sport = :443" | tee "$RUNNER_TEMP/port_443.txt"
+    if [ ! -s "$RUNNER_TEMP/port_443.txt" ]; then
+      echo "::warning::port 443 was taken at the first nginx start and is free now; trying once more"
+      "${OLD[@]}" up -d
+      return
+    fi
+    sleep 2
+  done
+  echo "port 443 is still taken"
+  return 1
+}
 sessions() {
   "${NEW[@]}" exec -T postgres psql -U quantumsentinel -d quantumsentinel -Atc \
     "SELECT string_agg(DISTINCT usename, ',' ORDER BY usename) FROM pg_stat_activity WHERE application_name = 'quantumsentinel'"
@@ -157,7 +178,7 @@ EOF
 echo "::endgroup::"
 
 echo "::group::A. the superuser-era stack"
-"${OLD[@]}" up -d --build
+first_up
 ready
 python3 .github/scripts/compose_smoke.py seed era-a@example.com
 echo "sessions: $(sessions)"

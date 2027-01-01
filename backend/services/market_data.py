@@ -358,6 +358,23 @@ def _checked_holdouts(holdouts) -> dict[str, dt.date]:
     return dict(holdouts)
 
 
+def instruments_of(sources) -> dict[str, dict[str, str]]:
+    """What the instruments tables of ``sources``, (dataset id, Dataset)
+    pairs, say each symbol is (MarketData.instruments)."""
+    found: dict[str, dict[str, str]] = {}
+    for dataset_id, dataset in sources:
+        try:
+            columns = dataset.table("instruments").columns
+        except KeyError as exc:
+            raise MarketDataError(f"dataset {dataset_id} does not say what its symbols are") from exc
+        names = ("instrument_type", "exchange", "currency")
+        for symbol, *values in zip(*(columns[name].tolist() for name in ("symbol", *names))):
+            row = dict(zip(names, values))
+            if found.setdefault(symbol, row) != row:
+                raise MarketDataError(f"the datasets disagree on what {symbol} is")
+    return found
+
+
 class MarketData:
     """The market data one research task used (see the module docstring)."""
 
@@ -488,18 +505,7 @@ class MarketData:
         table of the datasets used: {symbol: {"instrument_type", "exchange",
         "currency"}} (market_calendars.market_for takes the first two). A
         symbol two datasets describe differently is refused."""
-        found: dict[str, dict[str, str]] = {}
-        for dataset_id in sorted(self.used):
-            try:
-                columns = self._sources[dataset_id].table("instruments").columns
-            except KeyError as exc:
-                raise MarketDataError(f"dataset {dataset_id} does not say what its symbols are") from exc
-            names = ("instrument_type", "exchange", "currency")
-            for symbol, *values in zip(*(columns[name].tolist() for name in ("symbol", *names))):
-                row = dict(zip(names, values))
-                if found.setdefault(symbol, row) != row:
-                    raise MarketDataError(f"the datasets disagree on what {symbol} is")
-        return found
+        return instruments_of((dataset_id, self._sources[dataset_id]) for dataset_id in sorted(self.used))
 
     def _bar_checks(self) -> dict:
         checks = sorted(self.checks.items())

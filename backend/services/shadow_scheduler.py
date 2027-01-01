@@ -211,8 +211,15 @@ def _missed(db: Session, deployment_id: str, now: dt.datetime) -> list[dict]:
             break
         missed.insert(0, {"as_of": row.as_of.isoformat(), "deadline_at": _utc_iso(row.deadline_at),
                           "recorded_at": _utc_iso(row.created_at), "unanswered": []})
-    day, markets = rows[0].as_of, list(rows[0].markets)
-    while len(missed) < MISSES_TO_DEMOTE and day < now.date():
+    missed += unrecorded(list(rows[0].markets), rows[0].as_of, now, MISSES_TO_DEMOTE - len(missed))
+    return missed if len(missed) >= MISSES_TO_DEMOTE else []
+
+
+def unrecorded(markets: list[str], last: dt.date, now: dt.datetime, most: int) -> list[dict]:
+    """The sessions of ``markets`` after ``last``, the last one recorded,
+    whose deadlines have passed, the first ``most`` of them (``_missed``)."""
+    missed, day = [], last
+    while len(missed) < most and day < now.date():
         day += dt.timedelta(days=1)
         due_by = _due_by(markets, day)
         if due_by is None:
@@ -222,7 +229,7 @@ def _missed(db: Session, deployment_id: str, now: dt.datetime) -> list[dict]:
             break
         missed.append({"as_of": day.isoformat(), "deadline_at": _utc_iso(deadline), "recorded_at": None,
                        "unanswered": unanswered})
-    return missed if len(missed) >= MISSES_TO_DEMOTE else []
+    return missed
 
 
 def _breach(db: Session, deployment: models.StrategyDeployment) -> tuple[str, dict] | None:

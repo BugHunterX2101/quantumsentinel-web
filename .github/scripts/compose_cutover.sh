@@ -20,8 +20,20 @@ cd "$(git rev-parse --show-toplevel)"
 QS_CODE_COMMIT=$(git rev-parse HEAD)
 export QS_CODE_COMMIT
 
-OLD=(docker compose -p qsci -f "$RUNNER_TEMP/compose.superuser.yml" --project-directory . --env-file .env.production)
-NEW=(docker compose -p qsci -f docker-compose.production.yml --env-file .env.production)
+# Some runners have their own listener on 127.0.0.2:443 (GitHub's outbound-proxy), and
+# nginx cannot publish port 443 on every address beside it. Here it publishes on
+# 127.0.0.1 only, which is all this script connects to. tests/test_production_compose.py
+# holds the production file's own ports.
+PORTS="$RUNNER_TEMP/compose.ports.yml"
+cat > "$PORTS" <<'EOF'
+services:
+  nginx:
+    ports: !override
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+EOF
+OLD=(docker compose -p qsci -f "$RUNNER_TEMP/compose.superuser.yml" -f "$PORTS" --project-directory . --env-file .env.production)
+NEW=(docker compose -p qsci -f docker-compose.production.yml -f "$PORTS" --env-file .env.production)
 
 ready() {
   for _ in $(seq 1 60); do
@@ -95,6 +107,7 @@ backup_pass() {
 }
 
 echo "::group::Image, TLS certificate and a generated production environment"
+echo "the runner's own listeners on port 443: $(sudo ss -Hltnp "sport = :443")"
 docker build -q -t quantumsentinel-web:production . > /dev/null
 mkdir -p deploy/tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \

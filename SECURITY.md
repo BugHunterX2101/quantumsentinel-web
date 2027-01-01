@@ -132,12 +132,11 @@
 - Kill switches are stored in Redis (`qs:risk:kill:*`) for multi-worker
   consistency and audit-logged for compliance. Every process goes by Redis
   alone, so a switch set through one and cleared through another is cleared
-  everywhere. A switch refuses new orders, and the resting ones it covers are
-  held unfilled until it is cleared. In production no order is accepted or
-  filled from the book while Redis cannot be read.
-  A switch covers everything, one user, one asset or one strategy deployment.
-  A deployment's order is checked against all four again in the transaction
-  that stores it.
+  everywhere. A switch covers everything, one user, one asset or one strategy
+  deployment. It refuses new orders, and the resting ones it covers are held
+  unfilled until it is cleared. A deployment's order is checked against all
+  four again in the transaction that stores it. In production no order is
+  accepted or filled from the book while Redis cannot be read.
 
 ## Frontend security
 

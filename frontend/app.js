@@ -2112,23 +2112,41 @@ async function orderRequest(order) {
 
 // An order whose answer never came may have been placed. The same form again
 // sends the same request again, signature and all, which places it only once.
-let _unansweredOrder = null;  // { form, key, body }
+// Nothing but an answer that says it is placed, or a signature that ran out
+// before it was, ends that: a refusal says nothing about the first try.
+const _unansweredOrders = new Map();  // form → { key, body }
+const SIGNATURE_GRACE_SECONDS = 30;   // for one the server was still placing when it ran out
+
 async function sendOrder(order) {
   const form = JSON.stringify([state.user.user_id, order]);
-  const again = _unansweredOrder?.form === form;
-  if (!again) _unansweredOrder = { form, key: newIdempotencyKey(), body: JSON.stringify(await orderRequest(order)) };
-  const { key, body } = _unansweredOrder;
+  let again = _unansweredOrders.has(form);
   try {
-    const placed = await api('/api/trading/orders', { method: 'POST', headers: { 'Idempotency-Key': key }, body }, { silent: true });
-    _unansweredOrder = null;
-    return placed;
-  } catch (err) {
-    if (!err.status || err.status >= 500) {
-      throw new Error(`${err.message.replace(/\.$/, '')}. It is not known whether the order was placed. Submitting the same order again will not place it twice.`);
+    if (again) {
+      const { order_id: id, expires_at: until } = JSON.parse(_unansweredOrders.get(form).body);
+      if (id) {
+        // Fresh from the server, which also sets the clock `until` is compared with.
+        const placed = (await api('/api/trading/orders', { cache: 'no-store' }, { silent: true })).find((o) => o.order_id === id);
+        if (placed) {
+          _unansweredOrders.delete(form);
+          return { placed, again };
+        }
+        if (serverSeconds() > until + SIGNATURE_GRACE_SECONDS) {
+          _unansweredOrders.delete(form);
+          again = false;
+        }
+      }
     }
-    if (err.status !== 409) _unansweredOrder = null;  // 409: the first one is still being placed
-    // Its signature ran out before it arrived, so it was never placed.
-    if (again && err.status === 400) return sendOrder(order);
+    if (!again) _unansweredOrders.set(form, { key: newIdempotencyKey(), body: JSON.stringify(await orderRequest(order)) });
+    const { key, body } = _unansweredOrders.get(form);
+    const placed = await api('/api/trading/orders', { method: 'POST', headers: { 'Idempotency-Key': key }, body }, { silent: true });
+    _unansweredOrders.delete(form);
+    return { placed, again };
+  } catch (err) {
+    const waiting = _unansweredOrders.has(form);
+    if (waiting && (again || !err.status || err.status >= 500)) {
+      throw new Error(`${err.message.replace(/\.$/, '')}. It is not known whether the order was placed. Until you reload this page, submitting the same order again will not place it twice.`);
+    }
+    if (err.status !== 409) _unansweredOrders.delete(form);  // 409: it is still being placed
     throw err;
   }
 }
@@ -2144,12 +2162,12 @@ document.getElementById('order-form').addEventListener('submit', async (e) => {
   _orderSubmitInFlight = true;
   setButtonLoading(btn, true, 'Submitting…');
   try {
-    const order = await sendOrder(body);
+    const { placed: order, again } = await sendOrder(body);
     clearOrderPreview();
     await refreshOrders();
     toast(
       order.status === 'FILLED' ? 'Order filled' : 'Order submitted',
-      `${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ ' + priceText(order.filled_price, order.price_unit) : ''}`,
+      `${body.side.toUpperCase()} ${body.quantity} ${body.asset}${order.filled_price != null ? ' @ ' + priceText(order.filled_price, order.price_unit) : ''}${again ? '. This is the order whose answer never came: it is placed once.' : ''}`,
       order.status === 'FILLED' ? 'success' : 'info'
     );
   } catch (err) { errEl.textContent = err.message; } finally {

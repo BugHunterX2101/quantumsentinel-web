@@ -221,10 +221,15 @@
   deployment and limits the currency, the value of a buy, the orders in a
   session and the time. The signature is checked again, and the limits are
   read from the signed text, in the transaction that stores each order.
-  Stopping the deployment or revoking the key ends it. The server signs the
-  order, which names the mandate. No release can start such a deployment
-  yet: the database takes only the mode `shadow`, and no request reaches
-  this path.
+  The order must also be one its session recorded in `shadow_orders`: the
+  same side, at most that quantity, before the session's deadline, and with
+  the price within 10% of the close it was sized at. A sale is only of
+  shares the deployment bought itself, and a user's deployments together
+  place at most 30 orders a minute (a few more if they arrive at the same
+  moment). Stopping the deployment or revoking the key ends it. The server
+  signs the order, which names the mandate. No release can start such a
+  deployment yet: the database takes only the mode `shadow`, and no request
+  reaches this path.
 - The strategy runtime, which runs the shadow sessions of started
   deployments, connects as `qs_runtime`. It holds no privilege on `trades`,
   `positions`, `order_security_records` or the paper account's tables

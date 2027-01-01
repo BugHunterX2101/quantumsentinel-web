@@ -541,6 +541,21 @@ def test_only_the_app_says_why_an_order_was_not_placed(provisioned):
         provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".canary_refusals')
 
 
+def test_only_the_app_records_who_asked_for_a_canary_and_who_approved_it(provisioned):
+    roles = provisioned.roles
+    app = provisioned.connect(roles.app)
+    for table in ("canary_requests", "canary_decisions"):
+        assert app.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        for statement in (f"UPDATE {table} SET user_id = 'x'", f"DELETE FROM {table}"):
+            with pytest.raises(errors.InsufficientPrivilege):
+                app.execute(statement)
+        for role in (roles.research_worker, roles.evaluator, roles.runtime):
+            with pytest.raises(errors.InsufficientPrivilege):
+                provisioned.connect(role).execute(f"SELECT 1 FROM {table}")
+        with pytest.raises(errors.InsufficientPrivilege):
+            provisioned.connect(roles.ai_worker).execute(f'SELECT 1 FROM "{provisioned.schema}".{table}')
+
+
 HOLDOUT_TABLES = ("holdout_attempts", "holdout_evaluations")
 
 

@@ -870,12 +870,42 @@ class StrategyApprovalRequest(BaseModel):
     holdout_evaluation: str = Field(min_length=1, max_length=64)
 
 
+class CanaryRequestBody(BaseModel):
+    """What a user asks for when they ask for a canary
+    (services/canary_start.py): the most one buy may be worth, in the
+    currency the strategy's prices are paid in, the most orders in a session
+    and the most days it may run."""
+    model_config = ConfigDict(extra="forbid")
+
+    max_buy_value: Decimal = Field(gt=0, le=100_000_000, max_digits=15, decimal_places=6)
+    max_orders_per_session: int = Field(ge=1, le=50)
+    days: int = Field(ge=1, le=90)
+
+
+class CanaryDecisionBody(BaseModel):
+    """An operator's answer to a request."""
+    model_config = ConfigDict(extra="forbid")
+
+    approved: StrictBool
+
+
+class CanaryStartBody(BaseModel):
+    """The mandate a user signed to start a canary: the text that the
+    request's terms gave, and the signature of one of the user's keys over it."""
+    model_config = ConfigDict(extra="forbid")
+
+    statement: str = Field(min_length=2, max_length=4096)
+    key_id: str = Field(min_length=8, max_length=128)
+    signature: str = Field(min_length=16, max_length=8192)
+
+
 class StrategyDeploymentRequest(BaseModel):
     """A person's start of an approved strategy version
     (services/strategy_deployments.py), named by the approval in force for
     it, with the period and initial capital the approved version was
     validated with (its evaluation keeps only their hash), which its
-    sessions run with. Shadow is the only mode until canary (phase B)."""
+    sessions run with. A canary is started from a running one
+    (CanaryStartBody)."""
     model_config = ConfigDict(extra="forbid")
 
     approval_id: str = Field(min_length=1, max_length=64)

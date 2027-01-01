@@ -20,7 +20,7 @@
 
 ---
 
-> **Safety boundary:** QuantumSentinel is paper-trading and research software. It is not a live brokerage, custodian, financial adviser or production-certified cryptographic service. Shadow deployments record the orders a strategy would place and place none. Never connect production financial credentials without completing the hardening steps in [SECURITY.md](SECURITY.md).
+> **Safety boundary:** QuantumSentinel is paper-trading and research software. It is not a live brokerage, custodian, financial adviser or production-certified cryptographic service. Shadow deployments record the orders a strategy would place and place none; a canary places them on the paper account. Never connect production financial credentials without completing the hardening steps in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -344,6 +344,9 @@ erDiagram
     user_strategy_versions ||--o{ strategy_deployments : "user_id, strategy_version_id"
     strategy_deployments |o--o{ strategy_deployments : "follows"
     strategy_deployments ||--o| strategy_mandates : "deployment_id"
+    strategy_deployments ||--o{ canary_requests : "deployment_id"
+    canary_requests ||--o| canary_decisions : "request_id"
+    users ||--o{ canary_decisions : "decided_by"
     strategy_mandates |o--o{ order_security_records : "mandate_id"
     strategy_deployments ||--o{ shadow_sessions : "deployment_id"
     shadow_sessions |o--o{ shadow_sessions : "follows, previous_as_of"
@@ -365,6 +368,8 @@ flowchart LR
     H -- pass --> A["Approval<br/>browser session"]
     A --> DEP["Shadow deployment"]
     DEP --> SS["Shadow sessions<br/>intended orders · none placed"]
+    SS -- "20 in a row on time" --> C["Canary<br/>operator approval · signed mandate"]
+    C --> O["Paper orders<br/>at a small, fixed scale"]
 ```
 
 | Stage | Enforced by |
@@ -377,6 +382,7 @@ flowchart LR
 | Holdout grade | `holdout_evaluation.py`: research evaluator only, one attempt per user, version, family and holdout start |
 | Approval and deployment | `strategy_approvals.py`, `strategy_deployments.py`: append-only rows, browser session only |
 | Shadow sessions | `shadow_runs.py` (one book in date order), `shadow_scheduler.py` (queues each session as it falls due) |
+| Canary | `canary.py` (readiness), `canary_start.py` (request, operator's answer, signed start), `strategy_mandates.py` (each order against the signed limits), `canary_orders.py` and `close_orders.py` (placing and filling) |
 
 Every rule, status code and table is in [docs/research-lifecycle.md](docs/research-lifecycle.md).
 
@@ -590,7 +596,7 @@ quantumsentinel-web/
 │   ├── crypto/
 │   │   ├── pqc.py                  ML-KEM-768, ML-DSA-65, X25519, HKDF-SHA256, backend registry
 │   │   └── message_protocol.py     Per-message AEAD for session-encrypted messages
-│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0039
+│   ├── migrations/                 Alembic; versions/ holds revisions 0001 to 0040
 │   ├── ai/                         The AI tier: no imports from the rest of backend (docs/ai-tier.md)
 │   │   ├── worker.py · queue.py · kinds.py · child.py      Worker, job queue, job kinds, job process
 │   │   ├── settings.py · flags.py · ledger.py · pacing.py  Settings, feature flags, daily token budget, remote pacing
@@ -605,8 +611,8 @@ quantumsentinel-web/
 │   └── services/
 │       │   Trading, accounts and security
 │       ├── auth_service.py         Argon2id, RS256 JWTs, refresh rotation, CSRF, hybrid handshake
-│       ├── canary_orders.py        Places the orders a canary's sessions intend (not reachable yet)
-│       ├── close_orders.py         Orders that fill at a later close: what a deployment places (not reachable yet)
+│       ├── canary_orders.py        Places the orders a canary's sessions intend
+│       ├── close_orders.py         Orders that fill at a later close: what a deployment places
 │       ├── order_entry.py          Places an order: checks, signature, cash reservation, paper fill
 │       ├── order_security.py       Canonical orders, nonce and idempotency, paper-trading risk gate
 │       ├── signing_keys.py         The ML-DSA-65 public keys users enrol to sign orders
@@ -648,8 +654,9 @@ quantumsentinel-web/
 │       ├── holdout_evaluation.py   One-shot holdout grade, research evaluator only
 │       ├── strategy_approvals.py   A person approves a validated version (gate G2)
 │       ├── strategy_deployments.py A person deploys an approved version in shadow (gate G3)
-│       ├── strategy_mandates.py    What a user signs for a deployment to place orders (not reachable yet)
+│       ├── strategy_mandates.py    What a user signs for a deployment to place orders
 │       ├── canary.py               What still keeps a shadow deployment from a canary
+│       ├── canary_start.py         Starts a canary: asked for, approved by an operator, signed for (gate G4)
 │       ├── shadow_runs.py          Shadow sessions: intended orders, provenance, none placed
 │       ├── shadow_scheduler.py     Queues each running deployment's next session as it falls due
 │       ├── proposal_acceptance.py  A person accepts a model's proposed signal

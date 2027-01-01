@@ -739,15 +739,24 @@ def test_the_database_keeps_mandates_as_they_were_granted(desk):
         assert [m.id for m in db.query(models.StrategyMandate)] == [mandate_id]
 
 
-def test_the_database_still_takes_no_deployment_that_places_orders(make_engine):
-    desk = SimpleNamespace(make=sessionmaker(bind=make_engine(migrated=True)))
-    with pytest.raises(IntegrityError, match="ck_strategy_deployments_fields"):
-        Desk.start(desk)
+@pytest.mark.parametrize("fields", [{"canary_eligible": False, "canary_reasons": '["shorting"]'}, {"mode": "live"}])
+def test_the_database_takes_no_other_deployment_that_places_orders(make_engine, fields):
+    """A canary with something against it, or a mode no release knows."""
+    make = sessionmaker(bind=make_engine(migrated=True))
+    Desk.start(SimpleNamespace(make=make))
+    with make() as db:
+        db.execute(sa.text("SET LOCAL session_replication_role = replica"))
+        row = {"id": "dep2", "seq": 3, "mode": "canary", "canary_eligible": True, "canary_reasons": "[]", **fields}
+        with pytest.raises(IntegrityError, match="ck_strategy_deployments_fields"):
+            db.execute(sa.text("INSERT INTO strategy_deployments (id, user_id, strategy_version_id, seq, follows, action,"
+                               " mode, approval_id, approval_action, canary_eligible, canary_reasons, created_at, period,"
+                               " initial_capital) VALUES (:id, 'u', :v, :seq, 2, 'started', :mode, 'a', 'approved',"
+                               " :canary_eligible, :canary_reasons, now(), '1y', 100000)"), {**row, "v": VERSION})
 
 
 def test_the_downgrade_refuses_once_a_mandate_was_granted(desk):
     from tests.test_paper_settings import step
-    engine = desk.make.kw["bind"]
+    engine = desk.before_canaries()
     step(engine, "downgrade", "0036")
     inspector = sa.inspect(engine)
     assert "strategy_mandates" not in inspector.get_table_names()

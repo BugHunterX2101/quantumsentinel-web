@@ -16,6 +16,8 @@ def _keys(name: str) -> list[str]:
 
 def test_every_stop_reason_is_put_into_words():
     reasons = {strategy_deployments.OWNER_STOPPED, strategy_deployments.APPROVAL_WITHDRAWN,
+               strategy_deployments.CANARY_STARTED, strategy_deployments.MANDATE_EXPIRED,
+               strategy_deployments.KEY_REVOKED,
                *strategy_deployments.DEMOTIONS}
     assert sorted(_keys("DEPLOYMENT_STOPS")) == sorted(reasons)
 

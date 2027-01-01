@@ -409,7 +409,7 @@ def test_the_release_before_runs_without_the_reasons(desk):
     desk.revoke()
     _place(desk)
     assert len(_refusals(desk)) == 1
-    engine = desk.make.kw["bind"]
+    engine = desk.before_canaries()
     step(engine, "downgrade", "0038")
     assert "canary_refusals" not in sa.inspect(engine).get_table_names()
     step(engine, "upgrade", "0039")

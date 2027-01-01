@@ -136,8 +136,8 @@ def test_every_session_that_counts_must_say_the_same(client, db, started, odd, r
 def test_the_version_s_own_reasons_are_read_again(client, db, started, monkeypatch):
     record(db, started, 20)
     monkeypatch.setattr(strategy_deployments, "canary_reasons",
-                        lambda db, approval: ["instruments_not_determined", "position_over_5pct", "shorting"])
-    assert read(client, started)["reasons"] == ["position_over_5pct", "shorting"]
+                        lambda db, approval: ["instruments_not_determined", "shorting", "validated_before_bar_checks"])
+    assert read(client, started)["reasons"] == ["shorting", "validated_before_bar_checks"]
 
 
 def test_a_session_records_what_its_symbols_are(client, db, market, monkeypatch):

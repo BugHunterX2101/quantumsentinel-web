@@ -25,7 +25,9 @@ good: the next session orders only what its own book is short of or has too
 much of. ``report`` shows each intended order next to what became of it, and
 what the deployment holds next to what its book says.
 
-Nothing starts a canary yet.
+A canary whose mandate ended or whose mandate's key was revoked can order
+nothing more, not even a sale, so it is stopped. What it holds stays in its
+user's account, and is theirs to sell.
 """
 from __future__ import annotations
 
@@ -41,7 +43,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from . import close_orders, order_entry, shadow_runs, shadow_scheduler, strategy_mandates
+from . import (close_orders, order_entry, security_service, shadow_runs, shadow_scheduler, strategy_deployments,
+               strategy_mandates)
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ RETRY = dt.timedelta(minutes=4)     # under the scheduler's default tick, which 
 # One call starts no more orders after this long, of which each deployment gets an equal part of what is left: the
 # scheduler's next tick goes on.
 SEND_SECONDS = 60
+# An order may fall due right at its mandate's end, and is then settled within minutes (close_orders.EXECUTE_WITHIN).
+END_AFTER = dt.timedelta(hours=1)
 NO_ATTEMPT = "the server made no attempt before its close"
 _Trade, _Record, _Mandate = models.Trade, models.OrderSecurityRecord, models.StrategyMandate
 _Intended, _Refusal = models.ShadowOrder, models.CanaryRefusal
@@ -62,6 +67,7 @@ def place(db: Session, redis_client=None) -> int:
     """Place what is due to be placed; how many orders were. ``redis_client``
     is the app's own: without it, a kill switch set in another process is not
     seen."""
+    _end_those_over(db)
     end, placed = time.monotonic() + SEND_SECONDS, 0
     running = [deployment_id for deployment_id, _ in shadow_scheduler._running(db)]
     mandates = db.execute(select(_Mandate.id, _Mandate.deployment_id, _Mandate.user_id).where(
@@ -82,6 +88,27 @@ def place(db: Session, redis_client=None) -> int:
             db.rollback()
             log.exception("placing the orders of deployment %s failed", deployment_id)
     return placed
+
+
+def _end_those_over(db: Session) -> None:
+    """Stop the canaries that can place no more orders."""
+    running = [deployment_id for deployment_id, _ in shadow_scheduler._running(db)]
+    over = _Mandate.expires_at <= func.clock_timestamp() - END_AFTER
+    found = db.execute(select(_Mandate.deployment_id, _Mandate.user_id, over).join(
+        models.KeyPair, models.KeyPair.id == _Mandate.signer_key_id).where(
+        _Mandate.deployment_id.in_(running), over | ~models.KeyPair.is_active)).all()
+    db.rollback()
+    for deployment_id, user_id, expired in found:
+        try:
+            row = strategy_deployments.end_canary(
+                db, deployment_id, strategy_deployments.MANDATE_EXPIRED if expired else strategy_deployments.KEY_REVOKED)
+            if row is not None:     # commits the stop first
+                security_service.write_audit_log(
+                    db, user_id, strategy_deployments.AUDIT_STOPPED, "strategy_version", row.strategy_version_id,
+                    {"deployment_id": deployment_id, "stop_id": row.id, "seq": row.seq, "stop_reason": row.stop_reason})
+        except Exception:       # holds up no other
+            log.exception("stopping the canary %s, whose mandate is over, failed", deployment_id)
+        db.rollback()
 
 
 def _waiting(db: Session, mandate_id: str, deployment_id: str) -> list:
@@ -187,7 +214,7 @@ def report(db: Session, deployment: models.StrategyDeployment, limit: int = 20) 
         .where(_Record.mandate_id == mandate.id, _Record.mandate_as_of.in_(days)))}
     ended = _why_ended(db, deployment.user_id, [t.id for t in trades.values() if t.status not in ("FILLED", "ACCEPTED")],
                        sessions[-1].created_at)
-    limits = strategy_mandates.read_limits(mandate)
+    limits = strategy_mandates.read_limits(mandate.statement)
     listed: dict[dt.date, list[dict]] = {day: [] for day in days}
     for order in orders:
         trade, refusal = trades.get((order.as_of, order.symbol)), refusals.get((order.as_of, order.symbol))

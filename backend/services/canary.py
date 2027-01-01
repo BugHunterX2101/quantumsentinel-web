@@ -1,9 +1,9 @@
 # Additional terms under AGPL-3.0 section 7: see NOTICE
 """QuantumSentinel — whether a shadow deployment has earned a canary (R7-B7).
 
-A canary would place a strategy's orders on a small share of its owner's
-paper account. Nothing can start one yet: this only reports what stands in
-the way, from what the deployment's own sessions recorded.
+A canary places a strategy's orders on a small share of its owner's paper
+account (canary_start.py starts one). This reports what stands in the way,
+from what the deployment's own sessions recorded.
 
 * its version: what a start records (strategy_deployments.canary_reasons),
   read again here, without ``instruments_not_determined``, which a start

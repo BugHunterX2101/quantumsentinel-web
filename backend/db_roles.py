@@ -72,9 +72,12 @@ APP_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "audit_chain_links": DML,
     "audit_logs": DML,
     "backtests": DML,
+    # Append-only (migration 0040's triggers).
+    "canary_decisions": ("SELECT", "INSERT"),
     # Why a canary's order was not placed (services/canary_orders.py): only
     # the last reason is kept, and nothing is removed.
     "canary_refusals": ("SELECT", "INSERT", "UPDATE"),
+    "canary_requests": ("SELECT", "INSERT"),
     # Append-only (migration 0005's triggers). Operators add a holdout start
     # with ``manage.py set-holdout``, which connects as this role.
     "dataset_holdouts": ("SELECT", "INSERT"),

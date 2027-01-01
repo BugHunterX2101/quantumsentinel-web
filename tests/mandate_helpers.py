@@ -2,10 +2,8 @@
 """A user with a deployment that places orders, for the tests of its mandate
 (test_strategy_mandates.py) and of its orders (test_close_orders.py).
 
-Nothing in the app can start such a deployment yet: the database takes only
-the mode 'shadow'. ``desk`` lifts that in the test's own schema, and writes
-the deployment without the validation and approval behind it, which
-test_strategy_deployments.py covers.
+``desk`` writes the deployment without the validation, the approval and the
+shadow sessions behind it, which test_canary_start.py covers.
 
 Its closes are the desk's (``Desk.closes``), for the sessions and for what
 the API reads itself, and every day is a session whose orders fill the day
@@ -97,6 +95,22 @@ class Desk:
                                           key_id or self.key_id, self.sign(text, private))
             db.commit()
             return row.id
+
+    def before_canaries(self):
+        """The desk's database back at migration 0039, when no release could
+        start a canary, with the deployment kept. Returns its engine."""
+        from tests.test_paper_settings import step
+        engine, mode = self.make.kw["bind"], "UPDATE strategy_deployments SET mode = '{}'"
+        past = "SET LOCAL session_replication_role = replica"       # the rows cannot change
+        with engine.begin() as conn:
+            conn.execute(sa.text(past))
+            conn.execute(sa.text(mode.format("shadow")))
+        step(engine, "downgrade", "0039")
+        with engine.begin() as conn:
+            conn.execute(sa.text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_fields"))
+            conn.execute(sa.text(past))
+            conn.execute(sa.text(mode.format("canary")))
+        return engine
 
     def record(self, text, **changes):
         """A mandate row with ``text`` signed by the user, past ``grant``."""
@@ -210,8 +224,6 @@ def desk(make_engine, monkeypatch):
     monkeypatch.setattr(security_service.server_identity, "_registered", False)
     monkeypatch.setattr(close_orders, "_retry_at", {})
     engine = make_engine(migrated=True)
-    with engine.begin() as conn:
-        conn.execute(sa.text("ALTER TABLE strategy_deployments DROP CONSTRAINT ck_strategy_deployments_fields"))
     desk = Desk(engine)
 
     def read(_symbol, first, last):

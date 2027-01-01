@@ -62,9 +62,9 @@ again is the order already placed.
 The lock order is the approvals' lock, the key, the balances. Code that holds
 balances must not ask for a deployment's lock.
 
-No deployment can place an order yet. A mandate is for a deployment in the
-mode ``canary``, the database takes only ``shadow`` (migration 0025), no
-route grants one, and the strategy runtime has no privilege on any table here.
+A mandate is for a deployment in the mode ``canary``, which only
+canary_start.py starts, after an operator approved it. The strategy runtime
+has no privilege on any table here.
 """
 from __future__ import annotations
 
@@ -279,13 +279,13 @@ def _signed_limits(db: Session, mandate: models.StrategyMandate) -> tuple[Limits
             or said["deployment_id"] != mandate.deployment_id
             or said["strategy_version_id"] != mandate.strategy_version_id):
         raise HTTPException(403, "the mandate is for something else")
-    return read_limits(mandate), said["expires_at"]
+    return read_limits(mandate.statement), said["expires_at"]
 
 
-def read_limits(mandate: models.StrategyMandate) -> Limits:
-    """The limits in the text of ``mandate``, to show. Whether its user
-    signed them is ``_signed_limits``'s."""
-    said = json.loads(mandate.statement)
+def read_limits(statement: str) -> Limits:
+    """The limits in the text of a mandate. Whether its user signed them is
+    ``_signed_limits``'s to say."""
+    said = json.loads(statement)
     try:
         limits = Limits(said["price_unit"], Decimal(said["max_buy_value"]), int(said["max_orders_per_session"]),
                         Decimal(said["scale"]), said["home_currency"], Decimal(said["home_rate"]))

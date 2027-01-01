@@ -576,7 +576,7 @@ def test_no_request_can_ask_for_one():
 
 def test_the_downgrade_refuses_once_an_order_was_for_a_close(desk):
     from tests.test_paper_settings import step
-    engine = desk.make.kw["bind"]
+    engine = desk.before_canaries()
     step(engine, "downgrade", "0037")
     assert "due_at" not in {c["name"] for c in sa.inspect(engine).get_columns("trades")}
     step(engine, "upgrade", "0038")

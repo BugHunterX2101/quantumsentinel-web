@@ -255,7 +255,7 @@ def test_the_database_refuses_an_order_its_session_does_not_intend(client, db, m
     "TRUNCATE shadow_sessions CASCADE",
     "UPDATE shadow_orders SET quantity = quantity",
     "DELETE FROM shadow_orders",
-    "TRUNCATE shadow_orders",
+    "TRUNCATE shadow_orders CASCADE",
 ])
 def test_shadow_rows_cannot_be_changed_even_by_the_owner(client, db, market, monkeypatch, statement):
     user, version_id, deployment_id = deployed(client, db, monkeypatch)

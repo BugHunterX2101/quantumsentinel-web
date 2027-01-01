@@ -68,7 +68,7 @@ class TestMigrations:
             # Revision 0024's approvals reference the holdout and validation
             # tables, so they go first, after 0025's deployments that
             # reference them and 0026's shadow tables that reference those.
-            conn.execute(text("DROP TABLE shadow_orders, shadow_sessions"))
+            conn.execute(text("DROP TABLE canary_refusals, shadow_orders, shadow_sessions"))       # the first is 0039's
             # And revision 0038's orders for a later close.
             conn.execute(text("ALTER TABLE trades DROP COLUMN fill_session, DROP COLUMN due_at, DROP COLUMN book_by,"
                               " DROP COLUMN executed_at"))

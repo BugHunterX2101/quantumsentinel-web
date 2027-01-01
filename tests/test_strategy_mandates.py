@@ -176,10 +176,10 @@ def test_a_mandate_ends_when_it_says(desk, monkeypatch):
     """It has to last until the close an order is for."""
     ends = int(desk.due.timestamp())
     desk.grant(expires_at=ends)
+    desk.due += dt.timedelta(seconds=1)
     with monkeypatch.context() as patch:
         patch.setattr(strategy_mandates, "_now", lambda: ends)
         desk.refused(403, "the deployment's mandate has expired")
-    desk.due += dt.timedelta(seconds=1)
     desk.refused(403, f"the mandate ends before the close this order is for ({desk.due.isoformat()})")
     desk.due -= dt.timedelta(seconds=1)
     assert desk.place()["status"] == "ACCEPTED"

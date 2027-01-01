@@ -155,6 +155,13 @@ class AlreadyPlaced(Exception):
         self.trade = trade
 
 
+class CloseHasPassed(HTTPException):
+    """The close an order is for has passed: it can no longer be placed."""
+
+    def __init__(self, due_at: dt.datetime):
+        super().__init__(403, f"the close this order is for has passed ({due_at.isoformat()})")
+
+
 def statement(user_id: str, deployment_id: str, version_id: str, limits: Limits, timestamp: int,
               expires_at: int) -> str:
     """What the user signs."""
@@ -196,6 +203,11 @@ def scaled(quantity: float, scale: Decimal) -> Decimal:
 
 def _now() -> int:
     return int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+
+def require_before(due_at: dt.datetime) -> None:
+    if _now() >= due_at.timestamp():
+        raise CloseHasPassed(due_at)
 
 
 def _signed(db: Session, user_id: str, key_id: str, text: str, signature: str) -> bool:
@@ -267,6 +279,13 @@ def _signed_limits(db: Session, mandate: models.StrategyMandate) -> tuple[Limits
             or said["deployment_id"] != mandate.deployment_id
             or said["strategy_version_id"] != mandate.strategy_version_id):
         raise HTTPException(403, "the mandate is for something else")
+    return read_limits(mandate), said["expires_at"]
+
+
+def read_limits(mandate: models.StrategyMandate) -> Limits:
+    """The limits in the text of ``mandate``, to show. Whether its user
+    signed them is ``_signed_limits``'s."""
+    said = json.loads(mandate.statement)
     try:
         limits = Limits(said["price_unit"], Decimal(said["max_buy_value"]), int(said["max_orders_per_session"]),
                         Decimal(said["scale"]), said["home_currency"], Decimal(said["home_rate"]))
@@ -274,7 +293,7 @@ def _signed_limits(db: Session, mandate: models.StrategyMandate) -> tuple[Limits
             raise ValueError("scale")
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise HTTPException(403, "the mandate's limits cannot be read") from exc
-    return limits, said["expires_at"]
+    return limits
 
 
 def order_id(intent: Intent, asset: str) -> str:
@@ -361,8 +380,7 @@ def permit(db: Session, user_id: str, intent: Intent, req: schemas.OrderRequest,
     limits, expires_at = _signed_limits(db, mandate)
     if _now() >= expires_at:
         raise HTTPException(403, "the deployment's mandate has expired")
-    if _now() >= due_at.timestamp():
-        raise HTTPException(403, f"the close this order is for has passed ({due_at.isoformat()})")
+    require_before(due_at)
     if due_at.timestamp() > expires_at:
         raise HTTPException(403, f"the mandate ends before the close this order is for ({due_at.isoformat()})")
     if price_unit != limits.price_unit:

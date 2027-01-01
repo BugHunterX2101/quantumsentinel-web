@@ -240,7 +240,8 @@
   Stopping the deployment or revoking the key ends it. The server
   signs the order, which names the mandate. No release can start such a
   deployment yet: the database takes only the mode `shadow`, and no request
-  reaches this path.
+  reaches this path. The API places these orders itself (`canary_orders.py`);
+  the strategy runtime can neither place one nor read what became of it.
 - Such an order fills at a later close (`close_orders.py`). Until then it can
   be cancelled; after it nobody can, since they could have seen the price.
   Whether it was stopped, its key revoked or a kill switch set is settled

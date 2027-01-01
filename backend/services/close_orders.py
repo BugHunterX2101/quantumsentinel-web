@@ -73,6 +73,7 @@ _retry_at: dict[str, float] = {}    # order id -> time.monotonic()
 @dataclass(frozen=True)
 class Close:
     """The close an order is for."""
+    recorded: float                 # the quantity its session recorded, before the mandate's scale
     reference: float                # the close it was sized at
     unit: str                       # what both are counted in, as the provider spells it
     fill_session: dt.date
@@ -126,7 +127,7 @@ def _schedule(markets: list[str], market: str,
 def plan(db: Session, intent: strategy_mandates.Intent, req: schemas.OrderRequest) -> Close:
     """The close that fills ``intent``'s order ``req``, which its session has
     to have recorded. Raises HTTPException."""
-    reference, markets = strategy_mandates.intended(db, intent, req)
+    recorded, reference, markets = strategy_mandates.intended(db, intent, req)
     try:
         bars = _read(req.asset, intent.as_of, intent.as_of)
     except _Unread as exc:
@@ -142,7 +143,7 @@ def plan(db: Session, intent: strategy_mandates.Intent, req: schemas.OrderReques
     when = _schedule(markets, bars.market, intent.as_of)
     if when is None:
         raise HTTPException(403, f"no known session fills the orders of {intent.as_of}")
-    return Close(reference, bars.unit, *when)
+    return Close(recorded, reference, bars.unit, *when)
 
 
 def _open():

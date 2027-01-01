@@ -26,8 +26,10 @@ from backend.services import (close_orders, order_entry, security_service, signi
 
 VERSION, VERSION_2, VERSION_3 = ("qs-sv-sha256-v1:" + c * 64 for c in "abc")
 AS_OF = dt.date(2026, 12, 31)
-# Twenty shares at the top of the collar around 100.
-LIMITS = strategy_mandates.Limits("USD", Decimal(2200), 3)
+# Twenty shares at the top of the collar around 100. Every order here is a quarter of what its session recorded.
+SCALE = Decimal("0.25")
+LIMITS = strategy_mandates.Limits("USD", Decimal(2200), 3, SCALE, "USD", Decimal(1))
+CAPITAL = 100_000.0
 DAY = 86400
 SYMBOLS = ("AAPL", "MSFT", "NVDA", "TSLA", "BTC-USD", "SAP.DE")
 
@@ -80,16 +82,19 @@ class Desk:
         return pqc.b64(pqc.dsa_sign(private or self.private, text.encode())[0])
 
     def grant(self, limits=LIMITS, *, timestamp=None, expires_at=None, says=None, key_id=None, private=None,
-              deployment_id=None):
-        """``says`` is what is signed in place of the mandate."""
+              deployment_id=None, allowed=None):
+        """``says`` is what is signed in place of the mandate. ``allowed`` is
+        by default an account that allows SCALE and no more."""
         timestamp = now() if timestamp is None else timestamp
         expires_at = timestamp + 30 * DAY if expires_at is None else expires_at
         with self.make() as db:
             deployment = db.get(models.StrategyDeployment, deployment_id or self.deployment_id)
             text = says or strategy_mandates.statement("u", deployment.id, deployment.strategy_version_id, limits,
                                                        timestamp, expires_at)
-            row = strategy_mandates.grant(db, deployment, limits, timestamp, expires_at, key_id or self.key_id,
-                                          self.sign(text, private))
+            allowed = allowed or strategy_mandates.Allowance(
+                deployment.strategy_version_id, limits.price_unit, CAPITAL, "USD", Decimal(1), Decimal(100_000), SCALE)
+            row = strategy_mandates.grant(db, deployment, limits, allowed, timestamp, expires_at,
+                                          key_id or self.key_id, self.sign(text, private))
             db.commit()
             return row.id
 
@@ -121,7 +126,8 @@ class Desk:
             db.commit()
 
     def intends(self, asset="AAPL", side="buy", quantity=10, intent=None):
-        """``intent``'s session, with an order of this kind, unless it has one for ``asset``."""
+        """``intent``'s session, with an order that is this one at SCALE, unless it has one for ``asset``."""
+        quantity /= float(SCALE)
         intent = intent or self.intent
         self.session(intent)
         with self.make() as db:

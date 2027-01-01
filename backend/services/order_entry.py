@@ -175,8 +175,8 @@ def _submit_intended(db: Session, user_id: str, req: schemas.OrderRequest, idemp
 
     def allow(sheet: fx_rates.Sheet | None) -> tuple[models.StrategyMandate, dict | None]:
         # Together, because taking a sheet rolls back and lets go of the locks.
-        mandate = strategy_mandates.permit(db, user_id, intent, req, checked.cost, currency, close.due_at,
-                                            redis_client)
+        mandate = strategy_mandates.permit(db, user_id, intent, req, close.recorded, checked.cost, checked.price_unit,
+                                            close.due_at, redis_client)
         holds = paper_broker.try_reserve(db, user_id, checked.cost, currency, sheet, checked.terms) \
             if req.side == "buy" else None
         return mandate, holds

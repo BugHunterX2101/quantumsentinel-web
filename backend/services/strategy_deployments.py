@@ -40,12 +40,12 @@ A version runs only on the engine version its validation manifest names
 (event_simulator.ENGINE_VERSION): a start on another is refused, and a
 deployment running when the engine changes is demoted (``engine_mismatch``).
 
-Each start records whether a canary (phase B) could run the version exactly
-as validated, and if not, why (design review decision 4). What the database
-holds decides each reason:
+Each start records whether a canary (phase B) could run the version as
+validated, and if not, why (design review decision 4). A canary places every
+order at one scale (strategy_mandates.py), so what the spec allows in one
+asset, or its leverage, is no reason. What the database holds decides each:
 
-* ``shorting``, ``position_over_5pct`` and ``gross_over_1x``, from the
-  spec's declared limits (validation's gates held the backtest to them);
+* ``shorting``, from the spec: the paper account holds no short positions;
 * ``validated_before_bar_checks``, when a dataset the validation manifest
   names (the holdout grade read the same ones) was stored without R7-0b's
   bar checks;
@@ -81,9 +81,6 @@ AUDIT_DEMOTED = "STRATEGY_DEPLOYMENT_DEMOTED"
 DEMOTIONS = frozenset({"run_error", "missed_sessions", "risk_breach", "equity_exhausted", "engine_mismatch",
                        "not_reproducible", "bar_restated"})
 
-# Decision 4's limits for a canary the broker can run unchanged.
-CANARY_MAX_POSITION_BPS = 500
-CANARY_MAX_GROSS_BPS = 10_000
 BAR_CHECKS_TABLE = "bar_checks"
 
 
@@ -138,16 +135,12 @@ def _dataset_ids(manifest_canonical: bytes) -> set[str]:
 
 
 def canary_reasons(db: Session, approval: models.StrategyApproval) -> list[str]:
-    """Why a canary could not run the approved version exactly as validated
+    """Why a canary could not run the approved version as validated
     (sorted; empty: it could)."""
     spec = strategy_registry.spec_of(db.get(models.StrategyVersion, approval.strategy_version_id))
     reasons = {"instruments_not_determined"}
     if spec.allow_short:
         reasons.add("shorting")
-    if spec.risk_limits.max_position_bps > CANARY_MAX_POSITION_BPS:
-        reasons.add("position_over_5pct")
-    if spec.leverage_limit_bps > CANARY_MAX_GROSS_BPS:
-        reasons.add("gross_over_1x")
     # The holdout grade is of the validation's own trial evaluation and
     # checks that it read exactly that evaluation's datasets, so the verdict
     # manifest names every dataset either step used.

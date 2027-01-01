@@ -6,13 +6,16 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 
-from backend import main
-from backend.services import order_security, signing_keys
+from backend import main, models, schemas
+from backend.services import order_entry, order_security, signing_keys, trading_service
 
 SCRIPT = Path(__file__).resolve().parent.parent / "frontend" / "signing.js"
 APP_JS = (SCRIPT.parent / "app.js").read_text(encoding="utf-8")
@@ -91,7 +94,9 @@ SEND = """(async () => {
     const key = opts.headers['Idempotency-Key']; const order = JSON.parse(opts.body); sent.push(key);
     if (what === 'refused') fail('Too many requests', 429);
     if (what === 'never arrives') fail('Failed to fetch');
-    if (what === 'in progress') fail('an order with this Idempotency-Key is in progress', 409);
+    if (what === 'in progress') fail('IN_PROGRESS', 409);
+    if (what === 'closed market') fail('CLOSED_MARKET', 409);
+    if (what === 'no price') fail('NO_PRICE', 503);
     if (!placed.has(key)) {
       if (order.expires_at <= now) fail('order envelope is expired', 400);
       placed.set(key, order);
@@ -110,10 +115,18 @@ SEND = """(async () => {
 })()"""
 
 
+# What the backend answers, which test_the_refusals_are_the_backend_s holds it to.
+ANSWERS = {"IN_PROGRESS": "an order with this Idempotency-Key is in progress",
+           "CLOSED_MARKET": "Market orders need a live market; a limit or stop order can rest until it opens.",
+           "NO_PRICE": "no current market price for AAPL; order not accepted"}
+
+
 def submit(tries, signed=True, until_placed=False):
     start = APP_JS.index("// An order whose answer never came may have been placed.")
     code = APP_JS[start:APP_JS.index("document.getElementById('order-form').addEventListener('submit'", start)]
     source = SEND.replace("SIGNED", json.dumps(signed)).replace("UNTIL_PLACED", json.dumps(until_placed))
+    for name, answer in ANSWERS.items():
+        source = source.replace(name, answer)
     return run(source.replace("CODE", code), tries)
 
 
@@ -147,6 +160,47 @@ def test_an_order_that_was_answered_is_over():
     done = submit([["ok", 0, 1], ["ok", 5, 1], ["refused", 5, 1], ["ok", 5, 1]])
     assert done["orders"] == [1, 1, 1] and len(set(done["sent"])) == 4
     assert done["said"] == ["placed", "placed", "Too many requests", "placed"]
+
+
+@pytest.mark.parametrize("refusal", ["CLOSED_MARKET", "NO_PRICE"])
+def test_an_order_that_was_refused_is_not_called_unknown(refusal):
+    """However often it is tried. After an answer that never came it is."""
+    happens = refusal.lower().replace("_", " ")
+    done = submit([[happens, 0, 1], [happens, 5, 1], ["never arrives", 5, 1], [happens, 5, 1]])
+    assert done["said"][:2] == [ANSWERS[refusal]] * 2 and len(set(done["sent"])) == 3
+    assert all("It is not known whether the order was placed" in said for said in done["said"][2:])
+    assert done["orders"] == []
+
+
+def test_the_refusals_are_the_backend_s(monkeypatch, make_engine):
+    db = sessionmaker(bind=make_engine())()
+    user = models.User(email="refused@example.com", password_hash="x")
+    db.add(user)
+    db.commit()
+    order = schemas.OrderRequest(asset="AAPL", side="buy", quantity=1)
+
+    def answer(quote, key="refusal_12345"):
+        monkeypatch.setattr(trading_service, "get_quote", quote)
+        with pytest.raises(HTTPException) as refused:
+            order_entry.submit(db, user.id, order, key)
+        db.rollback()
+        return refused.value.status_code, refused.value.detail
+
+    def closed(_):
+        raise trading_service.StaleMarketData("AAPL", 100.0, time.time() - 7200, 900, "USD")
+
+    def missing(_):
+        raise trading_service.MarketDataUnavailable("none")
+
+    try:
+        status, detail = answer(closed)
+        assert status == 409 and detail.endswith(ANSWERS["CLOSED_MARKET"])     # it starts with how old the price is
+        assert answer(missing) == (503, ANSWERS["NO_PRICE"])
+        order_security.reserve_idempotency(db, user.id, "refusal_12345",
+                                           order_security.request_hash(order.model_dump(exclude={"signature"})))
+        assert answer(missing) == (409, ANSWERS["IN_PROGRESS"])
+    finally:
+        db.close()
 
 
 def test_a_signature_that_may_still_count_is_not_replaced():

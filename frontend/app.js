@@ -2113,9 +2113,16 @@ async function orderRequest(order) {
 // An order whose answer never came may have been placed. The same form again
 // sends the same request again, signature and all, which places it only once.
 // Nothing but an answer that says it is placed, or a signature that ran out
-// before it was, ends that: a refusal says nothing about the first try.
+// before it was, ends that: a later refusal says nothing about the first try.
 const _unansweredOrders = new Map();  // form → { key, body }
 const SIGNATURE_GRACE_SECONDS = 30;   // for one the server was still placing when it ran out
+
+// Whether `err` says the order was not placed: a refusal, but not the one of a
+// request whose twin is still being placed, and no other failure of the server.
+function orderRefused(err) {
+  if (err.status >= 500) return err.message.includes('order not accepted');
+  return Boolean(err.status) && !(err.status === 409 && err.message.includes('is in progress'));
+}
 
 async function sendOrder(order) {
   const form = JSON.stringify([state.user.user_id, order]);
@@ -2142,11 +2149,10 @@ async function sendOrder(order) {
     _unansweredOrders.delete(form);
     return { placed, again };
   } catch (err) {
-    const waiting = _unansweredOrders.has(form);
-    if (waiting && (again || !err.status || err.status >= 500)) {
+    if (_unansweredOrders.has(form) && (again || !orderRefused(err))) {
       throw new Error(`${err.message.replace(/\.$/, '')}. It is not known whether the order was placed. Until you reload this page, submitting the same order again will not place it twice.`);
     }
-    if (err.status !== 409) _unansweredOrders.delete(form);  // 409: it is still being placed
+    _unansweredOrders.delete(form);
     throw err;
   }
 }

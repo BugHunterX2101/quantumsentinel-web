@@ -591,6 +591,7 @@ class TestLifecycle:
                             lambda _db, _user, event, sent: events.append((event, sent["order_id"])))
         market["AAPL"] = 100.0
         order(db, user, quantity=10)
+        rests = order(db, user, order_type="limit", limit_price=40.0, quantity=10)["order_id"]
         before = account(db, user)
         events.clear()
 
@@ -606,10 +607,10 @@ class TestLifecycle:
                 with pytest.raises(RuntimeError, match="the process ended"):
                     order(db, user, **fields)
         left = db.query(models.Trade).filter_by(status="PENDING").all()
-        assert len(left) == 3 and account(db, user)["reserved_cash"] == 1_900.0
+        assert len(left) == 3 and account(db, user)["reserved_cash"] == 2_300.0
 
         def age(seconds):
-            for trade in left:
+            for trade in (*left, db.get(models.Trade, rests)):
                 trade.submitted_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=seconds)
             db.commit()
 
@@ -619,6 +620,7 @@ class TestLifecycle:
         market["AAPL"] = 50.0                                  # the limit is marketable now, and is not filled
         assert main.sweep_open_orders_once() == 3
         assert {t.status for t in left} == {"REJECTED"}
+        assert db.get(models.Trade, rests).status == "ACCEPTED"  # as old, and still waiting for its price
         market["AAPL"] = 100.0
         assert account(db, user) == before
         for trade in left:
